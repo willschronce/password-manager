@@ -142,16 +142,20 @@ fn open_session_locks_itself_when_idle() {
 
 #[test]
 fn hardware_key_option_explains_itself_without_the_feature() {
-    // In the normal build (no `yubikey` feature), asking for a hardware key
-    // must fail with a clear message, and must not create a vault.
-    if cfg!(feature = "yubikey") {
+    // In a build with no hardware-key support, asking for a hardware key must
+    // fail with a clear message, and must not create a vault. When a hardware
+    // feature IS compiled in, the command instead tries to reach a real key, so
+    // this test only applies to the plain build.
+    if cfg!(any(feature = "fido2", feature = "yubikey")) {
         return;
     }
     let dir = temp_folder("hw");
     let vault = dir.join("test.vault");
     let out = pm(&vault, &["init", "--hardware-key"], &format!("{MASTER}\n"));
     assert!(!out.status.success());
-    assert!(text(&out.stderr).contains("--features yubikey"));
+    // The plain build defaults to the recommended FIDO2 method, so the message
+    // points at `--features fido2`.
+    assert!(text(&out.stderr).contains("--features fido2"));
     assert!(!vault.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

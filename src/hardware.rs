@@ -82,9 +82,18 @@ pub trait HardwareKey {
 pub const HARDWARE_KEY_SUPPORTED: bool = cfg!(any(feature = "fido2", feature = "yubikey"));
 
 /// The method a NEW vault should use when the user asks for a hardware key.
-/// Prefers FIDO2 when this build has it, and falls back to challenge-response.
+///
+/// FIDO2 is the recommended method, so we prefer it whenever possible. Only a
+/// build that has the older `yubikey` method but not `fido2` falls back to
+/// challenge-response. In a build with neither, this still reports FIDO2, so
+/// asking for a hardware key points the user at the recommended
+/// `--features fido2` rebuild rather than the fallback.
 pub fn default_hardware_method() -> HardwareMethod {
-    if cfg!(feature = "fido2") { HardwareMethod::Fido2 } else { HardwareMethod::ChallengeResponse }
+    if cfg!(feature = "yubikey") && !cfg!(feature = "fido2") {
+        HardwareMethod::ChallengeResponse
+    } else {
+        HardwareMethod::Fido2
+    }
 }
 
 /// Connect to a hardware key that uses `method`, if this build supports it.
