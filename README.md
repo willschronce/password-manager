@@ -107,7 +107,7 @@ cargo --version
 ### Build and test
 
 ```
-cargo test                      # run the test suite (21 tests)
+cargo test                      # run the test suite
 cargo build --release           # build both pm and pm-gui
 cargo run --bin pm-gui          # launch the desktop app
 ```
@@ -115,6 +115,14 @@ cargo run --bin pm-gui          # launch the desktop app
 The release build produces `target/release/pm-gui.exe` and
 `target/release/pm.exe` — self-contained executables with no runtime or extra
 DLLs to ship.
+
+### Releasing a new version
+
+Releases are automatic. Raise the `version` in `Cargo.toml`, add a matching
+section to [CHANGELOG.md](CHANGELOG.md), and push to `main`. GitHub Actions then
+builds the apps and publishes a new `v<version>` release with `pm-gui.exe` and
+`pm.exe` attached. If the version already has a release, nothing is published,
+so ordinary pushes are safe.
 
 ## Usage
 

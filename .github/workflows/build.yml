@@ -1,24 +1,25 @@
-# This is a GitHub Actions workflow: a set of steps GitHub runs for you on its
-# own computers whenever you push code. This one builds the Windows programs,
-# runs the tests, and saves the finished .exe files so anyone can download them
-# without installing Rust.
+# GitHub Actions: GitHub's own computers build and test the apps on Windows
+# every time code is pushed. You can watch it run on the "Actions" tab.
 #
-# You can watch it run on the "Actions" tab of the repository on GitHub.
+# Releases: when a push to main carries a version number (in Cargo.toml) that
+# has no release yet, GitHub also publishes pm-gui.exe and pm.exe on the
+# repository's Releases page as "v<version>". To ship a new version, raise the
+# version in Cargo.toml and push to main — nothing else to do by hand.
 
-name: Build the Windows apps
+name: Build and test
 
-# When should this run?
+# When should this run? On every push to main, on pull requests, and on demand
+# from the Actions tab.
 on:
   push:
-    branches: [main] # every push to the main branch
-    tags: ["v*"] # and whenever a version tag like v0.1.0 is pushed
-  release:
-    types: [published] # when you publish a Release on GitHub (attaches the .exe files)
-  workflow_dispatch: {} # also lets you start it by hand from the Actions tab
+    branches: [main]
+  pull_request:
+  workflow_dispatch: {}
 
-# Allow the release step below to attach files to a release.
+# Only read access by default; the release job below asks for more where it
+# actually needs it.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
@@ -53,18 +54,46 @@ jobs:
             target/release/pm-gui.exe
             target/release/pm.exe
 
-      # 5. Only when a version tag (like v0.1.0) is pushed: make a GitHub
-      #    "Release" and attach the .exe files, so other people can download
-      #    them from a clean page. `gh` is GitHub's command-line tool, already
-      #    installed on the runner; GITHUB_TOKEN lets it act on this repo.
-      - name: Attach the .exe files to the release
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  release:
+    name: Publish a release when the version changes
+    # Only for pushes to main, and only once the build and tests above pass.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [windows]
+    runs-on: windows-latest
+    permissions:
+      contents: write # needed to create the release and its tag
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      # Read the version from Cargo.toml and check whether it's already out.
+      - name: Read the version
+        id: version
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "v$version is already released; nothing to do."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "v$version has no release yet; will publish one."
+          fi
+
+      # The rest only runs when this version hasn't been released yet.
+      - name: Build the apps
+        if: steps.version.outputs.new == 'true'
+        run: cargo build --release --features fido2 --bin pm-gui --bin pm
+
+      - name: Publish the release
+        if: steps.version.outputs.new == 'true'
+        shell: bash
         run: >
-          gh release create ${{ github.ref_name }}
+          gh release create "${{ steps.version.outputs.tag }}"
           target/release/pm-gui.exe target/release/pm.exe
-          --title ${{ github.ref_name }}
-          --generate-notes
-          || gh release upload ${{ github.ref_name }}
-          target/release/pm-gui.exe target/release/pm.exe --clobber
+          --target "$GITHUB_SHA"
+          --title "pm ${{ steps.version.outputs.tag }}"
+          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below — a single file, no installer. See CHANGELOG.md for what changed and the README for how to use it."

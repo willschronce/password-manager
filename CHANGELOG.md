@@ -7,12 +7,17 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-10
 
 ### Added
 - A proper app logo: a green circle with a white "pm". It is drawn in code and
   used for the window and taskbar icon, the Windows tray icon, and the image at
   the top of the README.
+
+### Changed
+- Releases now publish automatically: when the version in `Cargo.toml` is
+  raised and pushed to `main`, the build attaches `pm-gui.exe` and `pm.exe` to a
+  new release on its own. No tag or manual step is needed.
 
 ## [0.2.0] - 2026-12-10
 
@@ -42,5 +47,6 @@ fixes bump the last.
 - A password generator, clipboard copy that clears itself after 20 seconds, and
   automatic locking after five idle minutes.
 
+[0.3.0]: https://github.com/willschronce/password-manager/releases/tag/v0.3.0
 [0.2.0]: https://github.com/willschronce/password-manager/releases/tag/v0.2.0
 [0.1.0]: https://github.com/willschronce/password-manager/releases/tag/v0.1.0
