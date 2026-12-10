@@ -29,16 +29,16 @@ use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use password_manager::{
-    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, Session, Vault, connect_hardware_key,
-    generate_password,
+    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, Session, Vault, clipboard,
+    connect_hardware_key, generate_password,
 };
 
 /// "Any kind of error". `Box<dyn Error>` lets one function return errors from
 /// many different places (our library, the file system, the clipboard...).
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
-/// How long a copied password stays on the clipboard.
-const CLIPBOARD_SECONDS: u64 = 20;
+/// How long a copied password stays on the clipboard, in seconds.
+const CLIPBOARD_SECONDS: u64 = clipboard::CLIPBOARD_CLEAR_AFTER.as_secs();
 
 /// The shortest master password we accept. Longer is better: a sentence of
 /// four or five random words is easy to remember and very hard to guess.
@@ -188,7 +188,11 @@ fn main() -> ExitCode {
 fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult<()> {
     // Never overwrite an existing vault by accident.
     if path.exists() {
-        return Err(format!("{} already exists. Use --vault to pick another file.", path.display()).into());
+        return Err(format!(
+            "{} already exists. Use --vault to pick another file.",
+            path.display()
+        )
+        .into());
     }
 
     println!("Choose a master password. It's the one password you'll need to remember.");
@@ -209,7 +213,13 @@ fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult
 }
 
 /// `pm add`: save a login.
-fn run_add(path: &Path, input: &mut Input, mut entry: Entry, generate: bool, length: usize) -> AppResult<()> {
+fn run_add(
+    path: &Path,
+    input: &mut Input,
+    mut entry: Entry,
+    generate: bool,
+    length: usize,
+) -> AppResult<()> {
     let mut vault = unlock(path, input)?;
 
     entry.password = if generate {
@@ -226,9 +236,16 @@ fn run_add(path: &Path, input: &mut Input, mut entry: Entry, generate: bool, len
     vault.save_to_file(path)?;
     vault.lock();
 
-    if replacing { println!("Updated {name}.") } else { println!("Saved {name}.") }
+    if replacing {
+        println!("Updated {name}.")
+    } else {
+        println!("Saved {name}.")
+    }
     if generate {
-        println!("Generated a {}-character password. Use `pm get {name}` to copy it.", length.clamp(8, 128));
+        println!(
+            "Generated a {}-character password. Use `pm get {name}` to copy it.",
+            length.clamp(8, 128)
+        );
     }
     Ok(())
 }
@@ -244,7 +261,11 @@ fn run_list(path: &Path, input: &mut Input) -> AppResult<()> {
         let mut entries: Vec<&Entry> = vault.entries().iter().collect();
         entries.sort_by_key(|e| e.name.to_lowercase());
         for e in entries {
-            if e.username.is_empty() { println!("{}", e.name) } else { println!("{}  ({})", e.name, e.username) }
+            if e.username.is_empty() {
+                println!("{}", e.name)
+            } else {
+                println!("{}  ({})", e.name, e.username)
+            }
         }
     }
     vault.lock();
@@ -267,12 +288,13 @@ fn run_get(path: &Path, input: &mut Input, name: &str, show: bool) -> AppResult<
         return Ok(());
     }
 
-    let mut clipboard = copy_to_clipboard(&password)
-        .map_err(|e| format!("couldn't use the clipboard ({e}). Try --show to print it instead."))?;
+    let mut clipboard = clipboard::copy_secret(&password).map_err(|e| {
+        format!("couldn't use the clipboard ({e}). Try --show to print it instead.")
+    })?;
     println!("Copied the password for {entry_name}. Paste it within {CLIPBOARD_SECONDS} seconds.");
     println!("Keep this window open: the clipboard is cleared when the time is up.");
     thread::sleep(Duration::from_secs(CLIPBOARD_SECONDS));
-    clear_clipboard_if_still(&mut clipboard, &password);
+    clipboard::clear_if_still(&mut clipboard, &password);
     println!("Clipboard cleared.");
     Ok(())
 }
@@ -327,7 +349,11 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
         for line in stdin.lock().lines() {
             match line {
                 // If sending fails, the main thread has finished, so stop.
-                Ok(text) => if sender.send(text).is_err() { break },
+                Ok(text) => {
+                    if sender.send(text).is_err() {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -355,7 +381,7 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
                 // Was it the clipboard timer? Clear it and keep waiting.
                 if let Some((password, clear_at, mut clipboard)) = copied.take() {
                     if Instant::now() >= clear_at {
-                        clear_clipboard_if_still(&mut clipboard, &password);
+                        clipboard::clear_if_still(&mut clipboard, &password);
                         println!("\n(clipboard cleared)");
                         continue;
                     }
@@ -363,7 +389,10 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
                 }
                 // Otherwise it was the idle timer: lock and stop.
                 session.lock();
-                println!("\nLocked after {} idle. Run `pm open` to unlock again.", describe(idle_timeout));
+                println!(
+                    "\nLocked after {} idle. Run `pm open` to unlock again.",
+                    describe(idle_timeout)
+                );
                 break;
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -414,13 +443,18 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
                     _ => match vault.find(rest) {
                         Some(e) => {
                             let password = Zeroizing::new(e.password.clone());
-                            match copy_to_clipboard(&password) {
+                            match clipboard::copy_secret(&password) {
                                 Ok(clipboard) => {
-                                    println!("Copied. The clipboard clears in {CLIPBOARD_SECONDS} seconds.");
-                                    let clear_at = Instant::now() + Duration::from_secs(CLIPBOARD_SECONDS);
+                                    println!(
+                                        "Copied. The clipboard clears in {CLIPBOARD_SECONDS} seconds."
+                                    );
+                                    let clear_at =
+                                        Instant::now() + Duration::from_secs(CLIPBOARD_SECONDS);
                                     copied = Some((password, clear_at, clipboard));
                                 }
-                                Err(e) => println!("Couldn't use the clipboard ({e}). Try: show {rest}"),
+                                Err(e) => {
+                                    println!("Couldn't use the clipboard ({e}). Try: show {rest}")
+                                }
                             }
                         }
                         None => println!("No login named \"{rest}\"."),
@@ -433,7 +467,7 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
 
     // On the way out, don't leave a password sitting on the clipboard.
     if let Some((password, _, mut clipboard)) = copied {
-        clear_clipboard_if_still(&mut clipboard, &password);
+        clipboard::clear_if_still(&mut clipboard, &password);
     }
     Ok(())
 }
@@ -472,33 +506,6 @@ fn describe(d: Duration) -> String {
         s if s % 60 == 0 => format!("{} minutes", s / 60),
         1 => "1 second".to_string(),
         s => format!("{s} seconds"),
-    }
-}
-
-/// Put text on the clipboard. On Windows we also ask the system not to keep
-/// it in clipboard history (Win+V) or sync it to the cloud.
-fn copy_to_clipboard(text: &str) -> Result<arboard::Clipboard, arboard::Error> {
-    let mut clipboard = arboard::Clipboard::new()?;
-    #[cfg(windows)]
-    {
-        use arboard::SetExtWindows;
-        clipboard.set().exclude_from_monitoring().text(text)?;
-    }
-    #[cfg(not(windows))]
-    {
-        clipboard.set_text(text)?;
-    }
-    Ok(clipboard)
-}
-
-/// Clear the clipboard, but only if it still holds our password. If you've
-/// copied something else since, we leave your clipboard alone.
-fn clear_clipboard_if_still(clipboard: &mut arboard::Clipboard, password: &str) {
-    if let Ok(current) = clipboard.get_text() {
-        let current = Zeroizing::new(current);
-        if current.as_str() == password {
-            let _ = clipboard.clear();
-        }
     }
 }
 
