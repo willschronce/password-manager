@@ -45,7 +45,7 @@ const VALUE_WIDTH: f32 = 240.0;
 
 fn main() -> eframe::Result {
     // An optional file name after the program name picks the vault file.
-    let vault_path = std::env::args().nth(1).unwrap_or_else(|| "my.vault".to_string());
+    let vault_path = std::env::args().nth(1).unwrap_or_else(|| "my-passwords.pmv".to_string());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -243,9 +243,9 @@ impl App {
         screen.confirm = Zeroizing::default();
         let use_key = screen.use_hardware_key;
         let message = if use_key {
-            "Creating your vault. If your YubiKey is blinking, touch it."
+            "Setting up your password file. If your YubiKey is blinking, touch it."
         } else {
-            "Creating your vault..."
+            "Setting up your password file..."
         };
         self.run_in_background(ctx, message, move || {
             let key: Option<Box<dyn HardwareKey>> =
@@ -326,7 +326,7 @@ impl App {
                 ui.set_width(width);
                 let screen = &mut self.lock_screen;
 
-                ui.label("Vault file");
+                ui.label("Password file");
                 ui.add_enabled(
                     !busy,
                     egui::TextEdit::singleline(&mut self.vault_path).desired_width(width),
@@ -351,7 +351,7 @@ impl App {
                     ui.add_space(10.0);
                     unlock_clicked |= big_button(ui, !busy, "Unlock");
                 } else {
-                    ui.label("There's no vault at this path yet, so you'll create a new one.");
+                    ui.label("There's no password file here yet, so you'll set up a new one.");
                     ui.add_space(6.0);
                     ui.label("Choose a master password");
                     let response = ui.add_enabled(
@@ -386,7 +386,7 @@ impl App {
                         ),
                     );
                     ui.add_space(10.0);
-                    create_clicked |= big_button(ui, !busy, "Create vault");
+                    create_clicked |= big_button(ui, !busy, "Set up my passwords");
                 }
 
                 ui.add_space(12.0);
@@ -515,7 +515,7 @@ impl App {
             } else {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| match vault.entries().len() {
-                    0 => ui.label("Your vault is empty."),
+                    0 => ui.label("No passwords saved yet."),
                     1 => ui.label("1 login saved. Pick it on the left to see it."),
                     n => ui.label(format!("{n} logins saved. Pick one on the left to see it.")),
                 });
@@ -527,7 +527,7 @@ impl App {
             let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ui.ctx(), |ui| {
                 ui.set_width(300.0);
                 ui.heading("Delete this login?");
-                ui.label(format!("\"{name}\" will be removed from your vault for good."));
+                ui.label(format!("\"{name}\" will be removed from your passwords for good."));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Delete").clicked() {
