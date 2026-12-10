@@ -12,6 +12,8 @@ on:
   push:
     branches: [main] # every push to the main branch
     tags: ["v*"] # and whenever a version tag like v0.1.0 is pushed
+  release:
+    types: [published] # when you publish a Release on GitHub (attaches the .exe files)
   workflow_dispatch: {} # also lets you start it by hand from the Actions tab
 
 # Allow the release step below to attach files to a release.
