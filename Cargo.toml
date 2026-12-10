@@ -1,0 +1,62 @@
+# Cargo.toml is the "recipe card" for a Rust project.
+# Cargo (Rust's build tool) reads it to know the project's name and which
+# outside libraries ("crates") it needs. Cargo downloads those crates for you
+# the first time you build.
+
+[package]
+name = "password-manager"
+version = "0.1.0"
+edition = "2024"
+description = "A self-hosted password vault: one encrypted file that only your master password can open."
+
+[dependencies]
+# Argon2id: turns your master password into an encryption key, slowly and
+# using lots of memory on purpose, so guessing passwords is expensive.
+argon2 = "0.5"
+
+# XChaCha20-Poly1305: the encryption itself. It also adds a "tag" that
+# detects if even one byte of the file was changed.
+chacha20poly1305 = "0.10"
+
+# Zeroize: wipes secrets (keys, passwords) out of memory when we're done.
+zeroize = "1"
+
+# Serde + serde_json: turn our list of entries into text (JSON) before
+# encrypting it, and back again after decrypting.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# --- Used only by the command-line app (src/main.rs) ---
+
+# Clap: reads the words you type after the program name (like `pm add Email`)
+# and turns them into commands and options, with automatic --help text.
+clap = { version = "4", features = ["derive"] }
+
+# Rpassword: asks for a password without showing what you type on screen.
+rpassword = "7"
+
+# Arboard: copies text to the clipboard (and clears it again).
+arboard = "3"
+
+# Optional: talks to a YubiKey over USB. Only built with `--features yubikey`.
+challenge_response = { version = "0.5", optional = true }
+
+[features]
+# By default, no extra features: the app builds and works without a YubiKey.
+default = []
+# `cargo build --features yubikey` adds YubiKey support.
+yubikey = ["dep:challenge_response"]
+
+# The program you run is called `pm` (short for password manager).
+[[bin]]
+name = "pm"
+path = "src/main.rs"
+
+# Argon2 is deliberately heavy. Without this, the tests (which build in
+# "debug" mode) would run it very slowly. This line says: always build the
+# argon2 crate with full speed optimizations, even in debug builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

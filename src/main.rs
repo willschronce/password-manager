@@ -1,0 +1,542 @@
+//! `pm`: the command-line password manager.
+//!
+//! This is the program you actually run. It's a thin layer on top of the
+//! library in `src/lib.rs`: it reads what you type, asks for passwords without
+//! showing them, and calls the library to do the real work.
+//!
+//! Try `cargo run -- --help` to see every command. (When you use `cargo run`,
+//! everything after the `--` is passed to `pm` instead of to Cargo.)
+//!
+//!     cargo run -- init              create a new vault
+//!     cargo run -- add Email -u me   save a login (asks for its password)
+//!     cargo run -- add Bank -g       save a login with a generated password
+//!     cargo run -- list              show the names of your saved logins
+//!     cargo run -- get Email         copy a password to the clipboard for 20 s
+//!     cargo run -- remove Email      delete a login
+//!     cargo run -- generate          print a strong random password
+//!     cargo run -- passwd            change the master password
+//!     cargo run -- open              stay unlocked, auto-lock after 5 idle minutes
+
+use std::error::Error;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use zeroize::Zeroizing;
+
+use password_manager::{
+    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, Session, Vault, connect_hardware_key,
+    generate_password,
+};
+
+/// "Any kind of error". `Box<dyn Error>` lets one function return errors from
+/// many different places (our library, the file system, the clipboard...).
+type AppResult<T> = Result<T, Box<dyn Error>>;
+
+/// How long a copied password stays on the clipboard.
+const CLIPBOARD_SECONDS: u64 = 20;
+
+/// The shortest master password we accept. Longer is better: a sentence of
+/// four or five random words is easy to remember and very hard to guess.
+const MIN_MASTER_LENGTH: usize = 12;
+
+// ---------------------------------------------------------------------------
+// The commands and options. Clap reads these definitions and builds the
+// parser, the error messages and the --help text for us. The `///` comments
+// become the help text, so they're written for the person using the app.
+// ---------------------------------------------------------------------------
+
+/// A self-hosted password manager: your passwords in one encrypted file.
+#[derive(Parser)]
+#[command(name = "pm", version)]
+struct Cli {
+    /// The vault file to use.
+    #[arg(long, global = true, default_value = "my.vault")]
+    vault: PathBuf,
+
+    /// Read passwords from standard input, one per line, instead of asking.
+    /// For automated tests and scripts only, so it's hidden from --help.
+    #[arg(long, global = true, hide = true)]
+    password_stdin: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a new, empty vault.
+    Init {
+        /// Also require a YubiKey to unlock (needs a build with --features yubikey).
+        #[arg(long)]
+        hardware_key: bool,
+    },
+    /// Save a login. If one with this name exists, it's replaced.
+    Add {
+        /// A name for the login, like "Email" or "Bank".
+        name: String,
+        /// The username or email for this login.
+        #[arg(short, long, default_value = "")]
+        username: String,
+        /// The website address.
+        #[arg(long, default_value = "")]
+        url: String,
+        /// Any notes.
+        #[arg(long, default_value = "")]
+        notes: String,
+        /// Generate a strong random password instead of typing one.
+        #[arg(short, long)]
+        generate: bool,
+        /// Length of the generated password.
+        #[arg(long, default_value_t = 20)]
+        length: usize,
+    },
+    /// List the names (and usernames) of your saved logins.
+    List,
+    /// Copy a login's password to the clipboard, then clear it after 20 seconds.
+    Get {
+        /// The login's name (upper or lower case doesn't matter).
+        name: String,
+        /// Print the password on screen instead of copying it.
+        #[arg(long)]
+        show: bool,
+    },
+    /// Delete a saved login.
+    Remove {
+        /// The login's name.
+        name: String,
+    },
+    /// Print a strong random password (doesn't touch the vault).
+    Generate {
+        /// How many characters.
+        #[arg(long, default_value_t = 20)]
+        length: usize,
+    },
+    /// Change the master password.
+    Passwd,
+    /// Unlock once and keep using the vault; it locks itself when idle.
+    Open {
+        /// Lock after this many minutes without a command.
+        #[arg(long, default_value_t = 5)]
+        idle_minutes: u64,
+        /// Lock after this many seconds instead (used by the automated tests).
+        #[arg(long, hide = true)]
+        idle_seconds: Option<u64>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Starting point
+// ---------------------------------------------------------------------------
+
+fn main() -> ExitCode {
+    // Clap reads the command line. If it's wrong, clap prints help and exits.
+    let cli = Cli::parse();
+    let mut input = Input { from_stdin: cli.password_stdin };
+
+    // `match` picks the code to run for the command you typed.
+    let result = match &cli.command {
+        Command::Init { hardware_key } => run_init(&cli.vault, &mut input, *hardware_key),
+        Command::Add { name, username, url, notes, generate, length } => {
+            let entry = Entry {
+                name: name.clone(),
+                username: username.clone(),
+                password: String::new(), // filled in by run_add
+                url: url.clone(),
+                notes: notes.clone(),
+            };
+            run_add(&cli.vault, &mut input, entry, *generate, *length)
+        }
+        Command::List => run_list(&cli.vault, &mut input),
+        Command::Get { name, show } => run_get(&cli.vault, &mut input, name, *show),
+        Command::Remove { name } => run_remove(&cli.vault, &mut input, name),
+        Command::Generate { length } => {
+            println!("{}", generate_password(*length).as_str());
+            Ok(())
+        }
+        Command::Passwd => run_passwd(&cli.vault, &mut input),
+        Command::Open { idle_minutes, idle_seconds } => {
+            let timeout = match idle_seconds {
+                Some(s) => Duration::from_secs(*s),
+                None if *idle_minutes == 5 => DEFAULT_IDLE_TIMEOUT,
+                None => Duration::from_secs(idle_minutes * 60),
+            };
+            run_open(&cli.vault, &mut input, timeout)
+        }
+    };
+
+    // If anything went wrong, print a friendly message and exit with an error
+    // code (so scripts can tell it failed).
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The commands
+// ---------------------------------------------------------------------------
+
+/// `pm init`: create a new vault file.
+fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult<()> {
+    // Never overwrite an existing vault by accident.
+    if path.exists() {
+        return Err(format!("{} already exists. Use --vault to pick another file.", path.display()).into());
+    }
+
+    println!("Choose a master password. It's the one password you'll need to remember.");
+    println!("There is no way to recover it if you forget it.");
+    let master = input.new_password("New master password: ")?;
+
+    let hardware_key = if use_hardware_key { Some(connect_hardware_key()?) } else { None };
+
+    println!("Creating the vault (this takes a moment on purpose)...");
+    let vault = Vault::create_with_key(&master, KdfParams::recommended(), hardware_key.as_deref())?;
+    vault.save_to_file(path)?;
+
+    println!("Created {}.", path.display());
+    if use_hardware_key {
+        println!("This vault needs your YubiKey as well as your master password.");
+    }
+    Ok(())
+}
+
+/// `pm add`: save a login.
+fn run_add(path: &Path, input: &mut Input, mut entry: Entry, generate: bool, length: usize) -> AppResult<()> {
+    let mut vault = unlock(path, input)?;
+
+    entry.password = if generate {
+        // `.to_string()` copies it out; the Zeroizing original is wiped when
+        // it goes out of use. (The copy lives in the entry, which wipes itself.)
+        generate_password(length).to_string()
+    } else {
+        input.secret(&format!("Password for {}: ", entry.name))?.to_string()
+    };
+
+    let replacing = vault.find(&entry.name).is_some();
+    let name = entry.name.clone();
+    vault.add_entry(entry);
+    vault.save_to_file(path)?;
+    vault.lock();
+
+    if replacing { println!("Updated {name}.") } else { println!("Saved {name}.") }
+    if generate {
+        println!("Generated a {}-character password. Use `pm get {name}` to copy it.", length.clamp(8, 128));
+    }
+    Ok(())
+}
+
+/// `pm list`: show what's saved, without any passwords.
+fn run_list(path: &Path, input: &mut Input) -> AppResult<()> {
+    let vault = unlock(path, input)?;
+
+    if vault.entries().is_empty() {
+        println!("The vault is empty. Save a login with: pm add NAME");
+    } else {
+        // Sort the names alphabetically so the list is easy to scan.
+        let mut entries: Vec<&Entry> = vault.entries().iter().collect();
+        entries.sort_by_key(|e| e.name.to_lowercase());
+        for e in entries {
+            if e.username.is_empty() { println!("{}", e.name) } else { println!("{}  ({})", e.name, e.username) }
+        }
+    }
+    vault.lock();
+    Ok(())
+}
+
+/// `pm get`: copy a password to the clipboard (or print it with --show).
+fn run_get(path: &Path, input: &mut Input, name: &str, show: bool) -> AppResult<()> {
+    let vault = unlock(path, input)?;
+    let entry = vault.find(name).ok_or_else(|| not_found(name))?;
+    let password = Zeroizing::new(entry.password.clone());
+    let entry_name = entry.name.clone();
+
+    // We only need this one password now, so lock the rest of the vault
+    // straight away instead of keeping it in memory for the next 20 seconds.
+    vault.lock();
+
+    if show {
+        println!("{}", password.as_str());
+        return Ok(());
+    }
+
+    let mut clipboard = copy_to_clipboard(&password)
+        .map_err(|e| format!("couldn't use the clipboard ({e}). Try --show to print it instead."))?;
+    println!("Copied the password for {entry_name}. Paste it within {CLIPBOARD_SECONDS} seconds.");
+    println!("Keep this window open: the clipboard is cleared when the time is up.");
+    thread::sleep(Duration::from_secs(CLIPBOARD_SECONDS));
+    clear_clipboard_if_still(&mut clipboard, &password);
+    println!("Clipboard cleared.");
+    Ok(())
+}
+
+/// `pm remove`: delete a login.
+fn run_remove(path: &Path, input: &mut Input, name: &str) -> AppResult<()> {
+    let mut vault = unlock(path, input)?;
+    if !vault.remove_entry(name) {
+        return Err(not_found(name));
+    }
+    vault.save_to_file(path)?;
+    vault.lock();
+    println!("Removed {name}.");
+    Ok(())
+}
+
+/// `pm passwd`: change the master password.
+fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
+    println!("First, your current master password.");
+    let mut vault = unlock(path, input)?;
+
+    let new_master = input.new_password("New master password: ")?;
+    let hardware_key = if vault.uses_hardware_key() { Some(connect_hardware_key()?) } else { None };
+
+    println!("Re-locking the vault key with the new password...");
+    vault.change_master_password(&new_master, hardware_key.as_deref())?;
+    vault.save_to_file(path)?;
+    vault.lock();
+    println!("Master password changed.");
+    Ok(())
+}
+
+/// `pm open`: unlock once, then type commands. Locks itself when idle.
+///
+/// The tricky part: waiting for you to type blocks the program, so it can't
+/// also watch the clock. We solve that with two "threads" (two things running
+/// at once). A helper thread does nothing but wait for lines you type and pass
+/// them over a "channel" (a pipe between threads). The main thread waits on
+/// that channel, but only until the idle time runs out. If nothing arrives in
+/// time, it locks the vault and stops.
+fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult<()> {
+    let vault = unlock(path, input)?;
+    let mut session = Session::new(vault, idle_timeout);
+
+    println!("Unlocked. It locks itself after {} without a command.", describe(idle_timeout));
+    println!("Commands: list, get NAME, show NAME, generate, lock, help");
+
+    // The helper thread: read lines and send them down the channel.
+    let (sender, receiver) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                // If sending fails, the main thread has finished, so stop.
+                Ok(text) => if sender.send(text).is_err() { break },
+                Err(_) => break,
+            }
+        }
+        // Leaving this loop drops `sender`, which tells the main thread
+        // "no more input" (for example when input is piped in and runs out).
+    });
+
+    // A password we copied, and when to clear it.
+    let mut copied: Option<(Zeroizing<String>, Instant, arboard::Clipboard)> = None;
+
+    loop {
+        print!("pm> ");
+        io::stdout().flush()?;
+
+        // Wait for a line, but no longer than the idle time left, or the time
+        // until the clipboard should be cleared, whichever comes first.
+        let mut wait = session.idle_time_left();
+        if let Some((_, clear_at, _)) = &copied {
+            wait = wait.min(clear_at.saturating_duration_since(Instant::now()));
+        }
+
+        let line = match receiver.recv_timeout(wait) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                // Was it the clipboard timer? Clear it and keep waiting.
+                if let Some((password, clear_at, mut clipboard)) = copied.take() {
+                    if Instant::now() >= clear_at {
+                        clear_clipboard_if_still(&mut clipboard, &password);
+                        println!("\n(clipboard cleared)");
+                        continue;
+                    }
+                    copied = Some((password, clear_at, clipboard));
+                }
+                // Otherwise it was the idle timer: lock and stop.
+                session.lock();
+                println!("\nLocked after {} idle. Run `pm open` to unlock again.", describe(idle_timeout));
+                break;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                println!();
+                break;
+            }
+        };
+
+        // Split "get My Bank" into the command "get" and the name "My Bank".
+        let line = line.trim();
+        let (command, rest) = match line.split_once(' ') {
+            Some((c, r)) => (c, r.trim()),
+            None => (line, ""),
+        };
+
+        match command {
+            "" => continue,
+            "lock" | "quit" | "exit" => {
+                session.lock();
+                println!("Locked.");
+                break;
+            }
+            "help" => println!("Commands: list, get NAME, show NAME, generate [LENGTH], lock"),
+            "generate" => {
+                let length = rest.parse().unwrap_or(20);
+                println!("{}", generate_password(length).as_str());
+            }
+            "list" | "get" | "show" => {
+                // Using the vault resets the idle timer. If time already ran
+                // out, `vault()` locks and gives us `None`.
+                let Some(vault) = session.vault() else {
+                    println!("Locked after {} idle.", describe(idle_timeout));
+                    break;
+                };
+                match command {
+                    "list" => {
+                        for e in vault.entries() {
+                            println!("{}", e.name);
+                        }
+                        if vault.entries().is_empty() {
+                            println!("(empty)");
+                        }
+                    }
+                    "show" => match vault.find(rest) {
+                        Some(e) => println!("{}", e.password),
+                        None => println!("No login named \"{rest}\"."),
+                    },
+                    _ => match vault.find(rest) {
+                        Some(e) => {
+                            let password = Zeroizing::new(e.password.clone());
+                            match copy_to_clipboard(&password) {
+                                Ok(clipboard) => {
+                                    println!("Copied. The clipboard clears in {CLIPBOARD_SECONDS} seconds.");
+                                    let clear_at = Instant::now() + Duration::from_secs(CLIPBOARD_SECONDS);
+                                    copied = Some((password, clear_at, clipboard));
+                                }
+                                Err(e) => println!("Couldn't use the clipboard ({e}). Try: show {rest}"),
+                            }
+                        }
+                        None => println!("No login named \"{rest}\"."),
+                    },
+                }
+            }
+            other => println!("Unknown command \"{other}\". Type help to see the commands."),
+        }
+    }
+
+    // On the way out, don't leave a password sitting on the clipboard.
+    if let Some((password, _, mut clipboard)) = copied {
+        clear_clipboard_if_still(&mut clipboard, &password);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers shared by the commands
+// ---------------------------------------------------------------------------
+
+/// Read the vault file, ask for the master password (and the hardware key if
+/// the vault needs one), and unlock it.
+fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            format!("there's no vault at {}. Create one with: pm init", path.display())
+        } else {
+            format!("couldn't read {}: {e}", path.display())
+        }
+    })?;
+
+    let master = input.secret("Master password: ")?;
+    let hardware_key: Option<Box<dyn HardwareKey>> =
+        if Vault::needs_hardware_key(&bytes)? { Some(connect_hardware_key()?) } else { None };
+
+    Ok(Vault::unlock_with_key(&bytes, &master, hardware_key.as_deref())?)
+}
+
+fn not_found(name: &str) -> Box<dyn Error> {
+    format!("there's no login named \"{name}\". Use `pm list` to see the names.").into()
+}
+
+/// "5 minutes", "1 minute" or "3 seconds", for messages.
+fn describe(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        60 => "1 minute".to_string(),
+        s if s % 60 == 0 => format!("{} minutes", s / 60),
+        1 => "1 second".to_string(),
+        s => format!("{s} seconds"),
+    }
+}
+
+/// Put text on the clipboard. On Windows we also ask the system not to keep
+/// it in clipboard history (Win+V) or sync it to the cloud.
+fn copy_to_clipboard(text: &str) -> Result<arboard::Clipboard, arboard::Error> {
+    let mut clipboard = arboard::Clipboard::new()?;
+    #[cfg(windows)]
+    {
+        use arboard::SetExtWindows;
+        clipboard.set().exclude_from_monitoring().text(text)?;
+    }
+    #[cfg(not(windows))]
+    {
+        clipboard.set_text(text)?;
+    }
+    Ok(clipboard)
+}
+
+/// Clear the clipboard, but only if it still holds our password. If you've
+/// copied something else since, we leave your clipboard alone.
+fn clear_clipboard_if_still(clipboard: &mut arboard::Clipboard, password: &str) {
+    if let Ok(current) = clipboard.get_text() {
+        let current = Zeroizing::new(current);
+        if current.as_str() == password {
+            let _ = clipboard.clear();
+        }
+    }
+}
+
+/// Where passwords come from: normally a hidden prompt on screen, or (for
+/// automated tests) lines piped into the program.
+struct Input {
+    from_stdin: bool,
+}
+
+impl Input {
+    /// Ask for a secret once. Nothing you type is shown on screen.
+    fn secret(&mut self, prompt: &str) -> AppResult<Zeroizing<String>> {
+        if self.from_stdin {
+            let mut line = Zeroizing::new(String::new());
+            io::stdin().lock().read_line(&mut line)?;
+            // Remove the line ending ("\n" or "\r\n" on Windows).
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            return Ok(Zeroizing::new(trimmed.to_string()));
+        }
+        Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
+    }
+
+    /// Ask for a NEW password: check it's long enough, and (when a person is
+    /// typing) ask twice to catch typos, since a typo here would lock you out.
+    fn new_password(&mut self, prompt: &str) -> AppResult<Zeroizing<String>> {
+        let first = self.secret(prompt)?;
+        if first.chars().count() < MIN_MASTER_LENGTH {
+            return Err(format!(
+                "please use at least {MIN_MASTER_LENGTH} characters. A few random words work well."
+            )
+            .into());
+        }
+        if !self.from_stdin {
+            let again = self.secret("Type it again: ")?;
+            if *again != *first {
+                return Err("the two passwords didn't match. Nothing was changed.".into());
+            }
+        }
+        Ok(first)
+    }
+}
