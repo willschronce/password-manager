@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use password_manager::{
-    Entry, HardwareKey, KdfParams, Session, Vault, VaultError, generate_password,
+    Entry, HardwareKey, HardwareMethod, KdfParams, Session, Vault, VaultError, generate_password,
 };
 use zeroize::Zeroizing;
 
@@ -15,16 +15,48 @@ const MASTER: &str = "correct horse battery staple";
 
 /// A pretend hardware key, so we can test the hardware key logic without a
 /// real YubiKey plugged in. It "answers" a challenge by mixing it with its own
-/// secret byte. (A real key uses HMAC-SHA1; for testing, all that matters is
-/// that the same key always gives the same answer and different keys don't.)
+/// secret byte, and with the handle, so a different handle gives a different
+/// answer. (A real key uses HMAC; for testing, all that matters is that the
+/// same key, handle and challenge always give the same answer, and different
+/// ones don't.)
 struct FakeKey {
     secret: u8,
+    method: HardwareMethod,
+}
+
+impl FakeKey {
+    /// A pretend FIDO2 key, which stores a credential id ("handle") in the file.
+    fn fido2(secret: u8) -> Self {
+        FakeKey { secret, method: HardwareMethod::Fido2 }
+    }
+
+    /// A pretend older challenge-response key, which needs no handle.
+    fn challenge_response(secret: u8) -> Self {
+        FakeKey { secret, method: HardwareMethod::ChallengeResponse }
+    }
 }
 
 impl HardwareKey for FakeKey {
-    fn respond(&self, challenge: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        let answer: Vec<u8> =
-            challenge.iter().map(|b| b ^ self.secret).chain([self.secret; 4]).collect();
+    fn method(&self) -> HardwareMethod {
+        self.method
+    }
+
+    fn enroll(&self) -> Result<Vec<u8>, VaultError> {
+        match self.method {
+            // Pretend the key created a credential id when the vault was set up.
+            HardwareMethod::Fido2 => Ok(vec![0xAB, 0xCD, self.secret]),
+            // Challenge-response keys need no handle.
+            HardwareMethod::ChallengeResponse => Ok(Vec::new()),
+        }
+    }
+
+    fn respond(&self, handle: &[u8], challenge: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let answer: Vec<u8> = challenge
+            .iter()
+            .chain(handle.iter())
+            .map(|b| b ^ self.secret)
+            .chain([self.secret; 4])
+            .collect();
         Ok(Zeroizing::new(answer))
     }
 }
@@ -105,7 +137,7 @@ fn locking_by_hand_works() {
 
 #[test]
 fn hardware_key_vault_needs_the_key() {
-    let key = FakeKey { secret: 42 };
+    let key = FakeKey::fido2(42);
     let mut vault =
         Vault::create_with_key(MASTER, KdfParams::fast_for_tests(), Some(&key)).unwrap();
     vault.add_entry(Entry::new("Email", "will", "hunter2-but-longer"));
@@ -122,7 +154,7 @@ fn hardware_key_vault_needs_the_key() {
     assert!(matches!(Vault::unlock(&file, MASTER), Err(VaultError::HardwareKeyRequired)));
 
     // Password + a different key: refused.
-    let other_key = FakeKey { secret: 7 };
+    let other_key = FakeKey::fido2(7);
     assert!(matches!(
         Vault::unlock_with_key(&file, MASTER, Some(&other_key)),
         Err(VaultError::WrongPasswordOrDamaged)
@@ -137,7 +169,9 @@ fn hardware_key_vault_needs_the_key() {
 
 #[test]
 fn switching_off_the_hardware_key_flag_does_not_help_an_attacker() {
-    let key = FakeKey { secret: 42 };
+    // Use the older challenge-response method here, where a single flag bit is
+    // set, so we can test clearing just that bit.
+    let key = FakeKey::challenge_response(42);
     let vault = Vault::create_with_key(MASTER, KdfParams::fast_for_tests(), Some(&key)).unwrap();
     let mut file = vault.to_bytes().unwrap();
 
@@ -149,6 +183,33 @@ fn switching_off_the_hardware_key_flag_does_not_help_an_attacker() {
     // It still can't be opened with just the password, because the flags are
     // part of the protected header and the key answer was mixed into the key.
     assert!(matches!(Vault::unlock(&file, MASTER), Err(VaultError::WrongPasswordOrDamaged)));
+}
+
+#[test]
+fn a_fido2_vault_records_its_method_and_a_handle() {
+    let key = FakeKey::fido2(42);
+    let vault = Vault::create_with_key(MASTER, KdfParams::fast_for_tests(), Some(&key)).unwrap();
+    let file = vault.to_bytes().unwrap();
+
+    // The file knows it was made with FIDO2, and unlocking reports the same.
+    assert_eq!(Vault::hardware_method(&file).unwrap(), Some(HardwareMethod::Fido2));
+    let opened = Vault::unlock_with_key(&file, MASTER, Some(&key)).unwrap();
+    assert_eq!(opened.hardware_method_used(), Some(HardwareMethod::Fido2));
+}
+
+#[test]
+fn clearing_just_the_hardware_flag_on_a_fido2_vault_is_rejected() {
+    // A FIDO2 vault sets two flag bits. Clearing only the "needs a hardware
+    // key" bit leaves the FIDO2 bit on with nothing to back it, which is not a
+    // combination we ever write, so the file is rejected as damaged rather than
+    // quietly opened without the key.
+    let key = FakeKey::fido2(42);
+    let vault = Vault::create_with_key(MASTER, KdfParams::fast_for_tests(), Some(&key)).unwrap();
+    let mut file = vault.to_bytes().unwrap();
+
+    file[6] &= !0x01;
+    assert!(Vault::needs_hardware_key(&file).is_err());
+    assert!(Vault::unlock(&file, MASTER).is_err());
 }
 
 #[test]

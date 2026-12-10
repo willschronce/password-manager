@@ -23,10 +23,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::VaultError;
 use crate::format::{
-    FLAG_HARDWARE_KEY, HEADER_LEN, Header, KEY_LEN, KEY_WRAP_AAD_LEN, KdfParams, NONCE_LEN,
+    FLAG_FIDO2, FLAG_HARDWARE_KEY, Header, KEY_LEN, KEY_WRAP_AAD_LEN, KdfParams, NONCE_LEN,
     SALT_LEN, WRAPPED_KEY_LEN,
 };
-use crate::hardware::HardwareKey;
+use crate::hardware::{HardwareKey, HardwareMethod};
 
 /// One saved login: a website or app, plus the details for it.
 ///
@@ -99,6 +99,9 @@ pub struct Vault {
     wrapped_key: [u8; WRAPPED_KEY_LEN],
     /// The real vault key. Lives only in memory, and is wiped when the vault is dropped.
     vault_key: Zeroizing<[u8; KEY_LEN]>,
+    /// The hardware-key handle (a FIDO2 credential id), saved in the header.
+    /// Empty when the vault uses no hardware key, or the challenge-response one.
+    handle: Vec<u8>,
     /// Your saved logins, in plain form, only while unlocked.
     entries: Vec<Entry>,
 }
@@ -131,15 +134,35 @@ impl Vault {
         let mut vault_key = Zeroizing::new([0u8; KEY_LEN]);
         OsRng.fill_bytes(vault_key.as_mut());
 
-        // Remember in the header whether a hardware key is needed.
-        let flags = if hardware_key.is_some() { FLAG_HARDWARE_KEY } else { 0 };
+        // If there's a hardware key, set it up now and note which method it
+        // uses. `enroll` returns a handle (a FIDO2 credential id, or nothing)
+        // that we store in the header so unlocking can find the key again.
+        let (flags, handle) = match hardware_key {
+            None => (0, Vec::new()),
+            Some(key) => {
+                let mut flags = FLAG_HARDWARE_KEY;
+                if key.method() == HardwareMethod::Fido2 {
+                    flags |= FLAG_FIDO2;
+                }
+                (flags, key.enroll()?)
+            }
+        };
 
         // Steps 1 to 3 for the salt and the wrapped key are shared with
         // "change master password", so they live in `wrap_vault_key` below.
         let (salt, wrap_nonce, wrapped_key) =
-            wrap_vault_key(&vault_key, master_password, flags, &kdf, hardware_key)?;
+            wrap_vault_key(&vault_key, master_password, flags, &kdf, hardware_key, &handle)?;
 
-        Ok(Vault { flags, kdf, salt, wrap_nonce, wrapped_key, vault_key, entries: Vec::new() })
+        Ok(Vault {
+            flags,
+            kdf,
+            salt,
+            wrap_nonce,
+            wrapped_key,
+            vault_key,
+            handle,
+            entries: Vec::new(),
+        })
     }
 
     /// Unlock a vault from the bytes of its file, using the master password.
@@ -159,6 +182,20 @@ impl Vault {
         Ok(header.flags & FLAG_HARDWARE_KEY != 0)
     }
 
+    /// Which hardware-key method this vault file needs, if any. Reads only the
+    /// header, so it's quick and needs no password. The apps use this to
+    /// connect the right kind of key before asking for the master password.
+    pub fn hardware_method(file: &[u8]) -> Result<Option<HardwareMethod>, VaultError> {
+        let (header, _) = Header::parse(file)?;
+        Ok(if header.flags & FLAG_HARDWARE_KEY == 0 {
+            None
+        } else if header.flags & FLAG_FIDO2 != 0 {
+            Some(HardwareMethod::Fido2)
+        } else {
+            Some(HardwareMethod::ChallengeResponse)
+        })
+    }
+
     /// Same as `unlock`, but can also use a hardware key. If the vault was
     /// created with a hardware key and none is given, this fails with
     /// `VaultError::HardwareKeyRequired`.
@@ -171,12 +208,12 @@ impl Vault {
         let (header, encrypted_entries) = Header::parse(file)?;
 
         // If the header says a hardware key is needed, ask it to answer the
-        // challenge (we use the salt as the challenge).
+        // challenge (we use the salt as the challenge), using the stored handle.
         let needs_key = header.flags & FLAG_HARDWARE_KEY != 0;
         let key_response = match (needs_key, hardware_key) {
             (false, _) => None,
             (true, None) => return Err(VaultError::HardwareKeyRequired),
-            (true, Some(key)) => Some(key.respond(&header.salt)?),
+            (true, Some(key)) => Some(key.respond(&header.handle, &header.salt)?),
         };
 
         // Master password (+ hardware key answer) -> key-encryption key,
@@ -209,7 +246,12 @@ impl Vault {
             cipher
                 .decrypt(
                     XNonce::from_slice(&header.data_nonce),
-                    Payload { msg: encrypted_entries, aad: &file[..HEADER_LEN] },
+                    Payload {
+                        msg: encrypted_entries,
+                        // The whole header (however long) is the associated
+                        // data, so a change to ANY header byte is caught here.
+                        aad: &file[..file.len() - encrypted_entries.len()],
+                    },
                 )
                 .map_err(|_| VaultError::WrongPasswordOrDamaged)?,
         );
@@ -225,6 +267,7 @@ impl Vault {
             wrap_nonce: header.wrap_nonce,
             wrapped_key: header.wrapped_key,
             vault_key,
+            handle: header.handle,
             entries,
         })
     }
@@ -245,6 +288,7 @@ impl Vault {
             wrap_nonce: self.wrap_nonce,
             wrapped_key: self.wrapped_key,
             data_nonce,
+            handle: self.handle.clone(),
         };
         let header_bytes = header.to_bytes();
 
@@ -264,7 +308,7 @@ impl Vault {
             .map_err(|_| VaultError::Internal("could not encrypt the entries"))?;
 
         // The file is simply: header, then encrypted entries.
-        let mut file = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+        let mut file = Vec::with_capacity(header_bytes.len() + ciphertext.len());
         file.extend_from_slice(&header_bytes);
         file.extend_from_slice(&ciphertext);
         Ok(file)
@@ -333,6 +377,19 @@ impl Vault {
         self.flags & FLAG_HARDWARE_KEY != 0
     }
 
+    /// Which hardware-key method this unlocked vault uses, if any. Used when
+    /// re-locking (for example after a master-password change) to connect the
+    /// same kind of key again.
+    pub fn hardware_method_used(&self) -> Option<HardwareMethod> {
+        if self.flags & FLAG_HARDWARE_KEY == 0 {
+            None
+        } else if self.flags & FLAG_FIDO2 != 0 {
+            Some(HardwareMethod::Fido2)
+        } else {
+            Some(HardwareMethod::ChallengeResponse)
+        }
+    }
+
     /// Change the master password.
     ///
     /// This is where the two-key design pays off: the entries stay encrypted
@@ -354,6 +411,7 @@ impl Vault {
             self.flags,
             &self.kdf,
             hardware_key,
+            &self.handle,
         )?;
         self.salt = salt;
         self.wrap_nonce = wrap_nonce;
@@ -388,6 +446,7 @@ fn wrap_vault_key(
     flags: u16,
     kdf: &KdfParams,
     hardware_key: Option<&dyn HardwareKey>,
+    handle: &[u8],
 ) -> Result<WrappedParts, VaultError> {
     // Fresh random salt and wrap nonce, straight from the OS.
     let mut salt = [0u8; SALT_LEN];
@@ -395,9 +454,10 @@ fn wrap_vault_key(
     let mut wrap_nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut wrap_nonce);
 
-    // If there's a hardware key, get its answer to the challenge (the salt).
+    // If there's a hardware key, get its answer to the challenge (the salt),
+    // using the handle that was stored when the vault was created.
     let key_response = match hardware_key {
-        Some(key) => Some(key.respond(&salt)?),
+        Some(key) => Some(key.respond(handle, &salt)?),
         None => None,
     };
 
@@ -469,6 +529,7 @@ fn key_wrap_aad(flags: u16, kdf: &KdfParams, salt: &[u8; SALT_LEN]) -> [u8; KEY_
         wrap_nonce: [0u8; NONCE_LEN],
         wrapped_key: [0u8; WRAPPED_KEY_LEN],
         data_nonce: [0u8; NONCE_LEN],
+        handle: Vec::new(),
     };
     let mut aad = [0u8; KEY_WRAP_AAD_LEN];
     aad.copy_from_slice(&partial.to_bytes()[..KEY_WRAP_AAD_LEN]);

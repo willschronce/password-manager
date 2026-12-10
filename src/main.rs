@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 
 use password_manager::{
     DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, Session, Vault, clipboard,
-    connect_hardware_key, generate_password,
+    connect_hardware_key, default_hardware_method, generate_password,
 };
 
 /// "Any kind of error". `Box<dyn Error>` lets one function return errors from
@@ -197,7 +197,11 @@ fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult
     println!("There is no way to recover it if you forget it.");
     let master = input.new_password("New master password: ")?;
 
-    let hardware_key = if use_hardware_key { Some(connect_hardware_key()?) } else { None };
+    let hardware_key = if use_hardware_key {
+        Some(connect_hardware_key(default_hardware_method())?)
+    } else {
+        None
+    };
 
     println!("Setting up your password file (this takes a moment on purpose)...");
     let vault = Vault::create_with_key(&master, KdfParams::recommended(), hardware_key.as_deref())?;
@@ -315,7 +319,10 @@ fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
     let mut vault = unlock(path, input)?;
 
     let new_master = input.new_password("New master password: ")?;
-    let hardware_key = if vault.uses_hardware_key() { Some(connect_hardware_key()?) } else { None };
+    let hardware_key = match vault.hardware_method_used() {
+        Some(method) => Some(connect_hardware_key(method)?),
+        None => None,
+    };
 
     println!("Re-locking your passwords with the new master password...");
     vault.change_master_password(&new_master, hardware_key.as_deref())?;
@@ -486,8 +493,10 @@ fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
     })?;
 
     let master = input.secret("Master password: ")?;
-    let hardware_key: Option<Box<dyn HardwareKey>> =
-        if Vault::needs_hardware_key(&bytes)? { Some(connect_hardware_key()?) } else { None };
+    let hardware_key: Option<Box<dyn HardwareKey>> = match Vault::hardware_method(&bytes)? {
+        Some(method) => Some(connect_hardware_key(method)?),
+        None => None,
+    };
 
     Ok(Vault::unlock_with_key(&bytes, &master, hardware_key.as_deref())?)
 }

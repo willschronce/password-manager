@@ -54,7 +54,9 @@ eframe = "0.38"
 [features]
 # By default, no extra features: the app builds and works without a YubiKey.
 default = []
-# `cargo build --features yubikey` adds YubiKey support.
+# `cargo build --features fido2` adds the modern FIDO2 hardware-key method.
+fido2 = []
+# `cargo build --features yubikey` adds the older challenge-response method.
 yubikey = ["dep:challenge_response"]
 
 # The program you run is called `pm` (short for password manager).

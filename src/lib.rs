@@ -57,6 +57,9 @@ mod vault;
 pub use error::VaultError;
 pub use format::KdfParams;
 pub use generator::generate_password;
-pub use hardware::{HARDWARE_KEY_SUPPORTED, HardwareKey, connect as connect_hardware_key};
+pub use hardware::{
+    HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, connect as connect_hardware_key,
+    default_hardware_method,
+};
 pub use session::{DEFAULT_IDLE_TIMEOUT, Session};
 pub use vault::{Entry, Vault};

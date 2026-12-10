@@ -30,8 +30,9 @@ use eframe::egui;
 use zeroize::Zeroizing;
 
 use password_manager::{
-    DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, KdfParams, Session, Vault,
-    VaultError, clipboard, connect_hardware_key, generate_password,
+    DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, KdfParams,
+    Session, Vault, VaultError, clipboard, connect_hardware_key, default_hardware_method,
+    generate_password,
 };
 
 /// The shortest master password we accept (same rule as the command line).
@@ -203,8 +204,8 @@ impl App {
                 return;
             }
         };
-        let needs_key = match Vault::needs_hardware_key(&bytes) {
-            Ok(needs_key) => needs_key,
+        let method: Option<HardwareMethod> = match Vault::hardware_method(&bytes) {
+            Ok(method) => method,
             Err(e) => {
                 self.lock_screen.error = Some(sentence(&e.to_string()));
                 return;
@@ -213,14 +214,16 @@ impl App {
 
         // Take the password out of the text box (this also empties the box).
         let master = std::mem::take(&mut self.lock_screen.master);
-        let message = if needs_key {
-            "Unlocking. If your YubiKey is blinking, touch it."
+        let message = if method.is_some() {
+            "Unlocking. If your security key is blinking, touch it."
         } else {
             "Unlocking..."
         };
         self.run_in_background(ctx, message, move || {
-            let key: Option<Box<dyn HardwareKey>> =
-                if needs_key { Some(connect_hardware_key()?) } else { None };
+            let key: Option<Box<dyn HardwareKey>> = match method {
+                Some(method) => Some(connect_hardware_key(method)?),
+                None => None,
+            };
             Vault::unlock_with_key(&bytes, &master, key.as_deref())
         });
     }
@@ -243,13 +246,13 @@ impl App {
         screen.confirm = Zeroizing::default();
         let use_key = screen.use_hardware_key;
         let message = if use_key {
-            "Setting up your password file. If your YubiKey is blinking, touch it."
+            "Setting up your password file. If your security key is blinking, touch it."
         } else {
             "Setting up your password file..."
         };
         self.run_in_background(ctx, message, move || {
             let key: Option<Box<dyn HardwareKey>> =
-                if use_key { Some(connect_hardware_key()?) } else { None };
+                if use_key { Some(connect_hardware_key(default_hardware_method())?) } else { None };
             let vault = Vault::create_with_key(&master, KdfParams::recommended(), key.as_deref())?;
             // Check again right before saving, so we never replace a vault
             // that appeared in the meantime.
