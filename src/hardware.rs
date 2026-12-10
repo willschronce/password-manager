@@ -80,8 +80,13 @@ pub struct YubiKey {
 impl YubiKey {
     /// Look for a plugged-in YubiKey.
     pub fn find() -> Result<YubiKey, VaultError> {
-        let mut cr = challenge_response::ChallengeResponse::new()
-            .map_err(|e| VaultError::HardwareKey(format!("can't use USB: {e:?}")))?;
+        let mut cr = challenge_response::ChallengeResponse::new().map_err(|e| {
+            VaultError::HardwareKey(format!(
+                "couldn't open the USB connection to the YubiKey ({e:?}). On Windows, \
+                 the challenge-response interface usually needs a one-time driver change \
+                 with Zadig; see the YubiKey section of the README."
+            ))
+        })?;
         let device = cr
             .find_device()
             .map_err(|_| VaultError::HardwareKey("no YubiKey found. Is it plugged in?".into()))?;
@@ -94,8 +99,13 @@ impl HardwareKey for YubiKey {
     fn respond(&self, challenge: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         use challenge_response::config::{Config, Mode, Slot};
 
-        let mut cr = challenge_response::ChallengeResponse::new()
-            .map_err(|e| VaultError::HardwareKey(format!("can't use USB: {e:?}")))?;
+        let mut cr = challenge_response::ChallengeResponse::new().map_err(|e| {
+            VaultError::HardwareKey(format!(
+                "couldn't open the USB connection to the YubiKey ({e:?}). On Windows, \
+                 the challenge-response interface usually needs a one-time driver change \
+                 with Zadig; see the YubiKey section of the README."
+            ))
+        })?;
         let config = Config::new_from(self.device.clone())
             .set_variable_size(true)
             .set_mode(Mode::Sha1)
