@@ -9,7 +9,10 @@ optionally, a security key such as a YubiKey. Nothing is ever sent to a server.
 Written in Rust, it ships as two programs that share the same encrypted file:
 
 - **`pm-gui`** — a desktop app: your logins in a searchable list, with copy
-  buttons, a password generator, and automatic locking.
+  buttons, a password generator, and automatic locking. On Windows it lives in
+  the system tray (the small icons next to the clock): click the tray icon to
+  open it, and closing the window hides it back to the tray and locks the
+  vault.
 - **`pm`** — a command-line tool: commands such as `pm add Email`, for scripts
   and terminals.
 
@@ -115,6 +118,11 @@ create a password file; afterwards it asks for the master password. From the
 window you can add and edit logins, generate passwords, search, copy a password
 to the clipboard (cleared automatically after 20 seconds), and lock the vault.
 It auto-locks after five idle minutes.
+
+On Windows the app starts in the system tray rather than opening a window right
+away. Left-click the tray icon to open it; right-click for a **Show** / **Quit**
+menu. Closing the window hides it back to the tray and locks the vault, so the
+app stays a click away without leaving your passwords on screen.
 
 By default the app uses `my-passwords.pmv` in the working directory. To use a
 different file, type its path in the **Password file** box, or pass it on the

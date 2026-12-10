@@ -59,6 +59,12 @@ ctap-hid-fido2 = { version = "3", optional = true }
 # extension expects. Only built with `--features fido2`.
 sha2 = { version = "0.10", optional = true }
 
+# On Windows, the desktop app lives in the system tray (the little icons by
+# the clock). This crate draws that tray icon and its right-click menu. It's
+# Windows-only so the rest of the project still builds anywhere without it.
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+
 [features]
 # By default, no extra features: the app builds and works without a security key.
 default = []

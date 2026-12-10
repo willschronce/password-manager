@@ -44,17 +44,167 @@ const HIDDEN: &str = "••••••••••••";
 /// How wide the username and password values are on the details page.
 const VALUE_WIDTH: f32 = 240.0;
 
+// ---------------------------------------------------------------------------
+// The Windows system tray.
+//
+// On Windows the app lives in the tray (the little icons next to the clock)
+// instead of sitting in the taskbar all the time. The window starts hidden;
+// a left-click on the tray icon opens it, closing the window hides it back to
+// the tray (and locks the vault), and a right-click menu has Show and Quit.
+//
+// All of this is Windows-only. On macOS and Linux the app is an ordinary
+// window: nothing in this module is compiled there, so those builds need no
+// extra system libraries.
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+mod tray {
+    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    };
+
+    /// What the tray is telling us to do this frame.
+    pub enum Action {
+        /// Nothing happened.
+        None,
+        /// Open the window (tray icon clicked, or "Show" in the menu).
+        Show,
+        /// Quit the whole app ("Quit" in the menu).
+        Quit,
+    }
+
+    /// Holds the live tray icon and the ids of its two menu entries, so we can
+    /// tell which one was clicked. Dropping this removes the icon from the tray.
+    pub struct Tray {
+        _icon: TrayIcon,
+        show_id: MenuId,
+        quit_id: MenuId,
+    }
+
+    impl Tray {
+        /// Create the tray icon and its menu. Returns `None` if the system
+        /// won't give us a tray icon, in which case the app just shows its
+        /// window normally.
+        ///
+        /// Must be called on the thread that runs the window's event loop
+        /// (which is where eframe calls us from), because Windows delivers
+        /// tray messages to that thread.
+        pub fn new() -> Option<Tray> {
+            let show = MenuItem::new("Show Password Manager", true, None);
+            let quit = MenuItem::new("Quit", true, None);
+            let show_id = show.id().clone();
+            let quit_id = quit.id().clone();
+
+            let menu = Menu::new();
+            menu.append(&show).ok()?;
+            menu.append(&PredefinedMenuItem::separator()).ok()?;
+            menu.append(&quit).ok()?;
+
+            let icon = TrayIconBuilder::new()
+                .with_tooltip("Password Manager")
+                .with_icon(lock_icon())
+                .with_menu(Box::new(menu))
+                // Left-click opens the window; the menu is for right-click only.
+                .with_menu_on_left_click(false)
+                .build()
+                .ok()?;
+
+            Some(Tray { _icon: icon, show_id, quit_id })
+        }
+
+        /// Check for a tray click or menu choice since last frame.
+        pub fn poll(&self) -> Action {
+            // Menu choices first (Show / Quit).
+            while let Ok(event) = MenuEvent::receiver().try_recv() {
+                if event.id == self.quit_id {
+                    return Action::Quit;
+                }
+                if event.id == self.show_id {
+                    return Action::Show;
+                }
+            }
+            // A left-click (on the icon itself) opens the window.
+            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    return Action::Show;
+                }
+            }
+            Action::None
+        }
+    }
+
+    /// Draw a small padlock icon (32x32) in code, so the app stays a single
+    /// .exe with no image file to ship alongside it.
+    fn lock_icon() -> Icon {
+        const SIZE: i32 = 32;
+        let body = [63u8, 81, 181, 255]; // indigo
+        let hole = [235u8, 238, 250, 255]; // near-white
+        let clear = [0u8, 0, 0, 0];
+
+        let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let px = pixel(x, y, &body, &hole, &clear);
+                rgba.extend_from_slice(&px);
+            }
+        }
+        // from_rgba only fails if the length doesn't match the size, which it
+        // always does here.
+        Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).expect("32x32 icon")
+    }
+
+    /// Decide one pixel's color: the shackle (the loop on top), the body (the
+    /// rounded block) and a keyhole, all drawn with simple distance checks.
+    fn pixel(x: i32, y: i32, body: &[u8; 4], hole: &[u8; 4], clear: &[u8; 4]) -> [u8; 4] {
+        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+
+        // Shackle: the top half of a ring centered just above the body.
+        let d = ((fx - 16.0).powi(2) + (fy - 13.0).powi(2)).sqrt();
+        if fy <= 13.0 && (6.0..=8.5).contains(&d) {
+            return *body;
+        }
+
+        // Body: a rounded rectangle.
+        let in_x = (7..=25).contains(&x);
+        let in_y = (13..=27).contains(&y);
+        let rounded_corner = !(9..=23).contains(&x) && (y > 25);
+        if in_x && in_y && !rounded_corner {
+            // Keyhole: a small circle with a short stem, cut into the body.
+            let kd = ((fx - 16.0).powi(2) + (fy - 19.0).powi(2)).sqrt();
+            let stem = (15..=17).contains(&x) && (19..=24).contains(&y);
+            if kd <= 2.2 || stem {
+                return *hole;
+            }
+            return *body;
+        }
+
+        *clear
+    }
+}
+
 fn main() -> eframe::Result {
     // An optional file name after the program name picks the vault file.
     let vault_path = std::env::args().nth(1).unwrap_or_else(|| "my-passwords.pmv".to_string());
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Password Manager")
-            .with_inner_size([860.0, 560.0])
-            .with_min_inner_size([600.0, 420.0]),
-        ..Default::default()
-    };
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Password Manager")
+        .with_inner_size([860.0, 560.0])
+        .with_min_inner_size([600.0, 420.0]);
+
+    // On Windows the app starts hidden in the system tray; the tray icon
+    // opens the window. Everywhere else it opens as a normal window.
+    #[cfg(windows)]
+    {
+        viewport = viewport.with_visible(false);
+    }
+
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
 
     eframe::run_native(
         "Password Manager",
@@ -82,6 +232,18 @@ struct App {
     working: Option<Working>,
     /// A password we copied, waiting to be cleared off the clipboard.
     copied: Option<Copied>,
+    /// The system-tray icon (Windows only). `None` if the tray wasn't
+    /// available, in which case we just show the window.
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
+    /// Whether the window is currently shown (Windows only). It starts hidden
+    /// in the tray.
+    #[cfg(windows)]
+    visible: bool,
+    /// Set when the user chose Quit, so the next close actually exits instead
+    /// of hiding back to the tray (Windows only).
+    #[cfg(windows)]
+    quitting: bool,
 }
 
 #[derive(Default)]
@@ -174,6 +336,12 @@ impl App {
             main_screen: MainScreen::default(),
             working: None,
             copied: None,
+            #[cfg(windows)]
+            tray: tray::Tray::new(),
+            #[cfg(windows)]
+            visible: false,
+            #[cfg(windows)]
+            quitting: false,
         }
     }
 
@@ -191,6 +359,62 @@ impl App {
         self.copied = None;
         self.lock_screen.notice = notice;
         self.lock_screen.focus_password = true;
+    }
+
+    // ----- The system tray (Windows only) ----------------------------------
+
+    /// Act on tray clicks and the window's close button once per frame.
+    #[cfg(windows)]
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+
+        // No tray icon means there's nowhere to hide to, so show the window.
+        if self.tray.is_none() && !self.visible {
+            self.show_window(ctx);
+        }
+
+        // A tray click or menu choice. Poll into a value first so we're not
+        // still borrowing `self.tray` when we call `self` methods below.
+        if let Some(action) = self.tray.as_ref().map(tray::Tray::poll) {
+            match action {
+                tray::Action::Show => self.show_window(ctx),
+                tray::Action::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                tray::Action::None => {}
+            }
+        }
+
+        // The window's X button hides back to the tray instead of quitting,
+        // unless the user chose Quit from the menu.
+        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide_window(ctx);
+        }
+
+        // Keep getting woken while hidden so a tray click opens the window
+        // without a noticeable delay.
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    /// Show and focus the window.
+    #[cfg(windows)]
+    fn show_window(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+        self.visible = true;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    /// Hide the window back to the tray and lock the vault, so opening it
+    /// again asks for the master password.
+    #[cfg(windows)]
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+        self.visible = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.lock(None);
     }
 
     // ----- Unlocking and creating ------------------------------------------
@@ -662,6 +886,9 @@ impl eframe::App for App {
     /// Runs before every redraw, and also every so often while the window is
     /// minimised. This is where the timers live.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.handle_tray(ctx);
+
         self.check_background_work();
 
         // Clear the clipboard once its 20 seconds are up.
