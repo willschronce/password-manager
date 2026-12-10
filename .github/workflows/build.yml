@@ -1,0 +1,64 @@
+# This is a GitHub Actions workflow: a set of steps GitHub runs for you on its
+# own computers whenever you push code. This one builds the Windows programs,
+# runs the tests, and saves the finished .exe files so anyone can download them
+# without installing Rust.
+#
+# You can watch it run on the "Actions" tab of the repository on GitHub.
+
+name: Build the Windows apps
+
+# When should this run?
+on:
+  push:
+    branches: [main] # every push to the main branch
+    tags: ["v*"] # and whenever a version tag like v0.1.0 is pushed
+  workflow_dispatch: {} # also lets you start it by hand from the Actions tab
+
+# Allow the release step below to attach files to a release.
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Build and test on Windows
+    runs-on: windows-latest # a real Windows machine, rented from GitHub
+
+    steps:
+      # 1. Get a copy of the code onto that machine.
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      # 2. Run the automated tests. If any fail, the build stops here.
+      - name: Run the tests
+        run: cargo test --release
+
+      # 3. Build both finished programs in "release" mode (optimised, no
+      #    console window on the desktop app).
+      - name: Build the apps
+        run: cargo build --release --bin pm-gui --bin pm
+
+      # 4. Save the two .exe files so you can download them from the run's page
+      #    (under "Artifacts"). Rust puts release builds in target\release.
+      - name: Save the .exe files
+        uses: actions/upload-artifact@v4
+        with:
+          name: password-manager-windows
+          path: |
+            target/release/pm-gui.exe
+            target/release/pm.exe
+
+      # 5. Only when a version tag (like v0.1.0) is pushed: make a GitHub
+      #    "Release" and attach the .exe files, so other people can download
+      #    them from a clean page. `gh` is GitHub's command-line tool, already
+      #    installed on the runner; GITHUB_TOKEN lets it act on this repo.
+      - name: Attach the .exe files to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >
+          gh release create ${{ github.ref_name }}
+          target/release/pm-gui.exe target/release/pm.exe
+          --title ${{ github.ref_name }}
+          --generate-notes
+          || gh release upload ${{ github.ref_name }}
+          target/release/pm-gui.exe target/release/pm.exe --clobber

@@ -186,11 +186,34 @@ cargo build --release --bin pm-gui
 ```
 
 This makes `target\release\pm-gui.exe`, a single file with nothing else to
-install. You can copy it anywhere, or right-click it and pin it to Start. When
-you start it by double-clicking, it looks for `my-passwords.pmv` next to the
-`.exe`, so either copy your password file there or type its full path in the
-Password file box, like
+install (no runtime, no extra DLLs). You can copy it anywhere, or right-click it
+and pin it to Start. When you start it by double-clicking, it looks for
+`my-passwords.pmv` next to the `.exe`, so either copy your password file there or
+type its full path in the Password file box, like
 `C:\Users\you\Documents\password-manager\my-passwords.pmv`.
+
+**Getting the .exe without installing Rust (for other people):**
+
+Not everyone wants to install Rust just to run the app. So GitHub builds the
+`.exe` for you automatically, on its own Windows machine, every time the code
+changes. The setup for that lives in `.github/workflows/build.yml`.
+
+- **From a build run:** open the repository on GitHub, click the **Actions**
+  tab, open the newest "Build the Windows apps" run, and download
+  **password-manager-windows** under *Artifacts*. It's a zip with `pm-gui.exe`
+  (the desktop app) and `pm.exe` (the command-line one) inside.
+- **From a release:** when a version tag like `v0.1.0` is pushed, the same build
+  makes a **Release** with both `.exe` files attached, so anyone can download
+  `pm-gui.exe` straight from the repository's Releases page and double-click it.
+  No GitHub account needed.
+
+One honest heads-up: the `.exe` isn't code-signed, so the first time someone
+runs it, Windows SmartScreen may say "Windows protected your PC" from an
+"unknown publisher". That's not a sign anything's wrong; it's Windows warning
+that it doesn't recognise who built it. They click **More info**, then **Run
+anyway**. Proper signing costs money and comes later; it ties back to the trust
+question above, since signing is how Windows knows a program really came from
+who it claims.
 
 ### Part 5: try the command-line app
 
@@ -260,6 +283,12 @@ watch that test fail, because now the vault *does* open. Then change it back.
 
 Only if you have a YubiKey. Skip this otherwise; everything above works without one.
 
+**Important:** the normal app and the downloaded `.exe` do *not* include YubiKey
+support. It's off by default because it pulls in USB libraries and needs the
+special build below. In the desktop app, if you build it the normal way, the
+YubiKey box is replaced by a note telling you this. To actually use a YubiKey
+you have to build with `--features yubikey`, as shown here.
+
 1. In the free **YubiKey Manager** app, set up **slot 2** for
    **challenge-response (HMAC-SHA1)**. This changes a setting on your
    YubiKey, so only do it if slot 2 isn't already in use.
@@ -269,9 +298,17 @@ Only if you have a YubiKey. Skip this otherwise; everything above works without 
    cargo run --features yubikey -- --file yubi-passwords.pmv list
    ```
 
+For the desktop app with YubiKey support:
+```
+cargo run --features yubikey --bin pm-gui
+```
+
 This part couldn't be tested where it was written, because no YubiKey was
-available there. On Windows it may need extra USB driver setup to work. If
-you see an error, send it to me before changing any drivers.
+available there. On Windows the challenge-response feature often needs a USB
+driver change (a tool called Zadig points the YubiKey's interface at a driver
+the USB library can talk to), which is fiddly and easy to get wrong. If you see
+an error, send me the exact words before changing any drivers, so we fix the
+right thing.
 
 ## Commands
 
