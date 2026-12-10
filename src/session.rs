@@ -9,9 +9,11 @@
 //! - every time you use the vault, the "last used" time is reset, and
 //! - before handing the vault out, it checks whether too much time has passed.
 //!
-//! The command-line app adds the background part: while it waits for you to
-//! type, it wakes up when the time runs out and locks the session (see
-//! `run_open` in src/main.rs).
+//! The apps add the background part. The command-line app wakes up when the
+//! time runs out while it waits for you to type (see `run_open` in
+//! src/main.rs). The desktop app checks about once a second, counts any mouse
+//! or keyboard activity in its window as use, and locks when the time is up
+//! (see src/gui.rs).
 
 use std::time::{Duration, Instant};
 
@@ -49,6 +51,32 @@ impl Session {
             self.last_used = Instant::now();
         }
         self.vault.as_mut()
+    }
+
+    /// Get the vault WITHOUT counting it as use, so the idle timer keeps
+    /// running. The desktop app redraws its window many times a second; if
+    /// every redraw counted as use, it would never lock. Locks first if the
+    /// time is already up.
+    pub fn peek(&mut self) -> Option<&mut Vault> {
+        self.check_idle();
+        self.vault.as_mut()
+    }
+
+    /// Count this moment as use (for example, you moved the mouse or pressed
+    /// a key in the app's window), which restarts the idle timer. Does
+    /// nothing if the time already ran out: an expired session stays expired.
+    pub fn touch(&mut self) {
+        if !self.check_idle() {
+            self.last_used = Instant::now();
+        }
+    }
+
+    /// Lock if the idle time has run out. Returns `true` if it's locked.
+    pub fn check_idle(&mut self) -> bool {
+        if self.vault.is_some() && self.idle_time_left().is_zero() {
+            self.lock();
+        }
+        self.is_locked()
     }
 
     /// How long until it auto-locks. Zero means the time is up.

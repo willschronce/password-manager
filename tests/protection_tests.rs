@@ -23,7 +23,8 @@ struct FakeKey {
 
 impl HardwareKey for FakeKey {
     fn respond(&self, challenge: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        let answer: Vec<u8> = challenge.iter().map(|b| b ^ self.secret).chain([self.secret; 4]).collect();
+        let answer: Vec<u8> =
+            challenge.iter().map(|b| b ^ self.secret).chain([self.secret; 4]).collect();
         Ok(Zeroizing::new(answer))
     }
 }
@@ -62,6 +63,38 @@ fn using_the_session_resets_the_idle_timer() {
 }
 
 #[test]
+fn peeking_does_not_reset_the_idle_timer() {
+    // The desktop app looks at the vault on every redraw. That must NOT keep
+    // it unlocked forever.
+    let mut session = Session::new(vault_with_one_entry(), Duration::from_millis(300));
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(100));
+        let _ = session.peek();
+    }
+    thread::sleep(Duration::from_millis(100));
+    assert!(session.peek().is_none(), "peeking should not have kept it unlocked");
+    assert!(session.is_locked());
+}
+
+#[test]
+fn touching_resets_the_timer_but_cannot_revive_an_expired_session() {
+    let mut session = Session::new(vault_with_one_entry(), Duration::from_millis(300));
+
+    // Activity every 100 ms keeps it open.
+    for _ in 0..5 {
+        thread::sleep(Duration::from_millis(100));
+        session.touch();
+        assert!(!session.check_idle(), "activity should keep it unlocked");
+    }
+
+    // Once the time runs out, a late touch must not bring it back.
+    thread::sleep(Duration::from_millis(400));
+    session.touch();
+    assert!(session.is_locked());
+    assert!(session.peek().is_none());
+}
+
+#[test]
 fn locking_by_hand_works() {
     let mut session = Session::new(vault_with_one_entry(), Duration::from_secs(60));
     session.lock();
@@ -73,7 +106,8 @@ fn locking_by_hand_works() {
 #[test]
 fn hardware_key_vault_needs_the_key() {
     let key = FakeKey { secret: 42 };
-    let mut vault = Vault::create_with_key(MASTER, KdfParams::fast_for_tests(), Some(&key)).unwrap();
+    let mut vault =
+        Vault::create_with_key(MASTER, KdfParams::fast_for_tests(), Some(&key)).unwrap();
     vault.add_entry(Entry::new("Email", "will", "hunter2-but-longer"));
     let file = vault.to_bytes().unwrap();
 
