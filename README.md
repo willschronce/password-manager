@@ -4,12 +4,16 @@ A password manager you run yourself. All your passwords live in **one encrypted
 file** on your own computer. Only your **master password** (and, if you choose,
 a **YubiKey**) can open it. Nothing is sent anywhere.
 
-It's written in Rust and comes as two programs that share the same vault:
+It's written in Rust and comes as two programs that share the same password file:
 
 - **`pm-gui`**, a desktop app with a window: your logins in a searchable list,
   copy buttons, a password generator, and auto-lock.
 - **`pm`**, a command-line app: you type commands like `pm add Email` in
   PowerShell.
+
+That encrypted password file is the technical heart of the project. In the code
+it's called the *vault*, so you'll see that word in the source and in the deeper
+sections below. On screen, it's just "your password file".
 
 ![The desktop app, showing a list of logins and one login's details](docs/screenshot.png)
 
@@ -151,10 +155,11 @@ cargo run --bin pm-gui
 
 The first time it builds for a minute, then a window opens.
 
-1. **Create a vault.** The app looks for `my.vault` in this folder. If there
-   isn't one, it asks you to choose a master password and type it twice. Use
-   a test password for now, at least 12 characters. If you already made
-   `my.vault` with the command-line app, it asks for that password instead.
+1. **Set up your passwords.** The app looks for `my-passwords.pmv` in this
+   folder. If there isn't one, it asks you to choose a master password and type
+   it twice. Use a test password for now, at least 12 characters. If you already
+   made a password file with the command-line app, type its name in the
+   **Password file** box and it asks for that password instead.
 2. **Add a few logins** with **+ New login**. Try **Generate** for one of them,
    and move the slider to change the length. Click **Save**.
 3. **Search:** type part of a name in the Search box at the top.
@@ -168,11 +173,11 @@ The first time it builds for a minute, then a window opens.
 7. **Auto-lock:** leave the window alone, without touching the mouse or
    keyboard over it, for 5 minutes. It locks itself and says "Locked after 5
    minutes idle." The bar at the bottom shows how long is left.
-8. **Both apps share the vault.** Close the window and run
+8. **Both apps share the file.** Close the window and run
    `cargo run -- list`: you'll see the logins you added in the window.
 
-To open a different vault file, type its path in the **Vault file** box, or
-start the app with `cargo run --bin pm-gui -- other.vault`.
+To open a different password file, type its path in the **Password file** box,
+or start the app with `cargo run --bin pm-gui -- other-passwords.pmv`.
 
 **Make it a real app you can double-click:**
 
@@ -182,19 +187,21 @@ cargo build --release --bin pm-gui
 
 This makes `target\release\pm-gui.exe`, a single file with nothing else to
 install. You can copy it anywhere, or right-click it and pin it to Start. When
-you start it by double-clicking, it looks for `my.vault` next to the `.exe`, so
-either copy your vault there or type its full path in the Vault file box, like
-`C:\Users\you\Documents\password-manager\my.vault`.
+you start it by double-clicking, it looks for `my-passwords.pmv` next to the
+`.exe`, so either copy your password file there or type its full path in the
+Password file box, like
+`C:\Users\you\Documents\password-manager\my-passwords.pmv`.
 
 ### Part 5: try the command-line app
 
 You'll run the app with `cargo run --`. Everything after the `--` goes to the
-app. Your vault will be a file called `my.vault` in this folder.
+app. Your passwords will be saved in a file called `my-passwords.pmv` in this
+folder.
 
 **When you type a password, nothing appears on screen. That's on purpose.**
 Just type it and press Enter.
 
-1. **Create your vault.** Use a test master password for now, at least 12
+1. **Set up your password file.** Use a test master password for now, at least 12
    characters, like four random words:
    ```
    cargo run -- init
@@ -242,7 +249,7 @@ Just type it and press Enter.
     cargo run -- --help
     ```
 
-When you're done testing, you can delete `my.vault` to start fresh.
+When you're done testing, you can delete `my-passwords.pmv` to start fresh.
 
 **A fun experiment:** open `tests/vault_tests.rs`, find `wrong_password_fails`,
 and change `"correct horse battery stapler"` to the right password,
@@ -258,8 +265,8 @@ Only if you have a YubiKey. Skip this otherwise; everything above works without 
    YubiKey, so only do it if slot 2 isn't already in use.
 2. Build with YubiKey support and make a separate test vault:
    ```
-   cargo run --features yubikey -- --vault yubi.vault init --hardware-key
-   cargo run --features yubikey -- --vault yubi.vault list
+   cargo run --features yubikey -- --file yubi-passwords.pmv init --hardware-key
+   cargo run --features yubikey -- --file yubi-passwords.pmv list
    ```
 
 This part couldn't be tested where it was written, because no YubiKey was
@@ -270,7 +277,7 @@ you see an error, send it to me before changing any drivers.
 
 | Command | What it does |
 |---|---|
-| `pm init` | Create a new vault (add `--hardware-key` to require a YubiKey) |
+| `pm init` | Create a new password file (add `--hardware-key` to require a YubiKey) |
 | `pm add NAME -u USER` | Save a login; asks for its password (`-g` generates one) |
 | `pm list` | List names and usernames |
 | `pm get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
@@ -280,7 +287,8 @@ you see an error, send it to me before changing any drivers.
 | `pm open` | Stay unlocked and type commands; auto-locks after 5 idle minutes |
 | `pm-gui` | The desktop app (`cargo run --bin pm-gui`) |
 
-Every command takes `--vault FILE` to use a different vault file.
+Every command takes `--file NAME` to use a different password file. (The old
+name `--vault` still works.)
 
 ## Known limits
 
@@ -289,8 +297,8 @@ Every command takes `--vault FILE` to use a different vault file.
 - The desktop app can't use a YubiKey vault unless it was built with
   `--features yubikey`, the same as the command-line app.
 - Memory wiping is best effort (see the threat model).
-- There's no backup copy of the previous vault file yet. Back up `my.vault`
-  yourself once you store real passwords.
+- There's no backup copy of the previous password file yet. Back up
+  `my-passwords.pmv` yourself once you store real passwords.
 
 ## What comes next
 
