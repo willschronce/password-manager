@@ -29,9 +29,11 @@ The quickest way to try it, with no toolchain to install:
 2. Download `pm-gui.exe` (desktop app) or `pm.exe` (command line).
 3. Double-click `pm-gui.exe`.
 
-Every push to the project is also built automatically by GitHub Actions on a
-Windows runner; the latest development build is available as the
-**password-manager-windows** artifact under the
+The [Releases page](https://github.com/willschronce/password-manager/releases)
+always has the latest tagged version; see [CHANGELOG.md](CHANGELOG.md) for
+what changed in each one. Every push to `main` is also built automatically by
+GitHub Actions on a Windows runner, so the newest in-progress build is
+available as the **password-manager-windows** artifact under the
 [Actions](https://github.com/willschronce/password-manager/actions) tab.
 
 > **Note:** the executables are not yet code-signed, so Windows SmartScreen may
@@ -212,8 +214,9 @@ preferred.
 password-manager/
 ├── Cargo.toml              project manifest and dependencies
 ├── Cargo.lock              pinned dependency versions (reproducible builds)
+├── CHANGELOG.md            what changed in each version
 ├── src/
-│   ├── gui.rs              the pm-gui desktop app (window, widgets, state)
+│   ├── gui.rs              the pm-gui desktop app (window, widgets, Windows tray)
 │   ├── main.rs             the pm command-line interface
 │   ├── lib.rs              library root and public API overview
 │   ├── vault.rs            create, save and unlock — the encryption core
