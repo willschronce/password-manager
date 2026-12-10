@@ -1,352 +1,232 @@
-# pm: a self-hosted password manager
+# pm — a self-hosted password manager
 
-A password manager you run yourself. All your passwords live in **one encrypted
-file** on your own computer. Only your **master password** (and, if you choose,
-a **YubiKey**) can open it. Nothing is sent anywhere.
+[![Build](https://github.com/willschronce/password-manager/actions/workflows/build.yml/badge.svg)](https://github.com/willschronce/password-manager/actions/workflows/build.yml)
 
-It's written in Rust and comes as two programs that share the same password file:
+A password manager you run entirely yourself. Every login lives in a single
+encrypted file on your own computer, opened only by your master password — and,
+optionally, a YubiKey. Nothing is ever sent to a server.
 
-- **`pm-gui`**, a desktop app with a window: your logins in a searchable list,
-  copy buttons, a password generator, and auto-lock.
-- **`pm`**, a command-line app: you type commands like `pm add Email` in
-  PowerShell.
+Written in Rust, it ships as two programs that share the same encrypted file:
 
-That encrypted password file is the technical heart of the project. In the code
-it's called the *vault*, so you'll see that word in the source and in the deeper
-sections below. On screen, it's just "your password file".
+- **`pm-gui`** — a desktop app: your logins in a searchable list, with copy
+  buttons, a password generator, and automatic locking.
+- **`pm`** — a command-line tool: commands such as `pm add Email`, for scripts
+  and terminals.
 
 ![The desktop app, showing a list of logins and one login's details](docs/screenshot.png)
 
-## What's in here
+The encrypted file is called the *vault* throughout the source code; in the
+apps it is shown simply as "your password file".
 
-```
-password-manager/
-├── Cargo.toml                 the project's "recipe card": name and libraries used
-├── Cargo.lock                 the exact library versions, so builds are repeatable
-├── src/
-│   ├── gui.rs                 the `pm-gui` desktop app: the window, buttons and text boxes
-│   ├── main.rs                the `pm` command-line app: commands and hidden password prompts
-│   ├── lib.rs                 start here: the big picture, in plain words
-│   ├── vault.rs               create, save and unlock (where the encryption happens)
-│   ├── format.rs              the vault file layout, byte by byte
-│   ├── session.rs             auto-lock after 5 idle minutes
-│   ├── hardware.rs            optional YubiKey support
-│   ├── generator.rs           strong random passwords
-│   ├── clipboard.rs           copy a password, then clear it after 20 seconds
-│   └── error.rs               the things that can go wrong, with friendly messages
-├── tests/
-│   ├── vault_tests.rs         4 tests: create, unlock, wrong password, edited file
-│   ├── protection_tests.rs    13 tests: auto-lock, hardware key, password change...
-│   └── cli_tests.rs           4 tests that run the real `pm` program
-└── examples/
-    └── demo.rs                a short program that shows the vault working
-```
+## Download (Windows)
 
-A good reading order: `src/lib.rs`, then `tests/vault_tests.rs` (to see what
-the code promises), then `src/vault.rs`, `src/session.rs`, `src/gui.rs` and
-`src/main.rs`.
+The quickest way to try it, with no toolchain to install:
 
-## How it keeps your passwords safe
+1. Open the [Releases page](https://github.com/willschronce/password-manager/releases).
+2. Download `pm-gui.exe` (desktop app) or `pm.exe` (command line).
+3. Double-click `pm-gui.exe`.
 
-1. Your master password goes through **Argon2id**, which turns it into a key.
-   It's slow and memory-hungry on purpose (256 MiB and about half a second per
-   try), so someone who steals the file can only make a few guesses per second.
-2. That key unlocks a second, random key, the **vault key**. Changing your
-   master password only re-locks this one small key.
-3. The vault key encrypts your logins with **XChaCha20-Poly1305**, which also
-   stamps them with a tag. If anyone changes even one byte of the file,
-   unlocking fails.
-4. **Optional YubiKey:** the key's answer to a challenge is mixed into step 1,
-   so the file plus your password still isn't enough without the key.
-5. **Auto-lock:** `pm open` locks itself after 5 minutes without a command.
-6. **Memory wiping:** keys, passwords and decrypted logins are overwritten with
-   zeros as soon as they're no longer needed.
+Every push to the project is also built automatically by GitHub Actions on a
+Windows runner; the latest development build is available as the
+**password-manager-windows** artifact under the
+[Actions](https://github.com/willschronce/password-manager/actions) tab.
 
-Nothing secret is ever saved to disk, not even a hash of your master password.
-The code never invents its own encryption: every building block comes from the
-well-known RustCrypto libraries.
+> **Note:** the executables are not yet code-signed, so Windows SmartScreen may
+> warn ("Windows protected your PC", unknown publisher) on first launch. This is
+> expected for an unsigned build — choose **More info → Run anyway**. Code
+> signing is on the roadmap.
 
-## Threat model: what it protects against, and what it doesn't
+## Security design
 
-No password manager can be fully safe from malware that's already running on
-your computer. It's the same reason video games with copy protection still get
-cracked: anything that runs on your own machine can be watched there. A vault
-has it harder still, because it has to unlock your passwords on that machine.
-What we *can* do is keep the vault locked as much as possible and make a
-stolen file useless.
+1. The master password is stretched with **Argon2id** (256 MiB of memory, three
+   passes), which makes each guess cost roughly half a second and 256 MiB of
+   RAM — so an attacker with the file can only try a few guesses per second.
+2. That derived key wraps a second, random **vault key**. Changing the master
+   password only re-wraps this small key, so the stored logins never have to be
+   re-encrypted.
+3. The vault key encrypts the logins with **XChaCha20-Poly1305**, an
+   authenticated cipher. Altering a single byte of the file makes decryption
+   fail.
+4. **Optional YubiKey:** a challenge-response from the key is mixed into step 1,
+   so the file and master password together are still not enough without the
+   physical key.
+5. **Automatic locking:** an open session locks itself after five idle minutes.
+6. **Memory hygiene:** keys, passwords and decrypted logins are zeroed as soon
+   as they are no longer needed.
+
+Nothing secret is written to disk — not even a hash of the master password. All
+cryptographic primitives come from the [RustCrypto](https://github.com/RustCrypto)
+libraries; the project implements no cryptography of its own.
+
+## Threat model
+
+No password manager can fully defend against malware already running on the
+machine, because the vault must ultimately be decrypted there. The goal is to
+keep the vault locked as much as possible and to make a stolen file useless.
 
 | Situation | Protected? | Why |
 |---|---|---|
-| Laptop stolen, or the vault file is copied | Yes | The file is only encrypted data, and each password guess costs about half a second and 256 MiB of memory |
-| A backup or cloud copy of the file leaks | Yes | Same: nothing readable is stored |
-| Someone learns your master password but doesn't have the file | Yes | The file never leaves your PC |
-| Someone gets the file AND your master password | Only with a YubiKey | With a YubiKey vault, they'd also need the physical key |
-| Someone edits the vault file | Detected | The tag check fails and it refuses to open |
-| Someone uses your PC while the vault is open (in the app or `pm open`) | Partly | Auto-lock after 5 idle minutes shrinks that window; it can't close it |
-| A copied password left on the clipboard | Partly | Cleared after 20 seconds, and Windows is asked to keep it out of clipboard history, but other apps can read it during those 20 seconds |
-| Malware or a keylogger on your PC | No | It can see you type the master password, or read memory while the vault is open. A YubiKey stops a copied file being opened elsewhere later, but not malware watching while you unlock |
-| A weak master password | No | Someone with the file can keep guessing offline; the app requires at least 12 characters |
-| You forget the master password | No | There's no recovery, by design. Write it down somewhere safe at home |
+| Laptop stolen, or the vault file copied | Yes | The file is encrypted data only; each guess costs ~0.5 s and 256 MiB |
+| A backup or cloud copy of the file leaks | Yes | Same — nothing readable is stored |
+| Master password known, but the file is not available | Yes | The file never leaves the device |
+| Both the file and the master password are obtained | Only with a YubiKey | A YubiKey vault also requires the physical key |
+| The vault file is modified | Detected | Authentication fails and the file refuses to open |
+| The machine is used while the vault is unlocked | Partly | Auto-lock after five idle minutes narrows, but cannot close, this window |
+| A copied password left on the clipboard | Partly | Cleared after 20 seconds, and excluded from Windows clipboard history, but readable by other apps during those 20 seconds |
+| Malware or a keylogger on the machine | No | It can observe the master password being typed, or read memory while the vault is open |
+| A weak master password | No | Offline guessing remains possible; a minimum of 12 characters is enforced |
+| A forgotten master password | No | There is no recovery, by design |
 
-Also out of scope: someone with physical access to your RAM, compromised
-hardware, or a compromised Windows install. Memory wiping is best effort:
-Windows may already have copied memory to disk (the page file) before it's
-wiped, and the window library (egui) keeps its own short-lived copies of what's
-in its text boxes, which our code can't reach to wipe.
+Also out of scope: physical access to RAM, compromised hardware, and a
+compromised operating system. Memory zeroing is best-effort — the OS may page
+memory to disk before it is wiped, and the GUI toolkit (egui) keeps short-lived
+copies of text-box contents that the project's code cannot reach.
 
-## Test it on your Windows PC
+## Building from source
 
-Take it one part at a time. If anything shows an error, copy the whole message
-and send it to me.
+### Prerequisites
 
-### Part 1: install Rust (about 15 minutes, once)
-
-1. Go to https://rustup.rs and download **rustup-init.exe**.
-2. Run it. If it offers to install the **Visual Studio C++ build tools**, say
-   yes. Rust needs them on Windows. This part can take a while.
-3. When it asks how to install, press **Enter** for the default.
-4. **Close any PowerShell windows** and open a new one (Start menu, type
-   *PowerShell*, press Enter). A new window is needed so it finds Rust.
-5. Type this and press Enter:
-   ```
-   cargo --version
-   ```
-   You should see something like `cargo 1.97.0`. If it says "not recognized",
-   restart your PC and try again.
-
-Optional but nice: install **VS Code** from https://code.visualstudio.com and
-add the **rust-analyzer** extension, so you can read the code with colours.
-
-### Part 2: put the project on your PC
-
-1. Download **password-manager.zip** from Claude, or from the GitHub page
-   (green **Code** button, then **Download ZIP**).
-2. Right-click it, choose **Extract All**, and extract it into your
-   **Documents** folder. You should end up with
-   `Documents\password-manager\Cargo.toml`. Windows sometimes makes a folder
-   inside a folder, or names it `password-manager-main` (from GitHub). Rename
-   or move things until `Cargo.toml` sits directly inside
-   `Documents\password-manager`.
-3. In PowerShell, go into that folder:
-   ```
-   cd $HOME\Documents\password-manager
-   ```
-   (`cd` means "change directory", or "go into this folder".)
-
-### Part 3: run the automated tests
+Install the Rust toolchain from [rustup.rs](https://rustup.rs). On Windows,
+accept the Visual Studio C++ build tools when prompted, then open a new terminal
+and confirm the install:
 
 ```
-cargo test
+cargo --version
 ```
 
-The first time, Cargo downloads the libraries and builds everything, which
-takes a few minutes (longer than before, because the desktop app adds the
-libraries that draw windows). Then you should see several lines starting with
-`test result: ok`. Three of them say `4 passed`, `13 passed` and `4 passed`:
-that's **21 tests, 0 failed**. (The others say `0 passed`, which is fine:
-those groups have no tests yet.) The order of the lines can change from run to
-run, which is normal.
-
-### Part 4: try the desktop app
+### Build and test
 
 ```
-cargo run --bin pm-gui
+cargo test                      # run the test suite (21 tests)
+cargo build --release           # build both pm and pm-gui
+cargo run --bin pm-gui          # launch the desktop app
 ```
 
-The first time it builds for a minute, then a window opens.
+The release build produces `target/release/pm-gui.exe` and
+`target/release/pm.exe` — self-contained executables with no runtime or extra
+DLLs to ship.
 
-1. **Set up your passwords.** The app looks for `my-passwords.pmv` in this
-   folder. If there isn't one, it asks you to choose a master password and type
-   it twice. Use a test password for now, at least 12 characters. If you already
-   made a password file with the command-line app, type its name in the
-   **Password file** box and it asks for that password instead.
-2. **Add a few logins** with **+ New login**. Try **Generate** for one of them,
-   and move the slider to change the length. Click **Save**.
-3. **Search:** type part of a name in the Search box at the top.
-4. **Look at a login:** click it in the list. **Show** reveals the password,
-   **Copy** puts it on the clipboard. Paste it into Notepad with **Ctrl+V**.
-   After 20 seconds the app clears the clipboard; press Ctrl+V again and
-   nothing new appears. The bar at the bottom counts down.
-5. **Edit** and **Delete** a login. Delete asks you to confirm first.
-6. **Lock** (top right), then try a wrong master password. It should say
-   "Wrong password or damaged file." Then unlock with the right one.
-7. **Auto-lock:** leave the window alone, without touching the mouse or
-   keyboard over it, for 5 minutes. It locks itself and says "Locked after 5
-   minutes idle." The bar at the bottom shows how long is left.
-8. **Both apps share the file.** Close the window and run
-   `cargo run -- list`: you'll see the logins you added in the window.
+## Usage
 
-To open a different password file, type its path in the **Password file** box,
-or start the app with `cargo run --bin pm-gui -- other-passwords.pmv`.
+### Desktop app
 
-**Make it a real app you can double-click:**
+Launch `pm-gui` (or run `cargo run --bin pm-gui`). On first run it offers to
+create a password file; afterwards it asks for the master password. From the
+window you can add and edit logins, generate passwords, search, copy a password
+to the clipboard (cleared automatically after 20 seconds), and lock the vault.
+It auto-locks after five idle minutes.
+
+By default the app uses `my-passwords.pmv` in the working directory. To use a
+different file, type its path in the **Password file** box, or pass it on the
+command line:
 
 ```
-cargo build --release --bin pm-gui
+cargo run --bin pm-gui -- other-passwords.pmv
 ```
 
-This makes `target\release\pm-gui.exe`, a single file with nothing else to
-install (no runtime, no extra DLLs). You can copy it anywhere, or right-click it
-and pin it to Start. When you start it by double-clicking, it looks for
-`my-passwords.pmv` next to the `.exe`, so either copy your password file there or
-type its full path in the Password file box, like
-`C:\Users\you\Documents\password-manager\my-passwords.pmv`.
+### Command line
 
-**Getting the .exe without installing Rust (for other people):**
+The `pm` tool operates on `my-passwords.pmv` by default. Passwords are not
+echoed while typing.
 
-Not everyone wants to install Rust just to run the app. So GitHub builds the
-`.exe` for you automatically, on its own Windows machine, every time the code
-changes. The setup for that lives in `.github/workflows/build.yml`.
-
-- **From a build run:** open the repository on GitHub, click the **Actions**
-  tab, open the newest "Build the Windows apps" run, and download
-  **password-manager-windows** under *Artifacts*. It's a zip with `pm-gui.exe`
-  (the desktop app) and `pm.exe` (the command-line one) inside.
-- **From a release:** when a version tag like `v0.1.0` is pushed, the same build
-  makes a **Release** with both `.exe` files attached, so anyone can download
-  `pm-gui.exe` straight from the repository's Releases page and double-click it.
-  No GitHub account needed.
-
-One honest heads-up: the `.exe` isn't code-signed, so the first time someone
-runs it, Windows SmartScreen may say "Windows protected your PC" from an
-"unknown publisher". That's not a sign anything's wrong; it's Windows warning
-that it doesn't recognise who built it. They click **More info**, then **Run
-anyway**. Proper signing costs money and comes later; it ties back to the trust
-question above, since signing is how Windows knows a program really came from
-who it claims.
-
-### Part 5: try the command-line app
-
-You'll run the app with `cargo run --`. Everything after the `--` goes to the
-app. Your passwords will be saved in a file called `my-passwords.pmv` in this
-folder.
-
-**When you type a password, nothing appears on screen. That's on purpose.**
-Just type it and press Enter.
-
-1. **Set up your password file.** Use a test master password for now, at least 12
-   characters, like four random words:
-   ```
-   cargo run -- init
-   ```
-2. **Save a login** (it asks for the master password, then the login's password):
-   ```
-   cargo run -- add Email -u you@example.com
-   ```
-3. **Save one with a generated password:**
-   ```
-   cargo run -- add Bank -g
-   ```
-4. **See what's saved** (names only, never passwords):
-   ```
-   cargo run -- list
-   ```
-5. **Copy a password**, then open Notepad and press **Ctrl+V** to paste it.
-   Leave PowerShell open. After 20 seconds it says "Clipboard cleared"; press
-   Ctrl+V in Notepad again and nothing new appears.
-   ```
-   cargo run -- get Email
-   ```
-6. **Try a wrong master password.** It should say
-   `Error: wrong password or damaged file`:
-   ```
-   cargo run -- list
-   ```
-7. **Watch auto-lock.** This unlocks once and lets you type commands. Try
-   `list` and `get Bank`, then stop typing for one minute:
-   ```
-   cargo run -- open --idle-minutes 1
-   ```
-   After a minute it prints `Locked after 1 minute idle` and stops. (Normally
-   it waits 5 minutes. Type `lock` to lock straight away.)
-8. **Change the master password** (asks for the current one, then the new one twice):
-   ```
-   cargo run -- passwd
-   ```
-9. **Delete a login:**
-   ```
-   cargo run -- remove Bank
-   ```
-10. **See every command:**
-    ```
-    cargo run -- --help
-    ```
-
-When you're done testing, you can delete `my-passwords.pmv` to start fresh.
-
-**A fun experiment:** open `tests/vault_tests.rs`, find `wrong_password_fails`,
-and change `"correct horse battery stapler"` to the right password,
-`"correct horse battery staple"` (no "r" on the end). Run `cargo test` and
-watch that test fail, because now the vault *does* open. Then change it back.
-
-### Optional: YubiKey (experimental)
-
-Only if you have a YubiKey. Skip this otherwise; everything above works without one.
-
-**Important:** the normal app and the downloaded `.exe` do *not* include YubiKey
-support. It's off by default because it pulls in USB libraries and needs the
-special build below. In the desktop app, if you build it the normal way, the
-YubiKey box is replaced by a note telling you this. To actually use a YubiKey
-you have to build with `--features yubikey`, as shown here.
-
-1. In the free **YubiKey Manager** app, set up **slot 2** for
-   **challenge-response (HMAC-SHA1)**. This changes a setting on your
-   YubiKey, so only do it if slot 2 isn't already in use.
-2. Build with YubiKey support and make a separate test vault:
-   ```
-   cargo run --features yubikey -- --file yubi-passwords.pmv init --hardware-key
-   cargo run --features yubikey -- --file yubi-passwords.pmv list
-   ```
-
-For the desktop app with YubiKey support:
 ```
-cargo run --features yubikey --bin pm-gui
+pm init                         # create a new password file
+pm add Email -u you@example.com # save a login (prompts for its password)
+pm add Bank -g                  # save a login with a generated password
+pm list                         # list names and usernames (never passwords)
+pm get Email                    # copy a password to the clipboard for 20 s
+pm passwd                       # change the master password
+pm remove Bank                  # delete a login
+pm open                         # stay unlocked; auto-locks after 5 idle minutes
+pm generate                     # print a strong random password
+pm --help                       # list every command
 ```
 
-This part couldn't be tested where it was written, because no YubiKey was
-available there. On Windows the challenge-response feature often needs a USB
-driver change (a tool called Zadig points the YubiKey's interface at a driver
-the USB library can talk to), which is fiddly and easy to get wrong. If you see
-an error, send me the exact words before changing any drivers, so we fix the
-right thing.
+Both programs share the same file, so a login added in one appears in the other.
 
-## Commands
+### Command reference
 
-| Command | What it does |
+| Command | Description |
 |---|---|
-| `pm init` | Create a new password file (add `--hardware-key` to require a YubiKey) |
-| `pm add NAME -u USER` | Save a login; asks for its password (`-g` generates one) |
+| `pm init` | Create a new password file (`--hardware-key` requires a YubiKey) |
+| `pm add NAME -u USER` | Save a login; prompts for its password (`-g` generates one) |
 | `pm list` | List names and usernames |
 | `pm get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
 | `pm remove NAME` | Delete a login |
 | `pm generate` | Print a strong random password |
 | `pm passwd` | Change the master password |
-| `pm open` | Stay unlocked and type commands; auto-locks after 5 idle minutes |
-| `pm-gui` | The desktop app (`cargo run --bin pm-gui`) |
+| `pm open` | Stay unlocked and enter commands; auto-locks after 5 idle minutes |
+| `pm-gui` | Launch the desktop app |
 
-Every command takes `--file NAME` to use a different password file. (The old
-name `--vault` still works.)
+Every command accepts `--file NAME` to use a different password file (the older
+`--vault` spelling still works).
 
-## Known limits
+## YubiKey (optional, experimental)
 
-- If you press Ctrl+C while `pm get` is waiting, the clipboard isn't cleared.
-  (Closing the desktop app does clear it.)
-- The desktop app can't use a YubiKey vault unless it was built with
-  `--features yubikey`, the same as the command-line app.
-- Memory wiping is best effort (see the threat model).
-- There's no backup copy of the previous password file yet. Back up
-  `my-passwords.pmv` yourself once you store real passwords.
+Hardware-key support is off by default — it pulls in USB libraries — so the
+standard build and the downloadable `.exe` do **not** include it. In the desktop
+app built the standard way, the YubiKey option is replaced by a note explaining
+this. To enable it, build with the `yubikey` feature:
 
-## What comes next
+```
+cargo run --features yubikey --bin pm-gui
+cargo run --features yubikey -- --file yubi-passwords.pmv init --hardware-key
+```
 
-1. **A security test suite:** a flipped byte in every header field, and a fuzz
-   test that feeds the file reader random garbage.
-2. **Backups and import:** keep the previous vault file on each save, and
-   import a CSV export from another password manager.
-3. **Self-hosted sync:** a small server you run yourself, so the same vault
-   can reach your other devices. The server would only ever see the encrypted
-   file.
+The YubiKey's slot 2 must first be configured for challenge-response
+(HMAC-SHA1) using the YubiKey Manager app.
 
-The plan first said Tauri for the desktop app. It uses **egui** instead: it's
-pure Rust, so there's no web code or Node.js to learn, and the result is one
-`.exe`.
+This path has not yet been tested on hardware. On Windows, challenge-response
+may require a USB driver change (via [Zadig](https://zadig.akeo.ie/)) so the USB
+library can communicate with the key.
+
+## Project layout
+
+```
+password-manager/
+├── Cargo.toml              project manifest and dependencies
+├── Cargo.lock              pinned dependency versions (reproducible builds)
+├── src/
+│   ├── gui.rs              the pm-gui desktop app (window, widgets, state)
+│   ├── main.rs             the pm command-line interface
+│   ├── lib.rs              library root and public API overview
+│   ├── vault.rs            create, save and unlock — the encryption core
+│   ├── format.rs           on-disk vault file format
+│   ├── session.rs          idle auto-lock
+│   ├── hardware.rs         optional YubiKey challenge-response
+│   ├── generator.rs        random password generation
+│   ├── clipboard.rs        copy with timed clear
+│   └── error.rs            error types
+├── tests/
+│   ├── vault_tests.rs      round-trip, wrong password, tamper detection
+│   ├── protection_tests.rs auto-lock, hardware key, password change
+│   └── cli_tests.rs        end-to-end tests of the pm binary
+└── examples/
+    └── demo.rs             a short end-to-end example
+```
+
+A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
+`src/vault.rs`, `src/session.rs`, `src/gui.rs` and `src/main.rs`.
+
+## Roadmap
+
+- **Expanded security tests:** per-field tamper tests and a fuzz test for the
+  file parser.
+- **Backups and import:** retain the previous vault file on each save, and
+  import CSV exports from other password managers.
+- **Self-hosted sync:** a small server, run by the user, to sync the vault
+  across devices. The server would only ever see the encrypted file.
+
+## Known limitations
+
+- Interrupting `pm get` with Ctrl+C leaves the clipboard uncleared (closing the
+  desktop app clears it).
+- The desktop app cannot open a YubiKey vault unless built with
+  `--features yubikey`.
+- Memory zeroing is best-effort (see the threat model).
+- There is no automatic backup of the previous password file yet; back up
+  `my-passwords.pmv` before storing real passwords.
+
+## License
+
+Released under the MIT License. See [LICENSE](LICENSE).

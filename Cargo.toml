@@ -11,6 +11,7 @@ edition = "2024"
 # `cargo run --bin pm-gui` runs the desktop app.
 default-run = "pm"
 description = "A self-hosted password vault: one encrypted file that only your master password can open."
+license = "MIT"
 
 [dependencies]
 # Argon2id: turns your master password into an encryption key, slowly and
