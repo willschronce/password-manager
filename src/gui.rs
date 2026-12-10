@@ -30,8 +30,8 @@ use eframe::egui;
 use zeroize::Zeroizing;
 
 use password_manager::{
-    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, Session, Vault, VaultError, clipboard,
-    connect_hardware_key, generate_password,
+    DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, KdfParams, Session, Vault,
+    VaultError, clipboard, connect_hardware_key, generate_password,
 };
 
 /// The shortest master password we accept (same rule as the command line).
@@ -378,13 +378,23 @@ impl App {
                         "At least {MIN_MASTER_LENGTH} characters. A few random words work well. \
                          There's no way to recover it if you forget it."
                     ));
-                    ui.add_enabled(
-                        !busy,
-                        egui::Checkbox::new(
-                            &mut screen.use_hardware_key,
-                            "Also require my YubiKey (experimental)",
-                        ),
-                    );
+                    if HARDWARE_KEY_SUPPORTED {
+                        ui.add_enabled(
+                            !busy,
+                            egui::Checkbox::new(
+                                &mut screen.use_hardware_key,
+                                "Also require my YubiKey (experimental)",
+                            ),
+                        );
+                    } else {
+                        // This build has no YubiKey support, so don't offer a
+                        // box that can't work. Say how to get a build that does.
+                        screen.use_hardware_key = false;
+                        ui.weak(
+                            "YubiKey support isn't in this build. To add it, rebuild with \
+                             cargo build --release --features yubikey.",
+                        );
+                    }
                     ui.add_space(10.0);
                     create_clicked |= big_button(ui, !busy, "Set up my passwords");
                 }

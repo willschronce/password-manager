@@ -39,6 +39,11 @@ pub trait HardwareKey {
     fn respond(&self, challenge: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError>;
 }
 
+/// Whether this build includes hardware key (YubiKey) support. It's only on
+/// when compiled with `--features yubikey`. The apps use this to show or hide
+/// the YubiKey option, so nobody ticks a box that can't work.
+pub const HARDWARE_KEY_SUPPORTED: bool = cfg!(feature = "yubikey");
+
 /// Find a hardware key to use, if this build supports one.
 ///
 /// `Box<dyn HardwareKey>` means "some kind of hardware key; we'll find out
