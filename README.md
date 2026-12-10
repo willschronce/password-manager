@@ -165,10 +165,15 @@ Every command accepts `--file NAME` to use a different password file (the older
 
 You can require a physical FIDO2 security key — such as a YubiKey 5 — in
 addition to your master password. This uses the key's standard **hmac-secret**
-feature through the operating system's own FIDO2 support, so on Windows it needs
-no drivers and no administrator rights. The downloadable Windows `.exe` is built
-with this turned on, so the desktop app shows a "require a security key" option
-when you create a password file.
+feature over USB. Unlike the older challenge-response method, it needs no USB
+driver change (no Zadig). The downloadable Windows `.exe` is built with this
+turned on, so the desktop app shows a "require a security key" option when you
+create a password file.
+
+> **Windows note:** talking to a security key over USB needs administrator
+> rights on Windows, so run the app as administrator (right-click → *Run as
+> administrator*) when a password file uses a key. On Linux and macOS no special
+> rights are needed.
 
 When you create the file, the app asks the key to make a credential and stores
 the key's non-secret credential id in the file. To unlock, the app asks the same
