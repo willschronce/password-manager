@@ -11,6 +11,8 @@ It's written in Rust and comes as two programs that share the same vault:
 - **`pm`**, a command-line app: you type commands like `pm add Email` in
   PowerShell.
 
+![The desktop app, showing a list of logins and one login's details](docs/screenshot.png)
+
 ## What's in here
 
 ```
