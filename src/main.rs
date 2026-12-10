@@ -54,9 +54,9 @@ const MIN_MASTER_LENGTH: usize = 12;
 #[derive(Parser)]
 #[command(name = "pm", version)]
 struct Cli {
-    /// The vault file to use.
-    #[arg(long, global = true, default_value = "my.vault")]
-    vault: PathBuf,
+    /// The file your passwords are saved in.
+    #[arg(long, global = true, default_value = "my-passwords.pmv", alias = "vault")]
+    file: PathBuf,
 
     /// Read passwords from standard input, one per line, instead of asking.
     /// For automated tests and scripts only, so it's hidden from --help.
@@ -69,7 +69,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a new, empty vault.
+    /// Create a new, empty password file.
     Init {
         /// Also require a YubiKey to unlock (needs a build with --features yubikey).
         #[arg(long)]
@@ -110,7 +110,7 @@ enum Command {
         /// The login's name.
         name: String,
     },
-    /// Print a strong random password (doesn't touch the vault).
+    /// Print a strong random password (doesn't touch your saved passwords).
     Generate {
         /// How many characters.
         #[arg(long, default_value_t = 20)]
@@ -118,7 +118,7 @@ enum Command {
     },
     /// Change the master password.
     Passwd,
-    /// Unlock once and keep using the vault; it locks itself when idle.
+    /// Unlock once and keep using your passwords; it locks itself when idle.
     Open {
         /// Lock after this many minutes without a command.
         #[arg(long, default_value_t = 5)]
@@ -140,7 +140,7 @@ fn main() -> ExitCode {
 
     // `match` picks the code to run for the command you typed.
     let result = match &cli.command {
-        Command::Init { hardware_key } => run_init(&cli.vault, &mut input, *hardware_key),
+        Command::Init { hardware_key } => run_init(&cli.file, &mut input, *hardware_key),
         Command::Add { name, username, url, notes, generate, length } => {
             let entry = Entry {
                 name: name.clone(),
@@ -149,23 +149,23 @@ fn main() -> ExitCode {
                 url: url.clone(),
                 notes: notes.clone(),
             };
-            run_add(&cli.vault, &mut input, entry, *generate, *length)
+            run_add(&cli.file, &mut input, entry, *generate, *length)
         }
-        Command::List => run_list(&cli.vault, &mut input),
-        Command::Get { name, show } => run_get(&cli.vault, &mut input, name, *show),
-        Command::Remove { name } => run_remove(&cli.vault, &mut input, name),
+        Command::List => run_list(&cli.file, &mut input),
+        Command::Get { name, show } => run_get(&cli.file, &mut input, name, *show),
+        Command::Remove { name } => run_remove(&cli.file, &mut input, name),
         Command::Generate { length } => {
             println!("{}", generate_password(*length).as_str());
             Ok(())
         }
-        Command::Passwd => run_passwd(&cli.vault, &mut input),
+        Command::Passwd => run_passwd(&cli.file, &mut input),
         Command::Open { idle_minutes, idle_seconds } => {
             let timeout = match idle_seconds {
                 Some(s) => Duration::from_secs(*s),
                 None if *idle_minutes == 5 => DEFAULT_IDLE_TIMEOUT,
                 None => Duration::from_secs(idle_minutes * 60),
             };
-            run_open(&cli.vault, &mut input, timeout)
+            run_open(&cli.file, &mut input, timeout)
         }
     };
 
@@ -188,11 +188,9 @@ fn main() -> ExitCode {
 fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult<()> {
     // Never overwrite an existing vault by accident.
     if path.exists() {
-        return Err(format!(
-            "{} already exists. Use --vault to pick another file.",
-            path.display()
-        )
-        .into());
+        return Err(
+            format!("{} already exists. Use --file to pick another name.", path.display()).into()
+        );
     }
 
     println!("Choose a master password. It's the one password you'll need to remember.");
@@ -201,13 +199,13 @@ fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult
 
     let hardware_key = if use_hardware_key { Some(connect_hardware_key()?) } else { None };
 
-    println!("Creating the vault (this takes a moment on purpose)...");
+    println!("Setting up your password file (this takes a moment on purpose)...");
     let vault = Vault::create_with_key(&master, KdfParams::recommended(), hardware_key.as_deref())?;
     vault.save_to_file(path)?;
 
     println!("Created {}.", path.display());
     if use_hardware_key {
-        println!("This vault needs your YubiKey as well as your master password.");
+        println!("This password file needs your YubiKey as well as your master password.");
     }
     Ok(())
 }
@@ -255,7 +253,7 @@ fn run_list(path: &Path, input: &mut Input) -> AppResult<()> {
     let vault = unlock(path, input)?;
 
     if vault.entries().is_empty() {
-        println!("The vault is empty. Save a login with: pm add NAME");
+        println!("No passwords saved yet. Add one with: pm add NAME");
     } else {
         // Sort the names alphabetically so the list is easy to scan.
         let mut entries: Vec<&Entry> = vault.entries().iter().collect();
@@ -319,7 +317,7 @@ fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
     let new_master = input.new_password("New master password: ")?;
     let hardware_key = if vault.uses_hardware_key() { Some(connect_hardware_key()?) } else { None };
 
-    println!("Re-locking the vault key with the new password...");
+    println!("Re-locking your passwords with the new master password...");
     vault.change_master_password(&new_master, hardware_key.as_deref())?;
     vault.save_to_file(path)?;
     vault.lock();
@@ -481,7 +479,7 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
 fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
     let bytes = std::fs::read(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            format!("there's no vault at {}. Create one with: pm init", path.display())
+            format!("there's no password file at {}. Create one with: pm init", path.display())
         } else {
             format!("couldn't read {}: {e}", path.display())
         }

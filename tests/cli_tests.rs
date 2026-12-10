@@ -88,7 +88,7 @@ fn init_add_list_get_remove() {
     let out = pm(&vault, &["remove", "Email"], &master);
     assert!(out.status.success());
     let out = pm(&vault, &["list"], &master);
-    assert!(text(&out.stdout).contains("empty"));
+    assert!(text(&out.stdout).contains("No passwords saved yet"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
