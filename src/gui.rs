@@ -102,7 +102,7 @@ mod tray {
 
             let icon = TrayIconBuilder::new()
                 .with_tooltip("Password Manager")
-                .with_icon(lock_icon())
+                .with_icon(logo_icon())
                 .with_menu(Box::new(menu))
                 // Left-click opens the window; the menu is for right-click only.
                 .with_menu_on_left_click(false)
@@ -138,52 +138,13 @@ mod tray {
         }
     }
 
-    /// Draw a small padlock icon (32x32) in code, so the app stays a single
-    /// .exe with no image file to ship alongside it.
-    fn lock_icon() -> Icon {
-        const SIZE: i32 = 32;
-        let body = [63u8, 81, 181, 255]; // indigo
-        let hole = [235u8, 238, 250, 255]; // near-white
-        let clear = [0u8, 0, 0, 0];
-
-        let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let px = pixel(x, y, &body, &hole, &clear);
-                rgba.extend_from_slice(&px);
-            }
-        }
-        // from_rgba only fails if the length doesn't match the size, which it
-        // always does here.
-        Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).expect("32x32 icon")
-    }
-
-    /// Decide one pixel's color: the shackle (the loop on top), the body (the
-    /// rounded block) and a keyhole, all drawn with simple distance checks.
-    fn pixel(x: i32, y: i32, body: &[u8; 4], hole: &[u8; 4], clear: &[u8; 4]) -> [u8; 4] {
-        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-
-        // Shackle: the top half of a ring centered just above the body.
-        let d = ((fx - 16.0).powi(2) + (fy - 13.0).powi(2)).sqrt();
-        if fy <= 13.0 && (6.0..=8.5).contains(&d) {
-            return *body;
-        }
-
-        // Body: a rounded rectangle.
-        let in_x = (7..=25).contains(&x);
-        let in_y = (13..=27).contains(&y);
-        let rounded_corner = !(9..=23).contains(&x) && (y > 25);
-        if in_x && in_y && !rounded_corner {
-            // Keyhole: a small circle with a short stem, cut into the body.
-            let kd = ((fx - 16.0).powi(2) + (fy - 19.0).powi(2)).sqrt();
-            let stem = (15..=17).contains(&x) && (19..=24).contains(&y);
-            if kd <= 2.2 || stem {
-                return *hole;
-            }
-            return *body;
-        }
-
-        *clear
+    /// The tray icon: the app's logo (a green circle with a white "pm"),
+    /// drawn in code so the app stays a single .exe with no image file.
+    fn logo_icon() -> Icon {
+        const SIZE: u32 = 32;
+        // from_rgba only fails if the pixel count doesn't match the size,
+        // which it always does here.
+        Icon::from_rgba(password_manager::logo::rgba(SIZE), SIZE, SIZE).expect("32x32 icon")
     }
 }
 
@@ -195,7 +156,12 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Password Manager")
         .with_inner_size([860.0, 560.0])
-        .with_min_inner_size([600.0, 420.0]);
+        .with_min_inner_size([600.0, 420.0])
+        .with_icon(egui::IconData {
+            rgba: password_manager::logo::rgba(256),
+            width: 256,
+            height: 256,
+        });
 
     // On Windows the app starts hidden in the system tray; the tray icon
     // opens the window. Everywhere else it opens as a normal window.

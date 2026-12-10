@@ -7,6 +7,13 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [Unreleased]
+
+### Added
+- A proper app logo: a green circle with a white "pm". It is drawn in code and
+  used for the window and taskbar icon, the Windows tray icon, and the image at
+  the top of the README.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

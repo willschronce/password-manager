@@ -65,6 +65,11 @@ sha2 = { version = "0.10", optional = true }
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
 
+[dev-dependencies]
+# Used only by `cargo run --example gen-logo` to write docs/logo.png. Not part
+# of the app itself, so it never ends up in the shipped binaries.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [features]
 # By default, no extra features: the app builds and works without a security key.
 default = []

@@ -49,6 +49,7 @@ mod error;
 mod format;
 mod generator;
 mod hardware;
+pub mod logo;
 mod session;
 mod vault;
 

@@ -3463,6 +3463,7 @@ dependencies = [
  "clap",
  "ctap-hid-fido2",
  "eframe",
+ "image",
  "rpassword",
  "serde",
  "serde_json",

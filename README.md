@@ -1,6 +1,11 @@
+<img src="docs/logo.png" alt="pm logo" width="96" align="left">
+
 # pm — a self-hosted password manager
 
 [![Build](https://github.com/willschronce/password-manager/actions/workflows/build.yml/badge.svg)](https://github.com/willschronce/password-manager/actions/workflows/build.yml)
+
+<br clear="left">
+
 
 A password manager you run entirely yourself. Every login lives in a single
 encrypted file on your own computer, opened only by your master password — and,
@@ -226,6 +231,7 @@ password-manager/
 │   ├── hardware/fido2.rs   the FIDO2 hmac-secret method
 │   ├── generator.rs        random password generation
 │   ├── clipboard.rs        copy with timed clear
+│   ├── logo.rs             the app logo, drawn in code (window/tray icons)
 │   └── error.rs            error types
 ├── tests/
 │   ├── vault_tests.rs      round-trip, wrong password, tamper detection
