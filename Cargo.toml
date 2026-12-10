@@ -7,6 +7,9 @@
 name = "password-manager"
 version = "0.1.0"
 edition = "2024"
+# There are two programs now. Plain `cargo run` runs the command-line one;
+# `cargo run --bin pm-gui` runs the desktop app.
+default-run = "pm"
 description = "A self-hosted password vault: one encrypted file that only your master password can open."
 
 [dependencies]
@@ -26,7 +29,7 @@ zeroize = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# --- Used only by the command-line app (src/main.rs) ---
+# --- Used by the command-line app (src/main.rs) ---
 
 # Clap: reads the words you type after the program name (like `pm add Email`)
 # and turns them into commands and options, with automatic --help text.
@@ -35,11 +38,17 @@ clap = { version = "4", features = ["derive"] }
 # Rpassword: asks for a password without showing what you type on screen.
 rpassword = "7"
 
-# Arboard: copies text to the clipboard (and clears it again).
+# Arboard: copies text to the clipboard (and clears it again). Both apps use it.
 arboard = "3"
 
 # Optional: talks to a YubiKey over USB. Only built with `--features yubikey`.
 challenge_response = { version = "0.5", optional = true }
+
+# --- Used only by the desktop app (src/gui.rs) ---
+
+# eframe + egui: draw the app's window, buttons and text boxes. Written in
+# pure Rust, so the desktop app is one .exe with nothing else to install.
+eframe = "0.38"
 
 [features]
 # By default, no extra features: the app builds and works without a YubiKey.
@@ -51,6 +60,11 @@ yubikey = ["dep:challenge_response"]
 [[bin]]
 name = "pm"
 path = "src/main.rs"
+
+# The desktop app with a window: `cargo run --bin pm-gui`.
+[[bin]]
+name = "pm-gui"
+path = "src/gui.rs"
 
 # Argon2 is deliberately heavy. Without this, the tests (which build in
 # "debug" mode) would run it very slowly. This line says: always build the

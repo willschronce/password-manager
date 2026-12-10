@@ -1,0 +1,916 @@
+//! `pm-gui`: the desktop app, with a window, buttons and text boxes.
+//!
+//! It uses the same library as the command-line app (src/lib.rs), so the
+//! encryption, the vault file and the auto-lock are exactly the same. This
+//! file is only about drawing the window and reacting to clicks.
+//!
+//! How to run it:
+//!
+//!     cargo run --bin pm-gui                  opens my.vault in this folder
+//!     cargo run --bin pm-gui -- other.vault   opens another vault file
+//!
+//! How egui works, in one paragraph: there's no "button object" that lives on
+//! and calls you back later. Instead, many times a second, the `ui` function
+//! below runs from the top and describes the whole window again: "a heading
+//! here, a text box there, a button here". When you call `ui.button("Save")`,
+//! it draws the button and tells you, right there, whether it was clicked
+//! this time. This style is called "immediate mode", and it keeps the code
+//! close to what you see on screen.
+
+// On Windows, a release build (`cargo build --release`) shouldn't open a black
+// console window behind the app. Debug builds keep it, so errors show there.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use zeroize::Zeroizing;
+
+use password_manager::{
+    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, Session, Vault, VaultError, clipboard,
+    connect_hardware_key, generate_password,
+};
+
+/// The shortest master password we accept (same rule as the command line).
+const MIN_MASTER_LENGTH: usize = 12;
+
+/// What a hidden password looks like on screen.
+const HIDDEN: &str = "••••••••••••";
+
+/// How wide the username and password values are on the details page.
+const VALUE_WIDTH: f32 = 240.0;
+
+fn main() -> eframe::Result {
+    // An optional file name after the program name picks the vault file.
+    let vault_path = std::env::args().nth(1).unwrap_or_else(|| "my.vault".to_string());
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Password Manager")
+            .with_inner_size([860.0, 560.0])
+            .with_min_inner_size([600.0, 420.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Password Manager",
+        options,
+        Box::new(move |_creation_context| Ok(Box::new(App::new(vault_path)))),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The app's state: everything the window needs to remember between redraws.
+// ---------------------------------------------------------------------------
+
+struct App {
+    /// The vault file's path, as typed in the box on the lock screen.
+    vault_path: String,
+    /// `Some` while unlocked. The session locks itself after 5 idle minutes.
+    session: Option<Session>,
+    /// What the lock screen remembers (the password boxes and any error).
+    lock_screen: LockScreen,
+    /// What the main screen remembers (search box, selection, editor...).
+    main_screen: MainScreen,
+    /// Unlocking takes about half a second on purpose (that's Argon2 making
+    /// guesses expensive). It runs on a helper thread so the window doesn't
+    /// freeze, and the result comes back through this.
+    working: Option<Working>,
+    /// A password we copied, waiting to be cleared off the clipboard.
+    copied: Option<Copied>,
+}
+
+#[derive(Default)]
+struct LockScreen {
+    /// `Zeroizing` wipes these from memory when they're replaced or dropped.
+    master: Zeroizing<String>,
+    confirm: Zeroizing<String>,
+    use_hardware_key: bool,
+    error: Option<String>,
+    /// A calm note such as "Locked after 5 minutes idle."
+    notice: Option<String>,
+    /// Put the typing cursor in the password box on the next redraw (when
+    /// the screen first shows, and after a wrong password).
+    focus_password: bool,
+}
+
+#[derive(Default)]
+struct MainScreen {
+    search: String,
+    /// The name of the login shown on the right.
+    selected: Option<String>,
+    show_password: bool,
+    /// `Some` while adding or editing a login.
+    editor: Option<Editor>,
+    /// `Some(name)` while asking "Delete this login?".
+    confirm_delete: Option<String>,
+    /// A one-line message at the bottom, like "Saved." `true` = it's an error.
+    message: Option<(String, bool)>,
+    /// The last save failed, so the file on disk is behind what you see.
+    unsaved: bool,
+}
+
+/// The add/edit form.
+struct Editor {
+    /// `None` when adding a new login, `Some(old name)` when editing one.
+    original_name: Option<String>,
+    /// The fields being typed. `Entry` wipes itself from memory when dropped.
+    entry: Entry,
+    show_password: bool,
+    generate_length: usize,
+    error: Option<String>,
+    /// Put the typing cursor in the Name box when the form first opens.
+    focus_name: bool,
+}
+
+/// Unlocking or creating, running on a helper thread.
+struct Working {
+    result: mpsc::Receiver<Result<Vault, String>>,
+    message: &'static str,
+}
+
+/// A password on the clipboard, and when to clear it.
+struct Copied {
+    clipboard: arboard::Clipboard,
+    secret: Zeroizing<String>,
+    clear_at: Instant,
+}
+
+/// Whenever a `Copied` is thrown away (time's up, you locked the vault, or
+/// you closed the app), clear the clipboard if it still holds our password.
+impl Drop for Copied {
+    fn drop(&mut self) {
+        clipboard::clear_if_still(&mut self.clipboard, &self.secret);
+    }
+}
+
+/// Things you can do on the main screen. The drawing code only records what
+/// was clicked; the changes happen afterwards, in `apply`. That keeps the
+/// drawing code simple and avoids changing the list while we're drawing it.
+enum Action {
+    Lock,
+    Select(String),
+    NewLogin,
+    Edit(String),
+    AskDelete(String),
+    Delete(String),
+    CopyPassword(String),
+    CopyUsername(String),
+    SaveEditor,
+    CancelEditor,
+    SaveAgain,
+}
+
+impl App {
+    fn new(vault_path: String) -> App {
+        App {
+            vault_path,
+            session: None,
+            lock_screen: LockScreen { focus_password: true, ..LockScreen::default() },
+            main_screen: MainScreen::default(),
+            working: None,
+            copied: None,
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        PathBuf::from(self.vault_path.trim())
+    }
+
+    /// Lock now: wipe the vault from memory, close the editor (which wipes
+    /// what was typed in it) and clear the clipboard.
+    fn lock(&mut self, notice: Option<String>) {
+        if let Some(mut session) = self.session.take() {
+            session.lock();
+        }
+        self.main_screen = MainScreen::default();
+        self.copied = None;
+        self.lock_screen.notice = notice;
+        self.lock_screen.focus_password = true;
+    }
+
+    // ----- Unlocking and creating ------------------------------------------
+
+    fn start_unlock(&mut self, ctx: &egui::Context) {
+        let path = self.path();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.lock_screen.error = Some(format!("Couldn't read {}: {e}", path.display()));
+                return;
+            }
+        };
+        let needs_key = match Vault::needs_hardware_key(&bytes) {
+            Ok(needs_key) => needs_key,
+            Err(e) => {
+                self.lock_screen.error = Some(sentence(&e.to_string()));
+                return;
+            }
+        };
+
+        // Take the password out of the text box (this also empties the box).
+        let master = std::mem::take(&mut self.lock_screen.master);
+        let message = if needs_key {
+            "Unlocking. If your YubiKey is blinking, touch it."
+        } else {
+            "Unlocking..."
+        };
+        self.run_in_background(ctx, message, move || {
+            let key: Option<Box<dyn HardwareKey>> =
+                if needs_key { Some(connect_hardware_key()?) } else { None };
+            Vault::unlock_with_key(&bytes, &master, key.as_deref())
+        });
+    }
+
+    fn start_create(&mut self, ctx: &egui::Context) {
+        let path = self.path();
+        let screen = &mut self.lock_screen;
+        if screen.master.chars().count() < MIN_MASTER_LENGTH {
+            screen.error = Some(format!(
+                "Please use at least {MIN_MASTER_LENGTH} characters. A few random words work well."
+            ));
+            return;
+        }
+        if screen.master.as_str() != screen.confirm.as_str() {
+            screen.error = Some("The two passwords don't match.".to_string());
+            return;
+        }
+
+        let master = std::mem::take(&mut screen.master);
+        screen.confirm = Zeroizing::default();
+        let use_key = screen.use_hardware_key;
+        let message = if use_key {
+            "Creating your vault. If your YubiKey is blinking, touch it."
+        } else {
+            "Creating your vault..."
+        };
+        self.run_in_background(ctx, message, move || {
+            let key: Option<Box<dyn HardwareKey>> =
+                if use_key { Some(connect_hardware_key()?) } else { None };
+            let vault = Vault::create_with_key(&master, KdfParams::recommended(), key.as_deref())?;
+            // Check again right before saving, so we never replace a vault
+            // that appeared in the meantime.
+            if path.exists() {
+                return Err(VaultError::Internal("a file with that name already exists"));
+            }
+            vault.save_to_file(&path)?;
+            Ok(vault)
+        });
+    }
+
+    /// Run slow work on a helper thread and collect the result later.
+    fn run_in_background(
+        &mut self,
+        ctx: &egui::Context,
+        message: &'static str,
+        work: impl FnOnce() -> Result<Vault, VaultError> + Send + 'static,
+    ) {
+        self.lock_screen.error = None;
+        self.lock_screen.notice = None;
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = work().map_err(|e| sentence(&e.to_string()));
+            let _ = sender.send(result);
+            ctx.request_repaint(); // wake the window up to show the result
+        });
+        self.working = Some(Working { result: receiver, message });
+    }
+
+    /// Has the helper thread finished?
+    fn check_background_work(&mut self) {
+        let Some(working) = &self.working else { return };
+        let result = match working.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return, // still busy
+            Err(TryRecvError::Disconnected) => {
+                Err("Something went wrong. Please try again.".into())
+            }
+        };
+        self.working = None;
+        match result {
+            Ok(vault) => {
+                self.session = Some(Session::new(vault, DEFAULT_IDLE_TIMEOUT));
+                self.main_screen = MainScreen::default();
+            }
+            Err(error) => {
+                self.lock_screen.error = Some(error);
+                self.lock_screen.focus_password = true;
+            }
+        }
+    }
+
+    // ----- The lock screen ---------------------------------------------------
+
+    fn lock_screen_ui(&mut self, ui: &mut egui::Ui) {
+        let busy = self.working.is_some();
+        let exists = self.path().is_file();
+        let mut unlock_clicked = false;
+        let mut create_clicked = false;
+
+        ui.add_space(48.0);
+        ui.vertical_centered(|ui| {
+            ui.heading(egui::RichText::new("Password Manager").size(28.0).strong());
+            ui.label("Your passwords, in one encrypted file on your own computer.");
+        });
+        ui.add_space(28.0);
+
+        // A fixed-width column in the middle of the window.
+        let width = 340.0_f32.min(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                let screen = &mut self.lock_screen;
+
+                ui.label("Vault file");
+                ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut self.vault_path).desired_width(width),
+                );
+                ui.add_space(10.0);
+
+                if exists {
+                    ui.label("Master password");
+                    let response = ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut *screen.master)
+                            .password(true)
+                            .desired_width(width),
+                    );
+                    if !busy && screen.focus_password {
+                        response.request_focus();
+                        screen.focus_password = false;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        unlock_clicked = true;
+                    }
+                    ui.add_space(10.0);
+                    unlock_clicked |= big_button(ui, !busy, "Unlock");
+                } else {
+                    ui.label("There's no vault at this path yet, so you'll create a new one.");
+                    ui.add_space(6.0);
+                    ui.label("Choose a master password");
+                    let response = ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut *screen.master)
+                            .password(true)
+                            .desired_width(width),
+                    );
+                    if !busy && screen.focus_password {
+                        response.request_focus();
+                        screen.focus_password = false;
+                    }
+                    ui.label("Type it again");
+                    let response = ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut *screen.confirm)
+                            .password(true)
+                            .desired_width(width),
+                    );
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        create_clicked = true;
+                    }
+                    ui.weak(format!(
+                        "At least {MIN_MASTER_LENGTH} characters. A few random words work well. \
+                         There's no way to recover it if you forget it."
+                    ));
+                    ui.add_enabled(
+                        !busy,
+                        egui::Checkbox::new(
+                            &mut screen.use_hardware_key,
+                            "Also require my YubiKey (experimental)",
+                        ),
+                    );
+                    ui.add_space(10.0);
+                    create_clicked |= big_button(ui, !busy, "Create vault");
+                }
+
+                ui.add_space(12.0);
+                if let Some(working) = &self.working {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(working.message);
+                    });
+                }
+                if let Some(error) = &screen.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if let Some(notice) = &screen.notice {
+                    ui.label(notice);
+                }
+            });
+        });
+
+        if !busy && unlock_clicked {
+            self.start_unlock(ui.ctx());
+        }
+        if !busy && create_clicked {
+            self.start_create(ui.ctx());
+        }
+    }
+
+    // ----- The main screen (unlocked) ----------------------------------------
+
+    fn main_screen_ui(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+
+        // Split `self` into its parts, so we can use the vault and the screen
+        // state at the same time.
+        let App { session, main_screen: screen, copied, .. } = self;
+        let Some(session) = session.as_mut() else {
+            return;
+        };
+        let time_left = session.idle_time_left();
+        let Some(vault) = session.peek() else { return };
+
+        // Top bar: title, search box and buttons.
+        egui::Panel::top("top_bar").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading("Password Manager");
+                ui.add_space(16.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut screen.search)
+                        .hint_text("Search")
+                        .desired_width(220.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Lock").clicked() {
+                        actions.push(Action::Lock);
+                    }
+                    if ui.button("+ New login").clicked() {
+                        actions.push(Action::NewLogin);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        });
+
+        // Bottom bar: idle timer, clipboard timer and messages.
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("Locks after {} idle", clock(time_left)));
+                if let Some(copied) = copied.as_ref() {
+                    let left = copied.clear_at.saturating_duration_since(Instant::now());
+                    ui.separator();
+                    ui.label(format!("Clipboard clears in {} s", left.as_secs() + 1));
+                }
+                if let Some((message, is_error)) = &screen.message {
+                    ui.separator();
+                    if *is_error {
+                        ui.colored_label(ui.visuals().error_fg_color, message);
+                    } else {
+                        ui.label(message);
+                    }
+                }
+                if screen.unsaved && ui.button("Save again").clicked() {
+                    actions.push(Action::SaveAgain);
+                }
+            });
+        });
+
+        // Left: the list of logins, filtered by the search box.
+        egui::Panel::left("login_list").resizable(true).default_size(240.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            let mut logins: Vec<&Entry> =
+                vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
+            logins.sort_by_key(|e| e.name.to_lowercase());
+
+            if vault.entries().is_empty() {
+                ui.label("No logins yet. Click \"+ New login\" to add your first one.");
+            } else if logins.is_empty() {
+                ui.label("Nothing matches your search.");
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for entry in logins {
+                    let selected = screen
+                        .selected
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&entry.name));
+                    let text = if entry.username.is_empty() {
+                        egui::RichText::new(&entry.name)
+                    } else {
+                        egui::RichText::new(format!("{}\n{}", entry.name, entry.username))
+                    };
+                    let row = egui::Button::selectable(selected, text)
+                        .min_size(egui::vec2(ui.available_width(), 0.0));
+                    if ui.add(row).clicked() {
+                        actions.push(Action::Select(entry.name.clone()));
+                    }
+                }
+            });
+        });
+
+        // Right: the editor, the selected login, or a hint.
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            if let Some(editor) = screen.editor.as_mut() {
+                editor_ui(ui, editor, &mut actions);
+            } else if let Some(entry) = screen.selected.as_deref().and_then(|name| vault.find(name))
+            {
+                details_ui(ui, entry, &mut screen.show_password, &mut actions);
+            } else {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| match vault.entries().len() {
+                    0 => ui.label("Your vault is empty."),
+                    1 => ui.label("1 login saved. Pick it on the left to see it."),
+                    n => ui.label(format!("{n} logins saved. Pick one on the left to see it.")),
+                });
+            }
+        });
+
+        // "Delete this login?" pop-up.
+        if let Some(name) = screen.confirm_delete.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ui.ctx(), |ui| {
+                ui.set_width(300.0);
+                ui.heading("Delete this login?");
+                ui.label(format!("\"{name}\" will be removed from your vault for good."));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        actions.push(Action::Delete(name.clone()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        screen.confirm_delete = None;
+                    }
+                });
+            });
+            if modal.should_close() {
+                screen.confirm_delete = None;
+            }
+        }
+
+        for action in actions {
+            self.apply(action);
+        }
+    }
+
+    /// Carry out a click from the main screen.
+    fn apply(&mut self, action: Action) {
+        if let Action::Lock = action {
+            self.lock(None);
+            return;
+        }
+        let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
+            return;
+        };
+        let screen = &mut self.main_screen;
+        let path = PathBuf::from(self.vault_path.trim());
+
+        match action {
+            Action::Lock => {}
+            Action::Select(name) => {
+                screen.selected = Some(name);
+                screen.show_password = false;
+                screen.editor = None;
+            }
+            Action::NewLogin => {
+                screen.editor = Some(Editor::new(None, Entry::new("", "", "")));
+            }
+            Action::Edit(name) => {
+                if let Some(entry) = vault.find(&name) {
+                    screen.editor = Some(Editor::new(Some(name), entry.clone()));
+                }
+            }
+            Action::AskDelete(name) => screen.confirm_delete = Some(name),
+            Action::Delete(name) => {
+                screen.confirm_delete = None;
+                if vault.remove_entry(&name) {
+                    screen.selected = None;
+                    save(vault, &path, screen, &format!("Deleted {name}."));
+                }
+            }
+            Action::CopyPassword(name) | Action::CopyUsername(name)
+                if vault.find(&name).is_none() => {}
+            Action::CopyPassword(name) => {
+                let entry = vault.find(&name).expect("checked just above");
+                let secret = Zeroizing::new(entry.password.clone());
+                // Replacing an older copy clears that one first (see `Drop`).
+                self.copied = None;
+                match clipboard::copy_secret(&secret) {
+                    Ok(clipboard) => {
+                        self.copied = Some(Copied {
+                            clipboard,
+                            secret,
+                            clear_at: Instant::now() + clipboard::CLIPBOARD_CLEAR_AFTER,
+                        });
+                        screen.message = Some((format!("Copied the password for {name}."), false));
+                    }
+                    Err(e) => screen.message = Some((format!("Couldn't copy: {e}"), true)),
+                }
+            }
+            Action::CopyUsername(name) => {
+                let username = vault.find(&name).expect("checked just above").username.clone();
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(username)) {
+                    Ok(()) => screen.message = Some(("Copied the username.".into(), false)),
+                    Err(e) => screen.message = Some((format!("Couldn't copy: {e}"), true)),
+                }
+            }
+            Action::SaveEditor => {
+                let Some(editor) = screen.editor.as_mut() else {
+                    return;
+                };
+                let name = editor.entry.name.trim().to_string();
+                if name.is_empty() {
+                    editor.error = Some("Please give this login a name.".into());
+                    return;
+                }
+                // Names are unique (ignoring upper/lower case). Adding a login
+                // with a name that's taken would silently replace the other one.
+                let renamed_or_new = editor
+                    .original_name
+                    .as_deref()
+                    .is_none_or(|old| !old.eq_ignore_ascii_case(&name));
+                if renamed_or_new && vault.find(&name).is_some() {
+                    editor.error = Some(format!("There's already a login named \"{name}\"."));
+                    return;
+                }
+                if let Some(old) = &editor.original_name {
+                    vault.remove_entry(old);
+                }
+                let mut entry = editor.entry.clone();
+                entry.name = name.clone();
+                vault.add_entry(entry);
+                screen.editor = None;
+                screen.selected = Some(name.clone());
+                screen.show_password = false;
+                save(vault, &path, screen, &format!("Saved {name}."));
+            }
+            Action::CancelEditor => screen.editor = None,
+            Action::SaveAgain => save(vault, &path, screen, "Saved."),
+        }
+    }
+}
+
+impl eframe::App for App {
+    /// Runs before every redraw, and also every so often while the window is
+    /// minimised. This is where the timers live.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_background_work();
+
+        // Clear the clipboard once its 20 seconds are up.
+        if self.copied.as_ref().is_some_and(|c| Instant::now() >= c.clear_at) {
+            self.copied = None; // dropping it clears the clipboard
+        }
+
+        // Auto-lock once the idle time is up.
+        if let Some(session) = self.session.as_mut()
+            && session.check_idle()
+        {
+            let minutes = DEFAULT_IDLE_TIMEOUT.as_secs() / 60;
+            self.lock(Some(format!("Locked after {minutes} minutes idle.")));
+        }
+
+        // Come back in a second to update the timers, even if nothing happens.
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Any mouse or keyboard activity in the window counts as "using" the
+        // vault and restarts the idle timer. Just redrawing doesn't count.
+        if let Some(session) = self.session.as_mut()
+            && ui.input(|i| i.events.iter().any(is_activity))
+        {
+            session.touch();
+        }
+
+        if self.session.is_some() {
+            self.main_screen_ui(ui);
+        } else {
+            egui::CentralPanel::default_margins().show(ui, |ui| self.lock_screen_ui(ui));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pieces of the main screen
+// ---------------------------------------------------------------------------
+
+impl Editor {
+    fn new(original_name: Option<String>, entry: Entry) -> Editor {
+        Editor {
+            original_name,
+            entry,
+            show_password: false,
+            generate_length: 20,
+            error: None,
+            focus_name: true,
+        }
+    }
+}
+
+/// The add/edit form.
+fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) {
+    ui.heading(if editor.original_name.is_some() { "Edit login" } else { "New login" });
+    ui.add_space(8.0);
+
+    let width = (ui.available_width() - 110.0).clamp(160.0, 420.0);
+    egui::Grid::new("editor").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        ui.label("Name");
+        let name_box = ui.add(
+            egui::TextEdit::singleline(&mut editor.entry.name)
+                .hint_text("e.g. Email")
+                .desired_width(width),
+        );
+        if editor.focus_name {
+            name_box.request_focus();
+            editor.focus_name = false;
+        }
+        ui.end_row();
+
+        ui.label("Username");
+        ui.add(egui::TextEdit::singleline(&mut editor.entry.username).desired_width(width));
+        ui.end_row();
+
+        ui.label("Password");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut editor.entry.password)
+                    .password(!editor.show_password)
+                    .desired_width(width - 70.0),
+            );
+            ui.toggle_value(&mut editor.show_password, "Show");
+        });
+        ui.end_row();
+
+        ui.label("");
+        ui.horizontal(|ui| {
+            if ui.button("Generate").clicked() {
+                let new_password = generate_password(editor.generate_length);
+                editor.entry.password.clear();
+                editor.entry.password.push_str(&new_password);
+            }
+            ui.add(egui::Slider::new(&mut editor.generate_length, 8..=64).text("characters"));
+        });
+        ui.end_row();
+
+        ui.label("Website");
+        ui.add(
+            egui::TextEdit::singleline(&mut editor.entry.url)
+                .hint_text("optional")
+                .desired_width(width),
+        );
+        ui.end_row();
+
+        ui.label("Notes");
+        ui.add(
+            egui::TextEdit::multiline(&mut editor.entry.notes)
+                .hint_text("optional")
+                .desired_rows(3)
+                .desired_width(width),
+        );
+        ui.end_row();
+    });
+
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        let save = egui::Button::new(egui::RichText::new("Save").strong())
+            .fill(ui.visuals().selection.bg_fill);
+        if ui.add(save).clicked() {
+            actions.push(Action::SaveEditor);
+        }
+        if ui.button("Cancel").clicked() {
+            actions.push(Action::CancelEditor);
+        }
+    });
+    if let Some(error) = &editor.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+}
+
+/// One login's details, with copy buttons.
+fn details_ui(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    show_password: &mut bool,
+    actions: &mut Vec<Action>,
+) {
+    let showing = *show_password;
+    ui.heading(&entry.name);
+    ui.add_space(8.0);
+
+    egui::Grid::new("details").num_columns(3).spacing([12.0, 10.0]).show(ui, |ui| {
+        // A fixed minimum width for the values keeps the buttons from jumping
+        // sideways when you press Show.
+        ui.label("Username");
+        ui.horizontal(|ui| {
+            ui.set_min_width(VALUE_WIDTH);
+            ui.label(if entry.username.is_empty() { "-" } else { &entry.username });
+        });
+        if !entry.username.is_empty() && ui.button("Copy").clicked() {
+            actions.push(Action::CopyUsername(entry.name.clone()));
+        }
+        ui.end_row();
+
+        ui.label("Password");
+        ui.horizontal(|ui| {
+            ui.set_min_width(VALUE_WIDTH);
+            ui.monospace(if showing { entry.password.as_str() } else { HIDDEN });
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Copy").clicked() {
+                actions.push(Action::CopyPassword(entry.name.clone()));
+            }
+            ui.toggle_value(show_password, if showing { "Hide" } else { "Show" });
+        });
+        ui.end_row();
+
+        if !entry.url.is_empty() {
+            ui.label("Website");
+            ui.label(&entry.url);
+            ui.end_row();
+        }
+        if !entry.notes.is_empty() {
+            ui.label("Notes");
+            ui.label(&entry.notes);
+            ui.end_row();
+        }
+    });
+
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        if ui.button("Edit").clicked() {
+            actions.push(Action::Edit(entry.name.clone()));
+        }
+        if ui.button("Delete").clicked() {
+            actions.push(Action::AskDelete(entry.name.clone()));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+/// A wide, highlighted button for the lock screen. Returns `true` if clicked.
+fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
+    let fill = ui.visuals().selection.bg_fill;
+    let button = egui::Button::new(egui::RichText::new(text).strong().size(15.0))
+        .fill(fill)
+        .min_size(egui::vec2(0.0, 34.0));
+    // "Justified" stretches the button across the column, text in the middle.
+    ui.vertical_centered_justified(|ui| ui.add_enabled(enabled, button).clicked()).inner
+}
+
+/// Write the vault to disk and say how it went at the bottom of the window.
+fn save(vault: &Vault, path: &std::path::Path, screen: &mut MainScreen, done: &str) {
+    match vault.save_to_file(path) {
+        Ok(()) => {
+            screen.unsaved = false;
+            screen.message = Some((done.to_string(), false));
+        }
+        Err(e) => {
+            screen.unsaved = true;
+            screen.message = Some((format!("Couldn't save to disk: {e}"), true));
+        }
+    }
+}
+
+/// Does this login match what's typed in the search box? Looks at the name,
+/// the username and the website, ignoring upper and lower case.
+fn matches_search(entry: &Entry, search: &str) -> bool {
+    let search = search.trim().to_lowercase();
+    search.is_empty()
+        || [&entry.name, &entry.username, &entry.url]
+            .iter()
+            .any(|field| field.to_lowercase().contains(&search))
+}
+
+/// Mouse movement, clicks, scrolling and typing count as activity.
+fn is_activity(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::PointerMoved(_)
+            | egui::Event::PointerButton { .. }
+            | egui::Event::MouseWheel { .. }
+            | egui::Event::Touch { .. }
+    )
+}
+
+/// "4:05" for 4 minutes 5 seconds.
+fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Library messages are written like "wrong password or damaged file". On
+/// screen we want a sentence: "Wrong password or damaged file."
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut s: String = first.to_uppercase().chain(chars).collect();
+            if !s.ends_with('.') {
+                s.push('.');
+            }
+            s
+        }
+        None => String::new(),
+    }
+}
