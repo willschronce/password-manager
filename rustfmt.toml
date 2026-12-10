@@ -1,0 +1,3 @@
+# Settings for `cargo fmt`, which tidies the code layout automatically.
+# "Max" lets short things (like a small if/else) stay on one line.
+use_small_heuristics = "Max"

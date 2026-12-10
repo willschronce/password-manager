@@ -418,9 +418,8 @@ fn wrap_vault_key(
         .map_err(|_| VaultError::Internal("could not wrap the vault key"))?;
 
     // The result is always 32 bytes of key + 16 bytes of tag = 48.
-    let wrapped_key: [u8; WRAPPED_KEY_LEN] = wrapped
-        .try_into()
-        .map_err(|_| VaultError::Internal("wrapped key has the wrong length"))?;
+    let wrapped_key: [u8; WRAPPED_KEY_LEN] =
+        wrapped.try_into().map_err(|_| VaultError::Internal("wrapped key has the wrong length"))?;
 
     Ok((salt, wrap_nonce, wrapped_key))
 }
@@ -445,8 +444,10 @@ fn derive_key(
         .map_err(|_| VaultError::BadSettings)?;
     let argon2 = match hardware_secret {
         None => Argon2::new(Algorithm::Argon2id, Version::V0x13, params),
-        Some(secret) => Argon2::new_with_secret(secret, Algorithm::Argon2id, Version::V0x13, params)
-            .map_err(|_| VaultError::Internal("hardware key answer was the wrong size"))?,
+        Some(secret) => {
+            Argon2::new_with_secret(secret, Algorithm::Argon2id, Version::V0x13, params)
+                .map_err(|_| VaultError::Internal("hardware key answer was the wrong size"))?
+        }
     };
 
     let mut key = Zeroizing::new([0u8; KEY_LEN]);

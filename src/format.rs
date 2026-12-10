@@ -107,11 +107,7 @@ impl KdfParams {
     /// point: later we'll time it and tune it to take about half a second to
     /// one second on your PC.
     pub fn recommended() -> Self {
-        KdfParams {
-            memory_kib: 256 * 1024,
-            iterations: 3,
-            parallelism: 4,
-        }
+        KdfParams { memory_kib: 256 * 1024, iterations: 3, parallelism: 4 }
     }
 
     /// Light settings (8 MiB, 1 pass, 1 lane) so the tests run quickly.
@@ -119,11 +115,7 @@ impl KdfParams {
     /// NEVER use these for a real vault: they make password guessing far too
     /// cheap. They exist only so `cargo test` finishes in a moment.
     pub fn fast_for_tests() -> Self {
-        KdfParams {
-            memory_kib: 8 * 1024,
-            iterations: 1,
-            parallelism: 1,
-        }
+        KdfParams { memory_kib: 8 * 1024, iterations: 1, parallelism: 1 }
     }
 
     /// Check the settings are within our safety limits.

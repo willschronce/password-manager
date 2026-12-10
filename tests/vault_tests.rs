@@ -27,8 +27,8 @@ fn make_vault_file() -> Vec<u8> {
     // `KdfParams::fast_for_tests()` uses light Argon2 settings so the tests run
     // in a blink. Real vaults use `KdfParams::recommended()`, which is much
     // heavier on purpose. See src/format.rs for why.
-    let mut vault = Vault::create(MASTER, KdfParams::fast_for_tests())
-        .expect("creating a vault should work");
+    let mut vault =
+        Vault::create(MASTER, KdfParams::fast_for_tests()).expect("creating a vault should work");
 
     vault.add_entry(Entry {
         name: "Email".to_string(),
@@ -44,9 +44,7 @@ fn make_vault_file() -> Vec<u8> {
 
 /// Small helper: does `haystack` contain the bytes of `needle` anywhere?
 fn contains(haystack: &[u8], needle: &str) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle.as_bytes())
+    haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
 }
 
 // `#[test]` marks a function as a test, so `cargo test` knows to run it.

@@ -58,7 +58,11 @@ fn init_add_list_get_remove() {
     assert!(!out.status.success());
 
     // Save a login: master password first, then the login's password.
-    let out = pm(&vault, &["add", "Email", "-u", "will@example.com"], &format!("{MASTER}\nhunter2-but-longer\n"));
+    let out = pm(
+        &vault,
+        &["add", "Email", "-u", "will@example.com"],
+        &format!("{MASTER}\nhunter2-but-longer\n"),
+    );
     assert!(out.status.success(), "add failed: {}", text(&out.stderr));
 
     // The file on disk must not contain the password in readable form.
