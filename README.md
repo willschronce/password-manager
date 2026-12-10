@@ -4,7 +4,7 @@
 
 A password manager you run entirely yourself. Every login lives in a single
 encrypted file on your own computer, opened only by your master password — and,
-optionally, a YubiKey. Nothing is ever sent to a server.
+optionally, a security key such as a YubiKey. Nothing is ever sent to a server.
 
 Written in Rust, it ships as two programs that share the same encrypted file:
 
@@ -47,9 +47,9 @@ Windows runner; the latest development build is available as the
 3. The vault key encrypts the logins with **XChaCha20-Poly1305**, an
    authenticated cipher. Altering a single byte of the file makes decryption
    fail.
-4. **Optional YubiKey:** a challenge-response from the key is mixed into step 1,
-   so the file and master password together are still not enough without the
-   physical key.
+4. **Optional security key:** an answer from a FIDO2 key (such as a YubiKey) is
+   mixed into step 1, so the file and master password together are still not
+   enough without the physical key.
 5. **Automatic locking:** an open session locks itself after five idle minutes.
 6. **Memory hygiene:** keys, passwords and decrypted logins are zeroed as soon
    as they are no longer needed.
@@ -69,7 +69,7 @@ keep the vault locked as much as possible and to make a stolen file useless.
 | Laptop stolen, or the vault file copied | Yes | The file is encrypted data only; each guess costs ~0.5 s and 256 MiB |
 | A backup or cloud copy of the file leaks | Yes | Same — nothing readable is stored |
 | Master password known, but the file is not available | Yes | The file never leaves the device |
-| Both the file and the master password are obtained | Only with a YubiKey | A YubiKey vault also requires the physical key |
+| Both the file and the master password are obtained | Only with a security key | A hardware-key vault also requires the physical key |
 | The vault file is modified | Detected | Authentication fails and the file refuses to open |
 | The machine is used while the vault is unlocked | Partly | Auto-lock after five idle minutes narrows, but cannot close, this window |
 | A copied password left on the clipboard | Partly | Cleared after 20 seconds, and excluded from Windows clipboard history, but readable by other apps during those 20 seconds |
@@ -148,7 +148,7 @@ Both programs share the same file, so a login added in one appears in the other.
 
 | Command | Description |
 |---|---|
-| `pm init` | Create a new password file (`--hardware-key` requires a YubiKey) |
+| `pm init` | Create a new password file (`--hardware-key` requires a FIDO2 security key) |
 | `pm add NAME -u USER` | Save a login; prompts for its password (`-g` generates one) |
 | `pm list` | List names and usernames |
 | `pm get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
@@ -161,24 +161,37 @@ Both programs share the same file, so a login added in one appears in the other.
 Every command accepts `--file NAME` to use a different password file (the older
 `--vault` spelling still works).
 
-## YubiKey (optional, experimental)
+## Security key (optional)
 
-Hardware-key support is off by default — it pulls in USB libraries — so the
-standard build and the downloadable `.exe` do **not** include it. In the desktop
-app built the standard way, the YubiKey option is replaced by a note explaining
-this. To enable it, build with the `yubikey` feature:
+You can require a physical FIDO2 security key — such as a YubiKey 5 — in
+addition to your master password. This uses the key's standard **hmac-secret**
+feature through the operating system's own FIDO2 support, so on Windows it needs
+no drivers and no administrator rights. The downloadable Windows `.exe` is built
+with this turned on, so the desktop app shows a "require a security key" option
+when you create a password file.
+
+When you create the file, the app asks the key to make a credential and stores
+the key's non-secret credential id in the file. To unlock, the app asks the same
+key for an answer and mixes it into the key derivation. A vault made with a key
+cannot be opened without that key, even if someone has both the file and your
+master password.
+
+To build it yourself:
 
 ```
-cargo run --features yubikey --bin pm-gui
-cargo run --features yubikey -- --file yubi-passwords.pmv init --hardware-key
+cargo run --release --features fido2 --bin pm-gui
+cargo run --release --features fido2 -- --file key-passwords.pmv init --hardware-key
 ```
 
-The YubiKey's slot 2 must first be configured for challenge-response
-(HMAC-SHA1) using the YubiKey Manager app.
+> **Experimental.** The FIDO2 code is new and has not yet been verified against
+> every key on real hardware. Try it with a test file before trusting it with
+> real passwords. If a key is lost, a vault made with it cannot be recovered, so
+> keep a password-only backup until you have confirmed it works with your key.
 
-This path has not yet been tested on hardware. On Windows, challenge-response
-may require a USB driver change (via [Zadig](https://zadig.akeo.ie/)) so the USB
-library can communicate with the key.
+An older challenge-response method (YubiKey slot 2, HMAC-SHA1) is also still
+available behind the `yubikey` feature, but on Windows it needs a one-time USB
+driver change with [Zadig](https://zadig.akeo.ie/), so the FIDO2 method above is
+preferred.
 
 ## Project layout
 
@@ -193,7 +206,8 @@ password-manager/
 │   ├── vault.rs            create, save and unlock — the encryption core
 │   ├── format.rs           on-disk vault file format
 │   ├── session.rs          idle auto-lock
-│   ├── hardware.rs         optional YubiKey challenge-response
+│   ├── hardware.rs         optional security-key support (FIDO2 / YubiKey)
+│   ├── hardware/fido2.rs   the FIDO2 hmac-secret method
 │   ├── generator.rs        random password generation
 │   ├── clipboard.rs        copy with timed clear
 │   └── error.rs            error types
@@ -221,8 +235,9 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
 
 - Interrupting `pm get` with Ctrl+C leaves the clipboard uncleared (closing the
   desktop app clears it).
-- The desktop app cannot open a YubiKey vault unless built with
-  `--features yubikey`.
+- The desktop app can only open a security-key vault when built with the method
+  that made it (`--features fido2`, as the Windows download is, or the older
+  `--features yubikey`).
 - Memory zeroing is best-effort (see the threat model).
 - There is no automatic backup of the previous password file yet; back up
   `my-passwords.pmv` before storing real passwords.

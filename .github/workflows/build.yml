@@ -30,14 +30,18 @@ jobs:
       - name: Get the code
         uses: actions/checkout@v4
 
-      # 2. Run the automated tests. If any fail, the build stops here.
+      # 2. Run the automated tests. If any fail, the build stops here. The
+      #    `fido2` feature is included so its code is compiled and checked on
+      #    Windows too.
       - name: Run the tests
-        run: cargo test --release
+        run: cargo test --release --features fido2
 
       # 3. Build both finished programs in "release" mode (optimised, no
-      #    console window on the desktop app).
+      #    console window on the desktop app). The `fido2` feature turns on the
+      #    security-key option, which uses Windows' built-in WebAuthn support
+      #    and needs no drivers.
       - name: Build the apps
-        run: cargo build --release --bin pm-gui --bin pm
+        run: cargo build --release --features fido2 --bin pm-gui --bin pm
 
       # 4. Save the two .exe files so you can download them from the run's page
       #    (under "Artifacts"). Rust puts release builds in target\release.

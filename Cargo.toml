@@ -51,11 +51,22 @@ challenge_response = { version = "0.5", optional = true }
 # pure Rust, so the desktop app is one .exe with nothing else to install.
 eframe = "0.38"
 
+# Optional: the modern FIDO2 hardware-key method. Only built with
+# `--features fido2`. `crypto_rust` picks the pure-Rust crypto backend, so the
+# build needs no OpenSSL or NSS system libraries and stays a single .exe.
+authenticator = { version = "0.5", default-features = false, features = [
+    "crypto_rust",
+], optional = true }
+
+# Hashes the vault's 16-byte salt up to the 32 bytes the FIDO2 hmac-secret
+# extension expects. Only built with `--features fido2`.
+sha2 = { version = "0.10", optional = true }
+
 [features]
 # By default, no extra features: the app builds and works without a YubiKey.
 default = []
 # `cargo build --features fido2` adds the modern FIDO2 hardware-key method.
-fido2 = []
+fido2 = ["dep:authenticator", "dep:sha2"]
 # `cargo build --features yubikey` adds the older challenge-response method.
 yubikey = ["dep:challenge_response"]
 

@@ -386,16 +386,16 @@ impl App {
                             !busy,
                             egui::Checkbox::new(
                                 &mut screen.use_hardware_key,
-                                "Also require my YubiKey (experimental)",
+                                "Also require my security key (experimental)",
                             ),
                         );
                     } else {
-                        // This build has no YubiKey support, so don't offer a
-                        // box that can't work. Say how to get a build that does.
+                        // This build has no security-key support, so don't offer
+                        // a box that can't work. Say how to get a build that does.
                         screen.use_hardware_key = false;
                         ui.weak(
-                            "YubiKey support isn't in this build. To add it, rebuild with \
-                             cargo build --release --features yubikey.",
+                            "Security-key support isn't in this build. To add it, rebuild with \
+                             cargo build --release --features fido2.",
                         );
                     }
                     ui.add_space(10.0);

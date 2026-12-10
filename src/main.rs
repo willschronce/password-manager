@@ -71,7 +71,7 @@ struct Cli {
 enum Command {
     /// Create a new, empty password file.
     Init {
-        /// Also require a YubiKey to unlock (needs a build with --features yubikey).
+        /// Also require a security key to unlock (needs a build with --features fido2).
         #[arg(long)]
         hardware_key: bool,
     },
@@ -209,7 +209,7 @@ fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult
 
     println!("Created {}.", path.display());
     if use_hardware_key {
-        println!("This password file needs your YubiKey as well as your master password.");
+        println!("This password file needs your security key as well as your master password.");
     }
     Ok(())
 }
