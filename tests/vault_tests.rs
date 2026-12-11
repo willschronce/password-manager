@@ -36,6 +36,7 @@ fn make_vault_file() -> Vec<u8> {
         password: "hunter2-but-longer".to_string(),
         url: "https://mail.example.com".to_string(),
         notes: "my test entry".to_string(),
+        totp_secret: String::new(),
     });
 
     // `to_bytes` encrypts everything and lays it out in the vault file format.
@@ -136,4 +137,29 @@ fn edited_file_fails() {
     // Third, cut the file short. That must fail cleanly, not crash.
     let truncated = &original[..50];
     assert!(Vault::unlock(truncated, MASTER).is_err(), "a cut-off file must not open");
+}
+
+/// Test 5: a two-factor secret survives saving and unlocking, and an entry
+/// saved before 2FA existed (no secret) still loads, with an empty secret.
+#[test]
+fn totp_secret_round_trips_and_old_entries_still_load() {
+    let mut vault = Vault::create(MASTER, KdfParams::fast_for_tests()).unwrap();
+
+    // One login with a 2FA secret, one without (standing in for an old entry).
+    let mut with_2fa = Entry::new("Email", "will@example.com", "pw");
+    with_2fa.totp_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_string();
+    vault.add_entry(with_2fa);
+    vault.add_entry(Entry::new("Bank", "will", "pw2"));
+
+    let bytes = vault.to_bytes().unwrap();
+    // The secret must not sit in the file in readable form.
+    assert!(!contains(&bytes, "GEZDGNBVGY3TQOJQ"), "2FA secret leaked into the file");
+
+    let reopened = Vault::unlock(&bytes, MASTER).unwrap();
+    assert_eq!(reopened.find("Email").unwrap().totp_secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    assert_eq!(
+        reopened.find("Bank").unwrap().totp_secret,
+        "",
+        "a login with no 2FA has an empty secret"
+    );
 }

@@ -14,10 +14,10 @@ optionally, a security key such as a YubiKey. Nothing is ever sent to a server.
 Written in Rust, it ships as two programs that share the same encrypted file:
 
 - **`pm-gui`** — a desktop app: your logins in a searchable list, with copy
-  buttons, a password generator, and automatic locking. On Windows it lives in
-  the system tray (the small icons next to the clock): click the tray icon to
-  open it, and closing the window hides it back to the tray and locks the
-  vault.
+  buttons, a password generator, two-factor (TOTP) codes with a live countdown,
+  and automatic locking. On Windows it lives in the system tray (the small icons
+  next to the clock): click the tray icon to open it, and closing the window
+  hides it back to the tray and locks the vault.
 - **`pm`** — a command-line tool: commands such as `pm add Email`, for scripts
   and terminals.
 
@@ -132,7 +132,8 @@ Launch `pm-gui` (or run `cargo run --bin pm-gui`). On first run it offers to
 create a password file; afterwards it asks for the master password. From the
 window you can add and edit logins, generate passwords, search, copy a password
 to the clipboard (cleared automatically after 20 seconds), and lock the vault.
-It auto-locks after five idle minutes.
+It auto-locks after five idle minutes. A login that has a two-factor secret
+shows its current 6-digit code with a countdown and a **Copy** button.
 
 On Windows the app starts in the system tray rather than opening a window right
 away. Left-click the tray icon to open it; right-click for a **Show** / **Quit**
@@ -158,6 +159,8 @@ pm add Email -u you@example.com # save a login (prompts for its password)
 pm add Bank -g                  # save a login with a generated password
 pm list                         # list names and usernames (never passwords)
 pm get Email                    # copy a password to the clipboard for 20 s
+pm totp Email --set             # add a two-factor secret to a login
+pm totp Email                   # show its current 6-digit code
 pm passwd                       # change the master password
 pm remove Bank                  # delete a login
 pm open                         # stay unlocked; auto-locks after 5 idle minutes
@@ -175,6 +178,7 @@ Both programs share the same file, so a login added in one appears in the other.
 | `pm add NAME -u USER` | Save a login; prompts for its password (`-g` generates one) |
 | `pm list` | List names and usernames |
 | `pm get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
+| `pm totp NAME` | Show the login's two-factor code (`--set` adds a secret, `--remove` clears it) |
 | `pm remove NAME` | Delete a login |
 | `pm generate` | Print a strong random password |
 | `pm passwd` | Change the master password |
@@ -238,6 +242,7 @@ password-manager/
 │   ├── hardware.rs         optional security-key support (FIDO2 / YubiKey)
 │   ├── hardware/fido2.rs   the FIDO2 hmac-secret method
 │   ├── generator.rs        random password generation
+│   ├── totp.rs             two-factor (TOTP) code generation
 │   ├── clipboard.rs        copy with timed clear
 │   ├── logo.rs             the app logo, drawn in code (window/tray icons)
 │   └── error.rs            error types

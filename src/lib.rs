@@ -7,7 +7,7 @@
 //! ## How the code is organised
 //!
 //! A Rust project is split into "modules", which are just files that group
-//! related code together. This library has six:
+//! related code together. The main ones are:
 //!
 //! - `error.rs`     - the list of things that can go wrong, with friendly messages.
 //! - `format.rs`    - the exact layout of the vault file, byte by byte.
@@ -15,6 +15,9 @@
 //! - `session.rs`   - auto-lock: an unlocked vault that locks itself when idle.
 //! - `hardware.rs`  - optional hardware key (YubiKey) support.
 //! - `generator.rs` - making strong random passwords.
+//! - `totp.rs`      - two-factor codes: the 6-digit numbers that rotate every 30s.
+//! - `clipboard.rs` - copying a secret and clearing it again after a while.
+//! - `logo.rs`      - the app logo, drawn in code for the window and tray icons.
 //!
 //! The command-line app you actually run lives in `src/main.rs` and uses this
 //! library.
@@ -51,6 +54,7 @@ mod generator;
 mod hardware;
 pub mod logo;
 mod session;
+pub mod totp;
 mod vault;
 
 // `pub use` makes these names available to anyone using the library, so they

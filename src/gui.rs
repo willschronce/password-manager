@@ -288,6 +288,7 @@ enum Action {
     Delete(String),
     CopyPassword(String),
     CopyUsername(String),
+    CopyTotp(String),
     SaveEditor,
     CancelEditor,
     SaveAgain,
@@ -812,6 +813,23 @@ impl App {
                     Err(e) => screen.message = Some((format!("Couldn't copy: {e}"), true)),
                 }
             }
+            Action::CopyTotp(name) => {
+                let Some(entry) = vault.find(&name) else {
+                    return;
+                };
+                match password_manager::totp::decode_secret(&entry.totp_secret) {
+                    Ok(secret) => {
+                        let (code, _) = password_manager::totp::current_code(&secret);
+                        match arboard::Clipboard::new().and_then(|mut c| c.set_text(code)) {
+                            Ok(()) => screen.message = Some(("Copied the 2FA code.".into(), false)),
+                            Err(e) => screen.message = Some((format!("Couldn't copy: {e}"), true)),
+                        }
+                    }
+                    Err(e) => {
+                        screen.message = Some((format!("Two-factor secret problem: {e}"), true))
+                    }
+                }
+            }
             Action::SaveEditor => {
                 let Some(editor) = screen.editor.as_mut() else {
                     return;
@@ -836,6 +854,7 @@ impl App {
                 }
                 let mut entry = editor.entry.clone();
                 entry.name = name.clone();
+                entry.totp_secret = entry.totp_secret.trim().to_string();
                 vault.add_entry(entry);
                 screen.editor = None;
                 screen.selected = Some(name.clone());
@@ -969,7 +988,29 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
                 .desired_width(width),
         );
         ui.end_row();
+
+        ui.label("2FA secret");
+        ui.add(
+            egui::TextEdit::singleline(&mut editor.entry.totp_secret)
+                .hint_text("optional - paste the key or otpauth:// link")
+                .desired_width(width),
+        );
+        ui.end_row();
     });
+
+    // If they typed a 2FA secret, check it reads as valid and say so, so a bad
+    // paste is caught here rather than when they later ask for a code.
+    let totp = editor.entry.totp_secret.trim();
+    if !totp.is_empty() {
+        match password_manager::totp::decode_secret(totp) {
+            Ok(_) => {
+                ui.colored_label(ui.visuals().weak_text_color(), "2FA secret looks valid.");
+            }
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("2FA secret: {e}"));
+            }
+        }
+    }
 
     ui.add_space(10.0);
     ui.horizontal(|ui| {
@@ -1032,6 +1073,29 @@ fn details_ui(
         if !entry.notes.is_empty() {
             ui.label("Notes");
             ui.label(&entry.notes);
+            ui.end_row();
+        }
+        if !entry.totp_secret.is_empty() {
+            ui.label("2FA code");
+            match password_manager::totp::decode_secret(&entry.totp_secret) {
+                Ok(secret) => {
+                    let (code, seconds) = password_manager::totp::current_code(&secret);
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(VALUE_WIDTH);
+                        // A space in the middle (123 456) makes it easier to read.
+                        let spaced = format!("{} {}", &code[..3], &code[3..]);
+                        ui.monospace(egui::RichText::new(spaced).size(18.0));
+                        ui.label(format!("({seconds}s)"));
+                    });
+                    if ui.button("Copy").clicked() {
+                        actions.push(Action::CopyTotp(entry.name.clone()));
+                    }
+                }
+                Err(_) => {
+                    ui.colored_label(ui.visuals().error_fg_color, "secret unreadable");
+                    ui.label("");
+                }
+            }
             ui.end_row();
         }
     });

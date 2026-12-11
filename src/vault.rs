@@ -40,6 +40,13 @@ pub struct Entry {
     pub password: String,
     pub url: String,
     pub notes: String,
+    /// The two-factor secret, if this login has one. Empty means no 2FA.
+    ///
+    /// We store the secret key the website gave us (base32 text), and work out
+    /// the rotating 6-digit code from it on the fly. `#[serde(default)]` means a
+    /// vault saved before 2FA existed still opens: the field just comes back empty.
+    #[serde(default)]
+    pub totp_secret: String,
 }
 
 impl Entry {
@@ -51,6 +58,7 @@ impl Entry {
             password: password.to_string(),
             url: String::new(),
             notes: String::new(),
+            totp_secret: String::new(),
         }
     }
 }
@@ -64,6 +72,7 @@ impl fmt::Debug for Entry {
             .field("username", &self.username)
             .field("password", &"<hidden>")
             .field("url", &self.url)
+            .field("totp_secret", &if self.totp_secret.is_empty() { "<none>" } else { "<hidden>" })
             .finish_non_exhaustive()
     }
 }
@@ -78,6 +87,7 @@ impl Drop for Entry {
         self.password.zeroize();
         self.url.zeroize();
         self.notes.zeroize();
+        self.totp_secret.zeroize();
     }
 }
 

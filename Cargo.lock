@@ -883,10 +883,10 @@ checksum = "951c671a3cd201dd2ce911801b82631a9524fd6485ba5c10b08279e72c23a741"
 dependencies = [
  "aes",
  "bitflags 2.13.2",
- "hmac",
+ "hmac 0.13.0",
  "rand",
  "rusb",
- "sha1",
+ "sha1 0.11.0",
  "structure",
 ]
 
@@ -2266,6 +2266,15 @@ dependencies = [
 
 [[package]]
 name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "hmac"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
@@ -3454,7 +3463,7 @@ dependencies = [
 
 [[package]]
 name = "password-manager"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "argon2",
@@ -3462,11 +3471,14 @@ dependencies = [
  "challenge_response",
  "clap",
  "ctap-hid-fido2",
+ "data-encoding",
  "eframe",
+ "hmac 0.12.1",
  "image",
  "rpassword",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2",
  "tray-icon",
  "zeroize",
@@ -4110,6 +4122,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]

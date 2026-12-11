@@ -7,6 +7,20 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.4.0] - 2026-12-11
+
+### Added
+- **Two-factor codes (TOTP).** A login can now store a two-factor secret, and
+  the app shows its rotating 6-digit code with a live countdown and a **Copy**
+  button. Paste either the key a website prints or the whole `otpauth://` link.
+  The desktop app has a **2FA secret** field in the editor; the command line has
+  `pm totp NAME` to show a code and `pm totp NAME --set` / `--remove` to manage
+  the secret. The codes follow the published standards (RFC 6238 / RFC 4226) and
+  are tested against the official test vectors.
+- The vault file stores the two-factor secret alongside the password, encrypted
+  like everything else. Vaults saved before this release open unchanged, with no
+  two-factor secret set.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added
@@ -47,6 +61,7 @@ fixes bump the last.
 - A password generator, clipboard copy that clears itself after 20 seconds, and
   automatic locking after five idle minutes.
 
+[0.4.0]: https://github.com/willschronce/password-manager/releases/tag/v0.4.0
 [0.3.0]: https://github.com/willschronce/password-manager/releases/tag/v0.3.0
 [0.2.0]: https://github.com/willschronce/password-manager/releases/tag/v0.2.0
 [0.1.0]: https://github.com/willschronce/password-manager/releases/tag/v0.1.0

@@ -110,6 +110,21 @@ enum Command {
         /// The login's name.
         name: String,
     },
+    /// Show a login's current two-factor code, or add/remove its 2FA secret.
+    ///
+    /// With no flags, prints the 6-digit code and how long it lasts.
+    /// `--set` asks for the secret the website shows and saves it.
+    /// `--remove` deletes the saved secret.
+    Totp {
+        /// The login's name.
+        name: String,
+        /// Add or replace the two-factor secret for this login.
+        #[arg(long)]
+        set: bool,
+        /// Remove the saved two-factor secret from this login.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Print a strong random password (doesn't touch your saved passwords).
     Generate {
         /// How many characters.
@@ -148,12 +163,14 @@ fn main() -> ExitCode {
                 password: String::new(), // filled in by run_add
                 url: url.clone(),
                 notes: notes.clone(),
+                totp_secret: String::new(),
             };
             run_add(&cli.file, &mut input, entry, *generate, *length)
         }
         Command::List => run_list(&cli.file, &mut input),
         Command::Get { name, show } => run_get(&cli.file, &mut input, name, *show),
         Command::Remove { name } => run_remove(&cli.file, &mut input, name),
+        Command::Totp { name, set, remove } => run_totp(&cli.file, &mut input, name, *set, *remove),
         Command::Generate { length } => {
             println!("{}", generate_password(*length).as_str());
             Ok(())
@@ -310,6 +327,62 @@ fn run_remove(path: &Path, input: &mut Input, name: &str) -> AppResult<()> {
     vault.save_to_file(path)?;
     vault.lock();
     println!("Removed {name}.");
+    Ok(())
+}
+
+/// `pm totp`: show a two-factor code, or (with --set / --remove) manage the secret.
+fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool) -> AppResult<()> {
+    if set && remove {
+        return Err("use either --set or --remove, not both.".into());
+    }
+
+    // Changing the secret needs an unlocked, writable vault.
+    if set || remove {
+        let mut vault = unlock(path, input)?;
+        // Copy the entry out, change it, and put it back (add_entry replaces by name).
+        let mut entry = vault.find(name).ok_or_else(|| not_found(name))?.clone();
+
+        if set {
+            let pasted = input.secret(
+                "Paste the two-factor key the website shows (or the whole otpauth:// link): ",
+            )?;
+            // Check it's valid now, so a bad paste fails here, not at code time.
+            // We store the key as given (trimmed); the code is worked out on the fly.
+            password_manager::totp::decode_secret(pasted.as_str())?;
+            entry.totp_secret = pasted.trim().to_string();
+            vault.add_entry(entry);
+            vault.save_to_file(path)?;
+            vault.lock();
+            println!("Saved a two-factor secret for {name}. See the code with: pm totp {name}");
+        } else {
+            entry.totp_secret.clear();
+            vault.add_entry(entry);
+            vault.save_to_file(path)?;
+            vault.lock();
+            println!("Removed the two-factor secret from {name}.");
+        }
+        return Ok(());
+    }
+
+    // No flags: show the current code.
+    let vault = unlock(path, input)?;
+    let entry = vault.find(name).ok_or_else(|| not_found(name))?;
+    if entry.totp_secret.is_empty() {
+        let entry_name = entry.name.clone();
+        vault.lock();
+        return Err(format!(
+            "{entry_name} has no two-factor code set. Add one with: pm totp {name} --set"
+        )
+        .into());
+    }
+
+    let secret = password_manager::totp::decode_secret(&entry.totp_secret)?;
+    let entry_name = entry.name.clone();
+    vault.lock();
+
+    let (code, seconds) = password_manager::totp::current_code(&secret);
+    println!("{entry_name}: {code}");
+    println!("Valid for {seconds} more second{}.", if seconds == 1 { "" } else { "s" });
     Ok(())
 }
 

@@ -5,7 +5,7 @@
 
 [package]
 name = "password-manager"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 # There are two programs now. Plain `cargo run` runs the command-line one;
 # `cargo run --bin pm-gui` runs the desktop app.
@@ -24,6 +24,13 @@ chacha20poly1305 = "0.10"
 
 # Zeroize: wipes secrets (keys, passwords) out of memory when we're done.
 zeroize = "1"
+
+# For the two-factor codes (TOTP, the 6-digit codes that rotate every 30
+# seconds): HMAC-SHA1 is the standard algorithm, and base32 decodes the secret
+# key as websites print it.
+hmac = "0.12"
+sha1 = "0.10"
+data-encoding = "2"
 
 # Serde + serde_json: turn our list of entries into text (JSON) before
 # encrypting it, and back again after decrypting.
