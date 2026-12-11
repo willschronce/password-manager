@@ -5,7 +5,7 @@
 
 [package]
 name = "password-manager"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 # There are two programs now. Plain `cargo run` runs the command-line one;
 # `cargo run --bin pm-gui` runs the desktop app.
@@ -32,6 +32,10 @@ hmac = "0.12"
 sha1 = "0.10"
 data-encoding = "2"
 
+# SHA-256: used by sync to notice when the local vault file has changed since
+# the last sync, and by the FIDO2 security-key method to size its secret.
+sha2 = "0.10"
+
 # Serde + serde_json: turn our list of entries into text (JSON) before
 # encrypting it, and back again after decrypting.
 serde = { version = "1", features = ["derive"] }
@@ -49,6 +53,18 @@ rpassword = "7"
 # Arboard: copies text to the clipboard (and clears it again). Both apps use it.
 arboard = "3"
 
+# --- Used by sync (the pm-server program and `pm sync`) ---
+
+# tiny_http: a tiny, pure-Rust web server. pm-server uses it to hold the
+# encrypted vault file and hand it back. No async runtime, nothing to install.
+tiny_http = "0.12"
+
+# ureq: a small, blocking HTTP client. `pm sync` uses it to push and pull the
+# encrypted file. Default features are turned off so it stays plain HTTP (no
+# TLS stack); for now the server is meant to run on your own machine. Adding
+# HTTPS for a hosted server is a later step.
+ureq = { version = "2", default-features = false }
+
 # Optional: talks to a YubiKey over USB. Only built with `--features yubikey`.
 challenge_response = { version = "0.5", optional = true }
 
@@ -61,10 +77,6 @@ eframe = "0.38"
 # Optional: the modern FIDO2 hardware-key method, using a key's standard
 # hmac-secret feature over USB HID. Only built with `--features fido2`.
 ctap-hid-fido2 = { version = "3", optional = true }
-
-# Hashes the vault's 16-byte salt up to the 32 bytes the FIDO2 hmac-secret
-# extension expects. Only built with `--features fido2`.
-sha2 = { version = "0.10", optional = true }
 
 # On Windows, the desktop app lives in the system tray (the little icons by
 # the clock). This crate draws that tray icon and its right-click menu. It's
@@ -81,7 +93,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # By default, no extra features: the app builds and works without a security key.
 default = []
 # `cargo build --features fido2` adds the modern FIDO2 hardware-key method.
-fido2 = ["dep:ctap-hid-fido2", "dep:sha2"]
+fido2 = ["dep:ctap-hid-fido2"]
 # `cargo build --features yubikey` adds the older challenge-response method.
 yubikey = ["dep:challenge_response"]
 
@@ -94,6 +106,11 @@ path = "src/main.rs"
 [[bin]]
 name = "pm-gui"
 path = "src/gui.rs"
+
+# The sync server you run yourself: `cargo run --bin pm-server`.
+[[bin]]
+name = "pm-server"
+path = "src/server.rs"
 
 # Argon2 is deliberately heavy. Without this, the tests (which build in
 # "debug" mode) would run it very slowly. This line says: always build the

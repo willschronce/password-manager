@@ -7,6 +7,22 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.5.0] - 2026-12-11
+
+### Added
+- **Self-hosted sync.** A new `pm-server` program holds your encrypted vault so
+  you can keep it on more than one device, and a `pm sync` command pushes your
+  changes up and pulls others down. The server only ever stores the encrypted
+  file — it never sees your master password or any entry.
+- Sync is safe about conflicts: every accepted upload bumps a version number,
+  an upload based on a stale version is refused, and if the same vault changed
+  in two places `pm sync` stops and asks you to choose `--push` or `--pull`,
+  backing up the copy that would be overwritten so nothing is lost.
+- For now the server speaks plain HTTP and is meant to run on your own machine
+  (`pm sync --url http://127.0.0.1:8080`). Set `PM_SERVER_TOKEN` (and the
+  matching `PM_SYNC_TOKEN` on the client) to require an access token. Adding
+  HTTPS for a server you host elsewhere is the next step.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
@@ -61,6 +77,7 @@ fixes bump the last.
 - A password generator, clipboard copy that clears itself after 20 seconds, and
   automatic locking after five idle minutes.
 
+[0.5.0]: https://github.com/willschronce/password-manager/releases/tag/v0.5.0
 [0.4.0]: https://github.com/willschronce/password-manager/releases/tag/v0.4.0
 [0.3.0]: https://github.com/willschronce/password-manager/releases/tag/v0.3.0
 [0.2.0]: https://github.com/willschronce/password-manager/releases/tag/v0.2.0

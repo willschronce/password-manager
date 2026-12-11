@@ -131,6 +131,21 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         length: usize,
     },
+    /// Sync your vault with a server you run yourself (see pm-server).
+    ///
+    /// Only the encrypted file is sent; the server never sees your passwords.
+    /// The access token, if any, is read from the PM_SYNC_TOKEN variable.
+    Sync {
+        /// Set (and remember) the server address, e.g. http://127.0.0.1:8080.
+        #[arg(long)]
+        url: Option<String>,
+        /// On a conflict, upload your copy, overwriting the server's.
+        #[arg(long)]
+        push: bool,
+        /// On a conflict, download the server's copy, overwriting yours.
+        #[arg(long)]
+        pull: bool,
+    },
     /// Change the master password.
     Passwd,
     /// Unlock once and keep using your passwords; it locks itself when idle.
@@ -175,6 +190,7 @@ fn main() -> ExitCode {
             println!("{}", generate_password(*length).as_str());
             Ok(())
         }
+        Command::Sync { url, push, pull } => run_sync(&cli.file, url.as_deref(), *push, *pull),
         Command::Passwd => run_passwd(&cli.file, &mut input),
         Command::Open { idle_minutes, idle_seconds } => {
             let timeout = match idle_seconds {
@@ -383,6 +399,64 @@ fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool)
     let (code, seconds) = password_manager::totp::current_code(&secret);
     println!("{entry_name}: {code}");
     println!("Valid for {seconds} more second{}.", if seconds == 1 { "" } else { "s" });
+    Ok(())
+}
+
+/// `pm sync`: push/pull the encrypted vault to a server you run yourself.
+fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult<()> {
+    use password_manager::sync::{self, Force, HttpStore, SyncOutcome, SyncState};
+
+    if push && pull {
+        return Err("use either --push or --pull, not both.".into());
+    }
+
+    // Load what we remember about this vault's server, and let --url set it.
+    let mut state = SyncState::load(path)?.unwrap_or_default();
+    if let Some(url) = url {
+        state.url = url.trim().trim_end_matches('/').to_string();
+    }
+    if state.url.is_empty() {
+        return Err("no sync server set yet. Run: pm sync --url http://127.0.0.1:8080".into());
+    }
+
+    // The token (if the server needs one) comes from the environment, so it's
+    // never saved to disk or shown in the list of running programs.
+    let token = std::env::var("PM_SYNC_TOKEN").ok().filter(|t| !t.is_empty());
+    let store = HttpStore::new(&state.url, token);
+
+    let force = if push {
+        Force::Push
+    } else if pull {
+        Force::Pull
+    } else {
+        Force::Auto
+    };
+
+    let outcome = sync::sync(&store, path, &mut state, force)?;
+    state.save(path)?;
+
+    match outcome {
+        SyncOutcome::UpToDate => {
+            println!("Already in sync (version {}).", state.last_synced_version);
+        }
+        SyncOutcome::Pushed { version } => {
+            println!("Uploaded your vault. The server is now at version {version}.");
+        }
+        SyncOutcome::Pulled { version, backed_up } => {
+            println!("Downloaded the server's vault (version {version}).");
+            if let Some(backup) = backed_up {
+                println!("Your previous copy was saved to {}.", backup.display());
+            }
+        }
+        SyncOutcome::Conflict { server_version } => {
+            println!(
+                "Both your copy and the server's (version {server_version}) changed since the last sync."
+            );
+            println!("Nothing was moved, so nothing is lost. Choose one:");
+            println!("  pm sync --pull   keep the server's copy (yours is backed up first)");
+            println!("  pm sync --push   keep your copy (the server's is backed up first)");
+        }
+    }
     Ok(())
 }
 

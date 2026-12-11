@@ -16,6 +16,7 @@
 //! - `hardware.rs`  - optional hardware key (YubiKey) support.
 //! - `generator.rs` - making strong random passwords.
 //! - `totp.rs`      - two-factor codes: the 6-digit numbers that rotate every 30s.
+//! - `sync.rs`      - syncing the encrypted file between devices via your own server.
 //! - `clipboard.rs` - copying a secret and clearing it again after a while.
 //! - `logo.rs`      - the app logo, drawn in code for the window and tray icons.
 //!
@@ -54,6 +55,7 @@ mod generator;
 mod hardware;
 pub mod logo;
 mod session;
+pub mod sync;
 pub mod totp;
 mod vault;
 

@@ -2,9 +2,9 @@
 # every time code is pushed. You can watch it run on the "Actions" tab.
 #
 # Releases: when a push to main carries a version number (in Cargo.toml) that
-# has no release yet, GitHub also publishes pm-gui.exe and pm.exe on the
-# repository's Releases page as "v<version>". To ship a new version, raise the
-# version in Cargo.toml and push to main — nothing else to do by hand.
+# has no release yet, GitHub also publishes pm-gui.exe, pm.exe and pm-server.exe
+# on the repository's Releases page as "v<version>". To ship a new version,
+# raise the version in Cargo.toml and push to main — nothing else to do by hand.
 
 name: Build and test
 
@@ -42,7 +42,7 @@ jobs:
       #    security-key option, which uses Windows' built-in WebAuthn support
       #    and needs no drivers.
       - name: Build the apps
-        run: cargo build --release --features fido2 --bin pm-gui --bin pm
+        run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
 
       # 4. Save the two .exe files so you can download them from the run's page
       #    (under "Artifacts"). Rust puts release builds in target\release.
@@ -53,6 +53,7 @@ jobs:
           path: |
             target/release/pm-gui.exe
             target/release/pm.exe
+            target/release/pm-server.exe
 
   release:
     name: Publish a release when the version changes
@@ -86,14 +87,14 @@ jobs:
       # The rest only runs when this version hasn't been released yet.
       - name: Build the apps
         if: steps.version.outputs.new == 'true'
-        run: cargo build --release --features fido2 --bin pm-gui --bin pm
+        run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
 
       - name: Publish the release
         if: steps.version.outputs.new == 'true'
         shell: bash
         run: >
           gh release create "${{ steps.version.outputs.tag }}"
-          target/release/pm-gui.exe target/release/pm.exe
+          target/release/pm-gui.exe target/release/pm.exe target/release/pm-server.exe
           --target "$GITHUB_SHA"
           --title "pm ${{ steps.version.outputs.tag }}"
-          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below — a single file, no installer. See CHANGELOG.md for what changed and the README for how to use it."
+          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below — a single file, no installer. pm-server.exe is the optional sync server you run yourself. See CHANGELOG.md for what changed and the README for how to use it."

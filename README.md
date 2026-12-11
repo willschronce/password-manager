@@ -11,7 +11,7 @@ A password manager you run entirely yourself. Every login lives in a single
 encrypted file on your own computer, opened only by your master password — and,
 optionally, a security key such as a YubiKey. Nothing is ever sent to a server.
 
-Written in Rust, it ships as two programs that share the same encrypted file:
+Written in Rust, it ships as three programs that share the same encrypted file:
 
 - **`pm-gui`** — a desktop app: your logins in a searchable list, with copy
   buttons, a password generator, two-factor (TOTP) codes with a live countdown,
@@ -20,6 +20,9 @@ Written in Rust, it ships as two programs that share the same encrypted file:
   hides it back to the tray and locks the vault.
 - **`pm`** — a command-line tool: commands such as `pm add Email`, for scripts
   and terminals.
+- **`pm-server`** — an optional little server you run yourself, so you can sync
+  the vault across your own devices. It only ever stores the encrypted file; it
+  never sees your master password or any password inside.
 
 ![The desktop app, showing a list of logins and one login's details](docs/screenshot.png)
 
@@ -32,6 +35,7 @@ The quickest way to try it, with no toolchain to install:
 
 1. Open the [Releases page](https://github.com/willschronce/password-manager/releases).
 2. Download `pm-gui.exe` (desktop app) or `pm.exe` (command line).
+   `pm-server.exe` is also there if you want to sync across devices.
 3. Double-click `pm-gui.exe`.
 
 The [Releases page](https://github.com/willschronce/password-manager/releases)
@@ -161,6 +165,7 @@ pm list                         # list names and usernames (never passwords)
 pm get Email                    # copy a password to the clipboard for 20 s
 pm totp Email --set             # add a two-factor secret to a login
 pm totp Email                   # show its current 6-digit code
+pm sync --url http://host:8080  # set a sync server and sync (see "Sync" below)
 pm passwd                       # change the master password
 pm remove Bank                  # delete a login
 pm open                         # stay unlocked; auto-locks after 5 idle minutes
@@ -179,6 +184,7 @@ Both programs share the same file, so a login added in one appears in the other.
 | `pm list` | List names and usernames |
 | `pm get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
 | `pm totp NAME` | Show the login's two-factor code (`--set` adds a secret, `--remove` clears it) |
+| `pm sync` | Sync with your server (`--url` sets it; `--push` / `--pull` resolve a conflict) |
 | `pm remove NAME` | Delete a login |
 | `pm generate` | Print a strong random password |
 | `pm passwd` | Change the master password |
@@ -187,6 +193,60 @@ Both programs share the same file, so a login added in one appears in the other.
 
 Every command accepts `--file NAME` to use a different password file (the older
 `--vault` spelling still works).
+
+## Sync across devices (optional)
+
+You can keep your vault on more than one device by running your own small
+server. The key point: **the server only ever stores the encrypted file.** It
+never receives your master password, and it cannot read a single entry — all
+the encryption happens on your own machine. A stolen or snooping server learns
+nothing but the file's size and when it changed.
+
+Start the server (on the machine that will hold the shared copy):
+
+```
+pm-server                       # listens on http://127.0.0.1:8080
+pm-server --addr 0.0.0.0:8080   # listen for other machines on your network
+pm-server --data ./vault-data   # where to keep the stored file
+```
+
+Then, on each device, point `pm sync` at it once; after that, just run
+`pm sync`:
+
+```
+pm sync --url http://127.0.0.1:8080   # first time: remember this server
+pm sync                                # upload your changes / download others'
+```
+
+How it decides what to do:
+
+- If you changed your vault and the server hasn't, your copy is uploaded.
+- If the server has a newer copy and you haven't changed yours, it's downloaded.
+- If **both** changed since you last synced, nothing is moved. `pm sync` tells
+  you and you choose: `pm sync --pull` (keep the server's copy) or
+  `pm sync --push` (keep yours). Either way, the copy that loses is saved next
+  to your vault as `<vault>.conflict-<timestamp>` first, so nothing is lost.
+
+To require an access token (worth doing the moment the server is reachable by
+anyone else), set the same secret on both sides:
+
+```
+# on the server
+PM_SERVER_TOKEN=some-long-secret pm-server
+# on each device
+PM_SYNC_TOKEN=some-long-secret pm sync
+```
+
+The token is read from the environment, so it is never written to disk or shown
+in the list of running programs. Because the stored file is already encrypted,
+the token isn't what protects your passwords — it just keeps strangers from
+reading or overwriting your file on a reachable server.
+
+**For now the server speaks plain HTTP**, which is fine on your own machine or a
+trusted home network. Running it on the public internet safely needs HTTPS
+(for example behind a reverse proxy that adds TLS); that is the planned next
+step. See [the sync design note](docs/superpowers/specs/2026-12-11-self-hosted-sync-design.md)
+for how it all fits together.
 
 ## Security key (optional)
 
@@ -235,6 +295,7 @@ password-manager/
 ├── src/
 │   ├── gui.rs              the pm-gui desktop app (window, widgets, Windows tray)
 │   ├── main.rs             the pm command-line interface
+│   ├── server.rs           the pm-server sync server
 │   ├── lib.rs              library root and public API overview
 │   ├── vault.rs            create, save and unlock — the encryption core
 │   ├── format.rs           on-disk vault file format
@@ -243,12 +304,14 @@ password-manager/
 │   ├── hardware/fido2.rs   the FIDO2 hmac-secret method
 │   ├── generator.rs        random password generation
 │   ├── totp.rs             two-factor (TOTP) code generation
+│   ├── sync.rs             sync protocol, client, server storage
 │   ├── clipboard.rs        copy with timed clear
 │   ├── logo.rs             the app logo, drawn in code (window/tray icons)
 │   └── error.rs            error types
 ├── tests/
 │   ├── vault_tests.rs      round-trip, wrong password, tamper detection
 │   ├── protection_tests.rs auto-lock, hardware key, password change
+│   ├── sync_tests.rs       end-to-end sync over real HTTP
 │   └── cli_tests.rs        end-to-end tests of the pm binary
 └── examples/
     └── demo.rs             a short end-to-end example
@@ -263,8 +326,11 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
   file parser.
 - **Backups and import:** retain the previous vault file on each save, and
   import CSV exports from other password managers.
-- **Self-hosted sync:** a small server, run by the user, to sync the vault
-  across devices. The server would only ever see the encrypted file.
+- **HTTPS for hosted sync:** the sync server speaks plain HTTP today, which is
+  fine on your own machine. Add TLS so it can be run safely on the open
+  internet.
+- **Sync in the desktop app:** a sync button in `pm-gui`, mirroring the
+  `pm sync` command.
 
 ## Known limitations
 
@@ -276,6 +342,11 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
 - Memory zeroing is best-effort (see the threat model).
 - There is no automatic backup of the previous password file yet; back up
   `my-passwords.pmv` before storing real passwords.
+- The sync server uses plain HTTP, so run it on your own machine or a trusted
+  local network for now, not on the public internet (see the roadmap).
+- Sync resolves conflicts at the whole-file level, not by merging entries: if
+  the same vault changed on two devices, you pick one copy to keep (the other
+  is backed up), rather than having both sets of edits combined.
 
 ## License
 
