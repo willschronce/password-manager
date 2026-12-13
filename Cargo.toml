@@ -5,7 +5,7 @@
 
 [package]
 name = "password-manager"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 # There are two programs now. Plain `cargo run` runs the command-line one;
 # `cargo run --bin pm-gui` runs the desktop app.
@@ -59,11 +59,11 @@ arboard = "3"
 # encrypted vault file and hand it back. No async runtime, nothing to install.
 tiny_http = "0.12"
 
-# ureq: a small, blocking HTTP client. `pm sync` uses it to push and pull the
-# encrypted file. Default features are turned off so it stays plain HTTP (no
-# TLS stack); for now the server is meant to run on your own machine. Adding
-# HTTPS for a hosted server is a later step.
-ureq = { version = "2", default-features = false }
+# ureq: a small, blocking HTTP client. `pm sync` uses it over plain HTTP to
+# push and pull the encrypted file to your own server. The health check's
+# optional breach lookup needs HTTPS, so we turn on ureq's pure-Rust TLS
+# (rustls); plain HTTP still works for sync.
+ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
 
 # Optional: talks to a YubiKey over USB. Only built with `--features yubikey`.
 challenge_response = { version = "0.5", optional = true }

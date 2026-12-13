@@ -37,6 +37,7 @@ fn make_vault_file() -> Vec<u8> {
         url: "https://mail.example.com".to_string(),
         notes: "my test entry".to_string(),
         totp_secret: String::new(),
+        updated_at: 0,
     });
 
     // `to_bytes` encrypts everything and lays it out in the vault file format.

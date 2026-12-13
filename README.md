@@ -96,6 +96,11 @@ compromised operating system. Memory zeroing is best-effort — the OS may page
 memory to disk before it is wiped, and the GUI toolkit (egui) keeps short-lived
 copies of text-box contents that the project's code cannot reach.
 
+The app makes no network connection on its own. The two that exist are both
+things you turn on: syncing to a server you run (`pm sync`), and the opt-in
+breach check (`pm health --check-breaches`), which sends only a five-character
+hash prefix — never a password — as described under **Password health**.
+
 ## Building from source
 
 ### Prerequisites
@@ -165,11 +170,14 @@ pm list                         # list names and usernames (never passwords)
 pm get Email                    # copy a password to the clipboard for 20 s
 pm totp Email --set             # add a two-factor secret to a login
 pm totp Email                   # show its current 6-digit code
+pm health                       # flag weak, reused or old passwords
+pm health --check-breaches      # also check against known breaches (opt-in)
 pm sync --url http://host:8080  # set a sync server and sync (see "Sync" below)
 pm passwd                       # change the master password
 pm remove Bank                  # delete a login
 pm open                         # stay unlocked; auto-locks after 5 idle minutes
 pm generate                     # print a strong random password
+pm generate --no-symbols        # ...using only letters and digits
 pm --help                       # list every command
 ```
 
@@ -184,15 +192,49 @@ Both programs share the same file, so a login added in one appears in the other.
 | `pm list` | List names and usernames |
 | `pm get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
 | `pm totp NAME` | Show the login's two-factor code (`--set` adds a secret, `--remove` clears it) |
+| `pm health` | Flag weak, reused or old passwords (`--check-breaches` also checks Have I Been Pwned) |
 | `pm sync` | Sync with your server (`--url` sets it; `--push` / `--pull` resolve a conflict) |
 | `pm remove NAME` | Delete a login |
-| `pm generate` | Print a strong random password |
+| `pm generate` | Print a strong random password (`--no-digits` / `--no-symbols` to leave those out) |
 | `pm passwd` | Change the master password |
 | `pm open` | Stay unlocked and enter commands; auto-locks after 5 idle minutes |
 | `pm-gui` | Launch the desktop app |
 
 Every command accepts `--file NAME` to use a different password file (the older
 `--vault` spelling still works).
+
+## Password health
+
+`pm health` (and the **Health check** button in the desktop app) looks over your
+saved logins and flags three things:
+
+- **Weak** — a password that's short or low on variety.
+- **Reused** — the same password on more than one login.
+- **Old** — a password you last changed more than a year ago.
+
+These checks run entirely on your own machine; nothing leaves it. The strength
+rating is a simple, transparent score based on length and the mix of character
+types — a guide, not a guarantee.
+
+### The breach check (opt-in)
+
+You can also have each password looked up in the
+[Have I Been Pwned](https://haveibeenpwned.com/) Pwned Passwords database to see
+if it has appeared in a known data breach. This is **off until you ask for it**
+(the button on the dashboard, or `pm health --check-breaches`), because it makes
+a network request.
+
+It's built so your password never leaves your machine, using *k-anonymity*:
+
+1. Your password is run through SHA-1 (a one-way hash).
+2. Only the **first five characters** of that hash are sent to the service.
+3. The service returns every hash it knows starting with those five characters
+   — hundreds of them — and your computer finds the match locally.
+
+The service never sees your password, or even which of the returned hashes was
+yours. A padding option is used so the size of the reply gives nothing away
+either. If a check can't reach the service, the app says so rather than implying
+your passwords are clean.
 
 ## Sync across devices (optional)
 
@@ -304,6 +346,7 @@ password-manager/
 │   ├── hardware/fido2.rs   the FIDO2 hmac-secret method
 │   ├── generator.rs        random password generation
 │   ├── totp.rs             two-factor (TOTP) code generation
+│   ├── health.rs           weak/reused/old checks and the breach lookup
 │   ├── sync.rs             sync protocol, client, server storage
 │   ├── clipboard.rs        copy with timed clear
 │   ├── logo.rs             the app logo, drawn in code (window/tray icons)

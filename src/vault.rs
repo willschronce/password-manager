@@ -7,6 +7,14 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The current time as seconds since 1970 (UTC). Used to stamp entries when
+/// they're added or changed. If the clock is somehow before 1970, we fall back
+/// to 0 ("unknown") rather than panicking.
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 
 // Argon2id: password -> key.
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -47,6 +55,13 @@ pub struct Entry {
     /// vault saved before 2FA existed still opens: the field just comes back empty.
     #[serde(default)]
     pub totp_secret: String,
+    /// When this login was last added or changed, as seconds since 1970 (UTC).
+    ///
+    /// `0` means "unknown" - for example a login saved before we started
+    /// recording this. `#[serde(default)]` keeps older vaults opening: the field
+    /// just comes back as `0`. We use it to flag passwords that are getting old.
+    #[serde(default)]
+    pub updated_at: u64,
 }
 
 impl Entry {
@@ -59,6 +74,7 @@ impl Entry {
             url: String::new(),
             notes: String::new(),
             totp_secret: String::new(),
+            updated_at: 0,
         }
     }
 }
@@ -73,6 +89,7 @@ impl fmt::Debug for Entry {
             .field("password", &"<hidden>")
             .field("url", &self.url)
             .field("totp_secret", &if self.totp_secret.is_empty() { "<none>" } else { "<hidden>" })
+            .field("updated_at", &self.updated_at)
             .finish_non_exhaustive()
     }
 }
@@ -356,9 +373,12 @@ impl Vault {
     /// Add a new entry to the (unlocked) vault. Remember to save afterwards.
     ///
     /// If an entry with the same name already exists, it's replaced, so names
-    /// stay unique and `find` always knows which one you mean.
-    pub fn add_entry(&mut self, entry: Entry) {
+    /// stay unique and `find` always knows which one you mean. We stamp the
+    /// entry with the current time here, so "last changed" is always recorded
+    /// whether the add came from the command line or the desktop app.
+    pub fn add_entry(&mut self, mut entry: Entry) {
         self.remove_entry(&entry.name);
+        entry.updated_at = now_unix();
         self.entries.push(entry);
     }
 

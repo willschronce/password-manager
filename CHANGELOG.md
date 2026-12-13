@@ -7,6 +7,32 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- **Password health check.** A new dashboard (the **Health check** button in the
+  desktop app) and a `pm health` command look over your saved logins and point
+  out ones with a weak password, a password reused on another login, or a
+  password more than a year old. The weak/reused/old checks run entirely on your
+  own machine — nothing is sent anywhere.
+- **Optional data-breach check.** On top of that, you can have each password
+  looked up in the [Have I Been Pwned](https://haveibeenpwned.com/) database to
+  see if it has turned up in a known breach. It's off until you ask for it, and
+  it uses *k-anonymity*: only the first five characters of a one-way hash of each
+  password are sent, never the password itself, so the service never learns your
+  password or even which hash was yours. Turn it on with the button on the
+  dashboard, or `pm health --check-breaches`.
+- **Generator options.** The password generator can now leave out digits or
+  symbols (handy for the odd site that rejects them), with checkboxes in the
+  editor and `--no-digits` / `--no-symbols` flags on `pm add` and `pm generate`.
+  It also guarantees at least one character from each kind you keep on.
+- **A live strength meter** in the editor, so you can see at a glance how strong
+  a password looks as you type or generate it.
+- **"Last updated" dates.** Each login now records when it was last changed. The
+  desktop app shows it ("Updated 3 days ago"), and it's what the health check
+  uses to spot passwords that are getting old. Vaults saved before this release
+  open unchanged; their logins simply show no date until you next edit them.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
@@ -77,6 +103,7 @@ fixes bump the last.
 - A password generator, clipboard copy that clears itself after 20 seconds, and
   automatic locking after five idle minutes.
 
+[0.6.0]: https://github.com/willschronce/password-manager/releases/tag/v0.6.0
 [0.5.0]: https://github.com/willschronce/password-manager/releases/tag/v0.5.0
 [0.4.0]: https://github.com/willschronce/password-manager/releases/tag/v0.4.0
 [0.3.0]: https://github.com/willschronce/password-manager/releases/tag/v0.3.0

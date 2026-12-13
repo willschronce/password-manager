@@ -31,8 +31,8 @@ use zeroize::Zeroizing;
 
 use password_manager::{
     DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, KdfParams,
-    Session, Vault, VaultError, clipboard, connect_hardware_key, default_hardware_method,
-    generate_password,
+    PasswordOptions, Session, Vault, VaultError, clipboard, connect_hardware_key,
+    default_hardware_method, generate_password_with, health,
 };
 
 /// The shortest master password we accept (same rule as the command line).
@@ -240,6 +240,34 @@ struct MainScreen {
     message: Option<(String, bool)>,
     /// The last save failed, so the file on disk is behind what you see.
     unsaved: bool,
+    /// `Some` while the password health dashboard is showing.
+    health: Option<HealthView>,
+}
+
+/// The password health dashboard's state: the checked results, and how the
+/// optional breach check is going.
+#[derive(Default)]
+struct HealthView {
+    /// One row per login, with its strength and whether it's reused or old.
+    report: Vec<health::EntryHealth>,
+    /// Where the (optional) breach check stands.
+    breach: BreachStatus,
+}
+
+/// How the breach check is going. It's off until the user asks, and runs on a
+/// helper thread so the window doesn't freeze while it talks to the network.
+#[derive(Default)]
+enum BreachStatus {
+    /// Not started.
+    #[default]
+    Idle,
+    /// Running on a helper thread; the result comes back through here as a list
+    /// of (login name, times seen in breaches).
+    Running(mpsc::Receiver<Result<Vec<(String, u64)>, String>>),
+    /// Finished. `partial` is true if some logins couldn't be checked.
+    Done { partial: bool },
+    /// The whole check failed (offline, service down); here's why.
+    Failed(String),
 }
 
 /// The add/edit form.
@@ -250,6 +278,9 @@ struct Editor {
     entry: Entry,
     show_password: bool,
     generate_length: usize,
+    /// Generator options: whether to include digits and symbols.
+    gen_digits: bool,
+    gen_symbols: bool,
     error: Option<String>,
     /// Put the typing cursor in the Name box when the form first opens.
     focus_name: bool,
@@ -292,6 +323,12 @@ enum Action {
     SaveEditor,
     CancelEditor,
     SaveAgain,
+    /// Open (or rebuild) the password health dashboard.
+    ShowHealth,
+    /// Close the dashboard and go back to the normal view.
+    HideHealth,
+    /// Start the opt-in breach check on the dashboard.
+    CheckBreaches,
 }
 
 impl App {
@@ -497,6 +534,36 @@ impl App {
         }
     }
 
+    /// Has the breach-check helper thread finished? If so, fold its results
+    /// into the dashboard.
+    fn check_breach_work(&mut self) {
+        let Some(hv) = self.main_screen.health.as_mut() else {
+            return;
+        };
+        let BreachStatus::Running(receiver) = &hv.breach else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(results)) => {
+                let total = hv.report.len();
+                let counts: std::collections::HashMap<String, u64> = results.into_iter().collect();
+                let mut answered = 0;
+                for row in hv.report.iter_mut() {
+                    if let Some(&count) = counts.get(&row.name) {
+                        row.breached = Some(count);
+                        answered += 1;
+                    }
+                }
+                hv.breach = BreachStatus::Done { partial: answered < total };
+            }
+            Ok(Err(message)) => hv.breach = BreachStatus::Failed(message),
+            Err(TryRecvError::Empty) => {} // still working
+            Err(TryRecvError::Disconnected) => {
+                hv.breach = BreachStatus::Failed("The breach check stopped unexpectedly.".into());
+            }
+        }
+    }
+
     // ----- The lock screen ---------------------------------------------------
 
     fn lock_screen_ui(&mut self, ui: &mut egui::Ui) {
@@ -649,6 +716,15 @@ impl App {
                     if ui.button("+ New login").clicked() {
                         actions.push(Action::NewLogin);
                     }
+                    // Toggle the health dashboard on and off.
+                    let in_health = screen.health.is_some();
+                    if ui.selectable_label(in_health, "Health check").clicked() {
+                        actions.push(if in_health {
+                            Action::HideHealth
+                        } else {
+                            Action::ShowHealth
+                        });
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -709,9 +785,11 @@ impl App {
             });
         });
 
-        // Right: the editor, the selected login, or a hint.
+        // Right: the health dashboard, the editor, the selected login, or a hint.
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            if let Some(editor) = screen.editor.as_mut() {
+            if let Some(hv) = screen.health.as_ref() {
+                health_ui(ui, hv, &mut actions);
+            } else if let Some(editor) = screen.editor.as_mut() {
                 editor_ui(ui, editor, &mut actions);
             } else if let Some(entry) = screen.selected.as_deref().and_then(|name| vault.find(name))
             {
@@ -770,13 +848,16 @@ impl App {
                 screen.selected = Some(name);
                 screen.show_password = false;
                 screen.editor = None;
+                screen.health = None;
             }
             Action::NewLogin => {
                 screen.editor = Some(Editor::new(None, Entry::new("", "", "")));
+                screen.health = None;
             }
             Action::Edit(name) => {
                 if let Some(entry) = vault.find(&name) {
                     screen.editor = Some(Editor::new(Some(name), entry.clone()));
+                    screen.health = None;
                 }
             }
             Action::AskDelete(name) => screen.confirm_delete = Some(name),
@@ -863,6 +944,58 @@ impl App {
             }
             Action::CancelEditor => screen.editor = None,
             Action::SaveAgain => save(vault, &path, screen, "Saved."),
+            Action::ShowHealth => {
+                // Build the report from the current logins. The weak/reused/old
+                // checks are instant and happen right here; breaches are a
+                // separate, opt-in step inside the dashboard.
+                let report = health::analyze(vault.entries());
+                screen.editor = None;
+                screen.health = Some(HealthView { report, breach: BreachStatus::Idle });
+            }
+            Action::HideHealth => screen.health = None,
+            Action::CheckBreaches => {
+                // Gather the passwords to check, then hand them to a helper
+                // thread so the network call doesn't freeze the window. The
+                // passwords stay in this process; only a short hash prefix of
+                // each leaves the machine (see health::PwnedChecker).
+                let Some(hv) = screen.health.as_mut() else {
+                    return;
+                };
+                let items: Vec<(String, Zeroizing<String>)> = vault
+                    .entries()
+                    .iter()
+                    .map(|e| (e.name.clone(), Zeroizing::new(e.password.clone())))
+                    .collect();
+                let (sender, receiver) = mpsc::channel();
+                thread::spawn(move || {
+                    use password_manager::health::BreachChecker;
+                    let checker = health::PwnedChecker;
+                    let mut cache: std::collections::HashMap<String, u64> =
+                        std::collections::HashMap::new();
+                    let mut results: Vec<(String, u64)> = Vec::new();
+                    let mut any_ok = false;
+                    for (name, password) in &items {
+                        if let Some(&count) = cache.get(password.as_str()) {
+                            results.push((name.clone(), count));
+                            continue;
+                        }
+                        if let Ok(count) = checker.times_seen(password) {
+                            any_ok = true;
+                            cache.insert(password.to_string(), count);
+                            results.push((name.clone(), count));
+                        }
+                    }
+                    let message = if any_ok {
+                        Ok(results)
+                    } else {
+                        Err("Couldn't reach the breach-check service. Check your \
+                             internet connection and try again."
+                            .to_string())
+                    };
+                    let _ = sender.send(message);
+                });
+                hv.breach = BreachStatus::Running(receiver);
+            }
         }
     }
 }
@@ -875,6 +1008,7 @@ impl eframe::App for App {
         self.handle_tray(ctx);
 
         self.check_background_work();
+        self.check_breach_work();
 
         // Clear the clipboard once its 20 seconds are up.
         if self.copied.as_ref().is_some_and(|c| Instant::now() >= c.clear_at) {
@@ -921,6 +1055,8 @@ impl Editor {
             entry,
             show_password: false,
             generate_length: 20,
+            gen_digits: true,
+            gen_symbols: true,
             error: None,
             focus_name: true,
         }
@@ -964,11 +1100,27 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
         ui.label("");
         ui.horizontal(|ui| {
             if ui.button("Generate").clicked() {
-                let new_password = generate_password(editor.generate_length);
+                let opts =
+                    PasswordOptions { digits: editor.gen_digits, symbols: editor.gen_symbols };
+                let new_password = generate_password_with(editor.generate_length, opts);
                 editor.entry.password.clear();
                 editor.entry.password.push_str(&new_password);
             }
             ui.add(egui::Slider::new(&mut editor.generate_length, 8..=64).text("characters"));
+        });
+        ui.end_row();
+
+        ui.label("");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut editor.gen_digits, "digits");
+            ui.checkbox(&mut editor.gen_symbols, "symbols");
+            // Show how strong the current password looks, so the effect of the
+            // options (and of typing their own) is visible straight away.
+            if !editor.entry.password.is_empty() {
+                let strength = health::password_strength(&editor.entry.password);
+                ui.separator();
+                ui.colored_label(strength_color(ui, strength), strength.label());
+            }
         });
         ui.end_row();
 
@@ -1098,6 +1250,12 @@ fn details_ui(
             }
             ui.end_row();
         }
+
+        if let Some(age) = human_age(entry.updated_at) {
+            ui.label("Updated");
+            ui.label(age);
+            ui.end_row();
+        }
     });
 
     ui.add_space(14.0);
@@ -1127,6 +1285,9 @@ fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
 
 /// Write the vault to disk and say how it went at the bottom of the window.
 fn save(vault: &Vault, path: &std::path::Path, screen: &mut MainScreen, done: &str) {
+    // Any change makes an open health dashboard out of date, so close it; the
+    // user can re-scan to see fresh results.
+    screen.health = None;
     match vault.save_to_file(path) {
         Ok(()) => {
             screen.unsaved = false;
@@ -1137,6 +1298,174 @@ fn save(vault: &Vault, path: &std::path::Path, screen: &mut MainScreen, done: &s
             screen.message = Some((format!("Couldn't save to disk: {e}"), true));
         }
     }
+}
+
+/// A colour for a strength label: red for weak, amber for fair, green for
+/// strong. Uses the theme's own warning/error colours so it reads in light and
+/// dark mode alike.
+fn strength_color(ui: &egui::Ui, strength: health::Strength) -> egui::Color32 {
+    use health::Strength::*;
+    match strength {
+        VeryWeak | Weak => ui.visuals().error_fg_color,
+        Fair => ui.visuals().warn_fg_color,
+        Strong | VeryStrong => egui::Color32::from_rgb(40, 160, 70),
+    }
+}
+
+/// Turn a "seconds since 1970" stamp into a friendly age like "3 days ago".
+/// Returns `None` for logins saved before we started recording this (stamp 0).
+fn human_age(updated_at: u64) -> Option<String> {
+    if updated_at == 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let secs = now.saturating_sub(updated_at);
+    let days = secs / (24 * 60 * 60);
+    Some(match days {
+        0 => "today".to_string(),
+        1 => "yesterday".to_string(),
+        2..=30 => format!("{days} days ago"),
+        31..=364 => {
+            let months = days / 30;
+            if months == 1 {
+                "about a month ago".to_string()
+            } else {
+                format!("{months} months ago")
+            }
+        }
+        _ => {
+            let years = days / 365;
+            if years == 1 { "about a year ago".to_string() } else { format!("{years} years ago") }
+        }
+    })
+}
+
+/// The password health dashboard.
+fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
+    ui.heading("Password health");
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button("Re-scan").clicked() {
+            actions.push(Action::ShowHealth);
+        }
+        if ui.button("Back").clicked() {
+            actions.push(Action::HideHealth);
+        }
+    });
+    ui.add_space(10.0);
+
+    let summary = health::summarize(&hv.report);
+    if hv.report.is_empty() {
+        ui.label("No logins saved yet, so there's nothing to check.");
+        return;
+    }
+
+    // Headline counts.
+    ui.label(format!("{} login(s) checked.", summary.total));
+    let mut parts = Vec::new();
+    if summary.weak > 0 {
+        parts.push(format!("{} weak", summary.weak));
+    }
+    if summary.reused > 0 {
+        parts.push(format!("{} reused", summary.reused));
+    }
+    if summary.old > 0 {
+        parts.push(format!("{} over a year old", summary.old));
+    }
+    if summary.breached > 0 {
+        parts.push(format!("{} found in breaches", summary.breached));
+    }
+    if parts.is_empty() {
+        ui.colored_label(egui::Color32::from_rgb(40, 160, 70), "Everything looks good.");
+    } else {
+        ui.label(parts.join(", "));
+    }
+
+    ui.add_space(12.0);
+
+    // The opt-in breach check.
+    ui.group(|ui| {
+        ui.label(egui::RichText::new("Data-breach check").strong());
+        ui.label(
+            "Looks each password up in the Have I Been Pwned database. Only the \
+             first 5 characters of a one-way hash are sent, never the password.",
+        );
+        ui.add_space(4.0);
+        match &hv.breach {
+            BreachStatus::Idle => {
+                if ui.button("Check against known breaches").clicked() {
+                    actions.push(Action::CheckBreaches);
+                }
+            }
+            BreachStatus::Running(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking...");
+                });
+            }
+            BreachStatus::Done { partial } => {
+                ui.label("Breach check complete.");
+                if *partial {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "Some logins couldn't be checked.",
+                    );
+                }
+                if ui.button("Check again").clicked() {
+                    actions.push(Action::CheckBreaches);
+                }
+            }
+            BreachStatus::Failed(message) => {
+                ui.colored_label(ui.visuals().error_fg_color, message);
+                if ui.button("Try again").clicked() {
+                    actions.push(Action::CheckBreaches);
+                }
+            }
+        }
+    });
+
+    ui.add_space(12.0);
+
+    // The logins that need attention, worst-looking first (breached, then
+    // weak, then the rest), each with a plain explanation.
+    let mut flagged: Vec<&health::EntryHealth> =
+        hv.report.iter().filter(|r| r.has_issue()).collect();
+    flagged.sort_by_key(|r| r.name.to_lowercase());
+
+    if flagged.is_empty() {
+        ui.label("Nothing needs your attention right now.");
+        return;
+    }
+
+    ui.label(egui::RichText::new("Needs attention").strong());
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for row in flagged {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&row.name).strong());
+                if row.strength.is_weak() {
+                    ui.colored_label(strength_color(ui, row.strength), row.strength.label());
+                }
+                if row.reused {
+                    ui.colored_label(ui.visuals().warn_fg_color, "reused");
+                }
+                if row.old {
+                    ui.colored_label(ui.visuals().warn_fg_color, "over a year old");
+                }
+                if let Some(count) = row.breached
+                    && count > 0
+                {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("in breaches ({count}x)"),
+                    );
+                }
+            });
+        }
+    });
 }
 
 /// Does this login match what's typed in the search box? Looks at the name,

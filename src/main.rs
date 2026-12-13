@@ -29,8 +29,9 @@ use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use password_manager::{
-    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, Session, Vault, clipboard,
-    connect_hardware_key, default_hardware_method, generate_password,
+    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault,
+    clipboard, connect_hardware_key, default_hardware_method, generate_password,
+    generate_password_with, health,
 };
 
 /// "Any kind of error". `Box<dyn Error>` lets one function return errors from
@@ -94,6 +95,12 @@ enum Command {
         /// Length of the generated password.
         #[arg(long, default_value_t = 20)]
         length: usize,
+        /// Leave digits out of the generated password.
+        #[arg(long)]
+        no_digits: bool,
+        /// Leave symbols out of the generated password.
+        #[arg(long)]
+        no_symbols: bool,
     },
     /// List the names (and usernames) of your saved logins.
     List,
@@ -130,6 +137,22 @@ enum Command {
         /// How many characters.
         #[arg(long, default_value_t = 20)]
         length: usize,
+        /// Leave digits out.
+        #[arg(long)]
+        no_digits: bool,
+        /// Leave symbols out (letters and digits only).
+        #[arg(long)]
+        no_symbols: bool,
+    },
+    /// Check your saved passwords for weak, reused or old ones.
+    ///
+    /// Runs entirely on your machine. Add `--check-breaches` to also look each
+    /// one up against known data breaches: only the first 5 characters of a
+    /// one-way hash are sent, never your password (see the README).
+    Health {
+        /// Also check each password against the Have I Been Pwned database.
+        #[arg(long)]
+        check_breaches: bool,
     },
     /// Sync your vault with a server you run yourself (see pm-server).
     ///
@@ -171,7 +194,7 @@ fn main() -> ExitCode {
     // `match` picks the code to run for the command you typed.
     let result = match &cli.command {
         Command::Init { hardware_key } => run_init(&cli.file, &mut input, *hardware_key),
-        Command::Add { name, username, url, notes, generate, length } => {
+        Command::Add { name, username, url, notes, generate, length, no_digits, no_symbols } => {
             let entry = Entry {
                 name: name.clone(),
                 username: username.clone(),
@@ -179,17 +202,21 @@ fn main() -> ExitCode {
                 url: url.clone(),
                 notes: notes.clone(),
                 totp_secret: String::new(),
+                updated_at: 0, // stamped with the current time by add_entry
             };
-            run_add(&cli.file, &mut input, entry, *generate, *length)
+            let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
+            run_add(&cli.file, &mut input, entry, *generate, *length, opts)
         }
         Command::List => run_list(&cli.file, &mut input),
         Command::Get { name, show } => run_get(&cli.file, &mut input, name, *show),
         Command::Remove { name } => run_remove(&cli.file, &mut input, name),
         Command::Totp { name, set, remove } => run_totp(&cli.file, &mut input, name, *set, *remove),
-        Command::Generate { length } => {
-            println!("{}", generate_password(*length).as_str());
+        Command::Generate { length, no_digits, no_symbols } => {
+            let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
+            println!("{}", generate_password_with(*length, opts).as_str());
             Ok(())
         }
+        Command::Health { check_breaches } => run_health(&cli.file, &mut input, *check_breaches),
         Command::Sync { url, push, pull } => run_sync(&cli.file, url.as_deref(), *push, *pull),
         Command::Passwd => run_passwd(&cli.file, &mut input),
         Command::Open { idle_minutes, idle_seconds } => {
@@ -254,13 +281,14 @@ fn run_add(
     mut entry: Entry,
     generate: bool,
     length: usize,
+    options: PasswordOptions,
 ) -> AppResult<()> {
     let mut vault = unlock(path, input)?;
 
     entry.password = if generate {
         // `.to_string()` copies it out; the Zeroizing original is wiped when
         // it goes out of use. (The copy lives in the entry, which wipes itself.)
-        generate_password(length).to_string()
+        generate_password_with(length, options).to_string()
     } else {
         input.secret(&format!("Password for {}: ", entry.name))?.to_string()
     };
@@ -282,6 +310,101 @@ fn run_add(
             length.clamp(8, 128)
         );
     }
+    Ok(())
+}
+
+/// `pm health`: look over the saved passwords and point out weak, reused or
+/// old ones, and optionally ones found in known breaches.
+fn run_health(path: &Path, input: &mut Input, check_breaches: bool) -> AppResult<()> {
+    let vault = unlock(path, input)?;
+
+    if vault.entries().is_empty() {
+        println!("No passwords saved yet, so there's nothing to check.");
+        return Ok(());
+    }
+
+    let mut report = health::analyze(vault.entries());
+
+    if check_breaches {
+        println!(
+            "Checking against Have I Been Pwned. Only the first 5 characters of a\n\
+             one-way hash of each password are sent, never the password itself."
+        );
+        health::check_breaches(&mut report, vault.entries(), &health::PwnedChecker);
+    }
+
+    // A breach lookup that failed (offline, blocked, service down) leaves that
+    // login's breach result empty. Count how many actually got an answer, so we
+    // can be honest if the check couldn't run rather than implying "all clear".
+    let breach_answers = report.iter().filter(|r| r.breached.is_some()).count();
+
+    // We're done reading the vault; lock it before printing.
+    let summary = health::summarize(&report);
+    drop(vault);
+
+    // Headline.
+    println!("\nChecked {} login(s).", summary.total);
+    let mut parts = Vec::new();
+    if summary.weak > 0 {
+        parts.push(format!("{} weak", summary.weak));
+    }
+    if summary.reused > 0 {
+        parts.push(format!("{} reused", summary.reused));
+    }
+    if summary.old > 0 {
+        parts.push(format!("{} over a year old", summary.old));
+    }
+    if check_breaches && summary.breached > 0 {
+        parts.push(format!("{} found in breaches", summary.breached));
+    }
+    // If a breach check was asked for but nothing came back, say so plainly -
+    // "no problems" would be misleading when the check never actually ran.
+    if check_breaches && breach_answers == 0 {
+        println!(
+            "  (Couldn't reach the breach-check service, so breach results aren't\n\
+             included. Check your internet connection and try again.)"
+        );
+    } else if check_breaches && breach_answers < summary.total {
+        let missed = summary.total - breach_answers;
+        println!("  ({missed} login(s) couldn't be checked against breaches.)");
+    }
+
+    if parts.is_empty() {
+        println!("Everything looks good. Nice work.");
+        return Ok(());
+    }
+    println!("  {}", parts.join(", "));
+
+    // Detail: one line per login that has something worth noting.
+    println!();
+    let mut flagged: Vec<&health::EntryHealth> = report.iter().filter(|r| r.has_issue()).collect();
+    flagged.sort_by_key(|r| r.name.to_lowercase());
+    for r in flagged {
+        let mut notes = Vec::new();
+        if r.strength.is_weak() {
+            notes.push(format!("{} password", r.strength.label()));
+        }
+        if r.reused {
+            notes.push("reused elsewhere".to_string());
+        }
+        if r.old {
+            match r.age_days {
+                Some(days) => notes.push(format!("{} days old", days)),
+                None => notes.push("old".to_string()),
+            }
+        }
+        if let Some(count) = r.breached
+            && count > 0
+        {
+            notes.push(format!("seen in breaches {count}x"));
+        }
+        println!("  {:<24} {}", r.name, notes.join(", "));
+    }
+
+    if !check_breaches {
+        println!("\nTip: run `pm health --check-breaches` to also check against known breaches.");
+    }
+
     Ok(())
 }
 

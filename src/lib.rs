@@ -16,6 +16,7 @@
 //! - `hardware.rs`  - optional hardware key (YubiKey) support.
 //! - `generator.rs` - making strong random passwords.
 //! - `totp.rs`      - two-factor codes: the 6-digit numbers that rotate every 30s.
+//! - `health.rs`    - checking your saved passwords for weak, reused or old ones.
 //! - `sync.rs`      - syncing the encrypted file between devices via your own server.
 //! - `clipboard.rs` - copying a secret and clearing it again after a while.
 //! - `logo.rs`      - the app logo, drawn in code for the window and tray icons.
@@ -53,6 +54,7 @@ mod error;
 mod format;
 mod generator;
 mod hardware;
+pub mod health;
 pub mod logo;
 mod session;
 pub mod sync;
@@ -63,7 +65,7 @@ mod vault;
 // can write `password_manager::Vault` instead of `password_manager::vault::Vault`.
 pub use error::VaultError;
 pub use format::KdfParams;
-pub use generator::generate_password;
+pub use generator::{PasswordOptions, generate_password, generate_password_with};
 pub use hardware::{
     HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, connect as connect_hardware_key,
     default_hardware_method,
