@@ -7,12 +7,18 @@ generates, and only returns a login for an exact host match, filled on a click.
 
 ## Install (one time)
 
-1. Run the app's connector: `pm connect` (it prints an address and a token).
-2. In Chrome or Edge, open `chrome://extensions` (Edge: `edge://extensions`),
+The easiest way is to download `password-manager-extension.zip` from the
+[latest release](https://github.com/willschronce/password-manager/releases/latest),
+unzip it, and load that folder — you don't need the source. The short version:
+
+1. In Chrome or Edge, open `chrome://extensions` (Edge: `edge://extensions`),
    turn on **Developer mode**, and click **Load unpacked**.
-3. Pick this `extension/` folder.
-4. Click the **pm** icon → **Settings**, paste the address and token, **Save**,
-   then **Test connection**.
+2. Pick the unzipped `password-manager-extension` folder (or this `extension/`
+   folder if you have the source).
+3. In the app, click **Browser extension** in pm-gui (or run `pm connect`) to get
+   the token.
+4. Click the **pm** icon → **Settings**, paste the token, **Save**, then **Test
+   connection**.
 
 Full, step-by-step instructions are in the project's
 [main README](../README.md#browser-extension-optional).

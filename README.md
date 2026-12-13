@@ -312,34 +312,33 @@ hands over only the single login you clicked, and locks itself when idle.
 
 ### Set it up (one time, about two minutes)
 
-The extension isn't on the Chrome Web Store, so you load it yourself. On Windows:
+The extension isn't on the Chrome Web Store, so you load it yourself. Everything
+you need is on the
+[latest release](https://github.com/willschronce/password-manager/releases/latest):
 
-1. **Get the files.** You already have them if you cloned or downloaded this
-   project — they're in the `extension/` folder. (On the
-   [releases page](https://github.com/willschronce/password-manager/releases),
-   download the source zip for the version you're on and unzip it; the
-   `extension/` folder is inside.)
-2. **Open the extensions page.** In Chrome or Edge, go to `chrome://extensions`
-   (Edge: `edge://extensions`).
-3. **Turn on Developer mode** — the switch in the top-right corner.
-4. **Click “Load unpacked”** and pick the `extension/` folder. The green **pm**
+1. **Download and unzip the extension.** Get `password-manager-extension.zip`
+   from the latest release and unzip it. You'll have a
+   `password-manager-extension` folder — put it somewhere you'll keep it, like
+   your Documents.
+2. **Open your browser's extensions page.** In Chrome go to
+   `chrome://extensions`; in Edge go to `edge://extensions`.
+3. **Turn on Developer mode** with the switch in the corner, then click **Load
+   unpacked** and pick the `password-manager-extension` folder. The green **pm**
    icon appears in your toolbar.
-5. **Start the connector.** In a terminal, run:
-   ```
-   pm connect
-   ```
-   It prints a web address (`http://127.0.0.1:8765`) and a token.
-6. **Paste them into the extension.** Click the **pm** icon → **Settings**, put
-   the address in **Server** and the token in **Token**, then **Save**. Click
-   **Test connection** to check it worked.
+4. **Start the connector.** In the desktop app (pm-gui), click **Browser
+   extension** — it copies the token and shows the address. (Or run
+   `pm connect` on the command line, which prints both.)
+5. **Paste the token.** Click the **pm** icon → **Settings**, paste the token,
+   and click **Save**. Click **Test connection** to confirm it worked. (The
+   server address is already filled in; you only need to touch it under
+   **Advanced** if you changed the connector's address.)
 
-That's it. Now, on a site's sign-in page, click the **pm** icon, and if you have
-a matching login, click **Fill**.
+That's it. On a site's sign-in page, click the **pm** icon, and if you have a
+matching login, click **Fill**.
 
-The connector locks itself after 15 idle minutes (restart `pm connect` to use it
-again), or run `pm connect --idle-minutes 0` to keep it unlocked until you stop
-it with Ctrl-C. The desktop app has a **Browser extension** button that copies
-the token for you.
+The connector locks itself after 15 idle minutes (restart it to use it again),
+or run `pm connect --idle-minutes 0` to keep it unlocked until you stop it with
+Ctrl-C.
 
 ## Security key (optional)
 

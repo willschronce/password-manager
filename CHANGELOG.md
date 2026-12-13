@@ -7,6 +7,16 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.7.1] - 2026-12-13
+
+### Changed
+- **The browser extension is now a one-file download.** Each release includes
+  `password-manager-extension.zip` — download it, unzip it, and load the folder.
+  You no longer need the source code to install the extension.
+- **Simpler extension setup.** The extension's Settings page now asks for just
+  the token; the server address is filled in by default and tucked under
+  **Advanced**. The setup steps in the README were rewritten to match.
+
 ## [0.7.0] - 2026-12-13
 
 ### Added
@@ -122,6 +132,7 @@ fixes bump the last.
 - A password generator, clipboard copy that clears itself after 20 seconds, and
   automatic locking after five idle minutes.
 
+[0.7.1]: https://github.com/willschronce/password-manager/releases/tag/v0.7.1
 [0.7.0]: https://github.com/willschronce/password-manager/releases/tag/v0.7.0
 [0.6.0]: https://github.com/willschronce/password-manager/releases/tag/v0.6.0
 [0.5.0]: https://github.com/willschronce/password-manager/releases/tag/v0.5.0

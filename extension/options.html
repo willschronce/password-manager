@@ -53,26 +53,36 @@
       button.secondary { background: transparent; color: var(--green); border: 1px solid var(--green); }
       #result { margin-top: 16px; min-height: 20px; }
       code { background: rgba(127,127,127,0.15); padding: 1px 4px; border-radius: 4px; }
+      ol { padding-left: 20px; color: var(--muted); }
+      ol li { margin: 4px 0; }
+      details { margin-top: 24px; }
+      summary { cursor: pointer; color: var(--muted); }
+      details label { margin-top: 12px; }
     </style>
   </head>
   <body>
     <h1><img src="icons/icon48.png" alt="" /> pm extension settings</h1>
-    <p class="hint">
-      Start the app's connector on your computer with <code>pm connect</code>. It prints a
-      token. Paste that token below. The vault never leaves your computer.
-    </p>
-
-    <label for="serverUrl">Server</label>
-    <input id="serverUrl" type="text" spellcheck="false" />
+    <p class="hint">Two steps to connect the extension to the app on your computer:</p>
+    <ol>
+      <li>Run <code>pm connect</code> in the app (or click <strong>Browser extension</strong> in pm-gui, which copies the token for you).</li>
+      <li>Paste the token below and click <strong>Save</strong>. The vault never leaves your computer.</li>
+    </ol>
 
     <label for="token">Token</label>
-    <input id="token" type="password" spellcheck="false" autocomplete="off" />
+    <input id="token" type="password" spellcheck="false" autocomplete="off" placeholder="Paste the token from the app" />
 
     <div class="row">
       <button id="save">Save</button>
       <button id="test" class="secondary">Test connection</button>
     </div>
     <div id="result"></div>
+
+    <details>
+      <summary>Advanced</summary>
+      <label for="serverUrl">Server address</label>
+      <input id="serverUrl" type="text" spellcheck="false" placeholder="http://127.0.0.1:8765" />
+      <p class="hint">Leave this as the default unless you changed the connector's address.</p>
+    </details>
 
     <script src="connector.js"></script>
     <script src="options.js"></script>

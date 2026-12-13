@@ -44,9 +44,10 @@ jobs:
       - name: Build the apps
         run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
 
-      # 4. Save the two .exe files so you can download them from the run's page
-      #    (under "Artifacts"). Rust puts release builds in target\release.
-      - name: Save the .exe files
+      # 4. Save the .exe files and the browser extension so you can download
+      #    them from the run's page (under "Artifacts"). Rust puts release
+      #    builds in target\release; the extension is just the extension folder.
+      - name: Save the .exe files and the extension
         uses: actions/upload-artifact@v4
         with:
           name: password-manager-windows
@@ -54,6 +55,7 @@ jobs:
             target/release/pm-gui.exe
             target/release/pm.exe
             target/release/pm-server.exe
+            extension/**
 
   release:
     name: Publish a release when the version changes
@@ -89,12 +91,23 @@ jobs:
         if: steps.version.outputs.new == 'true'
         run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
 
+      # Package the browser extension into one zip, so it can be downloaded and
+      # loaded without the source. The folder inside the zip is named clearly,
+      # so unzipping gives a "password-manager-extension" folder to load.
+      - name: Package the browser extension
+        if: steps.version.outputs.new == 'true'
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse -Force extension password-manager-extension
+          Compress-Archive -Path password-manager-extension -DestinationPath password-manager-extension.zip -Force
+
       - name: Publish the release
         if: steps.version.outputs.new == 'true'
         shell: bash
         run: >
           gh release create "${{ steps.version.outputs.tag }}"
           target/release/pm-gui.exe target/release/pm.exe target/release/pm-server.exe
+          password-manager-extension.zip
           --target "$GITHUB_SHA"
           --title "pm ${{ steps.version.outputs.tag }}"
-          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below — a single file, no installer. pm-server.exe is the optional sync server you run yourself. See CHANGELOG.md for what changed and the README for how to use it."
+          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below — a single file, no installer. pm-server.exe is the optional sync server you run yourself. password-manager-extension.zip is the optional browser extension: unzip it and load the folder in your browser (steps in the README). See CHANGELOG.md for what changed and the README for how to use it."
