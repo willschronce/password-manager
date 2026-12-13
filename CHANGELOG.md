@@ -7,11 +7,19 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.7.2] - 2026-12-13
+
+### Changed
+- **Writing style: no em dashes.** Removed every em dash from the README,
+  changelog, extension docs and the extension's toolbar label (reworded with
+  commas, colons, periods or parentheses). The toolbar label now reads "Fill a
+  login with pm". No behaviour changed.
+
 ## [0.7.1] - 2026-12-13
 
 ### Changed
 - **The browser extension is now a one-file download.** Each release includes
-  `password-manager-extension.zip` — download it, unzip it, and load the folder.
+  `password-manager-extension.zip`. Download it, unzip it, and load the folder.
   You no longer need the source code to install the extension.
 - **Simpler extension setup.** The extension's Settings page now asks for just
   the token; the server address is filled in by default and tucked under
@@ -22,14 +30,14 @@ fixes bump the last.
 ### Added
 - **Browser extension.** A Chrome/Edge extension can now fill your saved logins
   into websites. Click the **pm** icon on a sign-in page and, if you have a
-  matching login, click **Fill** — it never fills silently. The extension is in
+  matching login, click **Fill**. It never fills silently. The extension is in
   the `extension/` folder; load it unpacked (see the README for the two-minute
   setup).
 - **Local connector (`pm connect`).** The extension talks to the app through a
   small connector that listens **only on `127.0.0.1`**, so your vault never
   leaves your computer. It's protected three ways: it accepts connections only
   from your own machine, it requires a token the app generates (checked in
-  constant time), and only the browser extension — not an ordinary web page —
+  constant time), and only the browser extension (not an ordinary web page)
   may ask. A login is returned only for an **exact** host match, so a look-alike
   domain gets nothing. The master password never reaches the extension: the app
   hands over only the single login you clicked, and the connector locks itself
@@ -43,7 +51,7 @@ fixes bump the last.
   desktop app) and a `pm health` command look over your saved logins and point
   out ones with a weak password, a password reused on another login, or a
   password more than a year old. The weak/reused/old checks run entirely on your
-  own machine — nothing is sent anywhere.
+  own machine, and nothing is sent anywhere.
 - **Optional data-breach check.** On top of that, you can have each password
   looked up in the [Have I Been Pwned](https://haveibeenpwned.com/) database to
   see if it has turned up in a known breach. It's off until you ask for it, and
@@ -68,7 +76,7 @@ fixes bump the last.
 - **Self-hosted sync.** A new `pm-server` program holds your encrypted vault so
   you can keep it on more than one device, and a `pm sync` command pushes your
   changes up and pulls others down. The server only ever stores the encrypted
-  file — it never sees your master password or any entry.
+  file. It never sees your master password or any entry.
 - Sync is safe about conflicts: every accepted upload bumps a version number,
   an upload based on a stale version is refused, and if the same vault changed
   in two places `pm sync` stops and asks you to choose `--push` or `--pull`,
@@ -132,6 +140,7 @@ fixes bump the last.
 - A password generator, clipboard copy that clears itself after 20 seconds, and
   automatic locking after five idle minutes.
 
+[0.7.2]: https://github.com/willschronce/password-manager/releases/tag/v0.7.2
 [0.7.1]: https://github.com/willschronce/password-manager/releases/tag/v0.7.1
 [0.7.0]: https://github.com/willschronce/password-manager/releases/tag/v0.7.0
 [0.6.0]: https://github.com/willschronce/password-manager/releases/tag/v0.6.0

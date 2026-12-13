@@ -1,6 +1,6 @@
 <img src="docs/logo.png" alt="pm logo" width="96" align="left">
 
-# pm — a self-hosted password manager
+# pm: a self-hosted password manager
 
 [![Build](https://github.com/willschronce/password-manager/actions/workflows/build.yml/badge.svg)](https://github.com/willschronce/password-manager/actions/workflows/build.yml)
 
@@ -8,19 +8,19 @@
 
 
 A password manager you run entirely yourself. Every login lives in a single
-encrypted file on your own computer, opened only by your master password — and,
+encrypted file on your own computer, opened only by your master password, and
 optionally, a security key such as a YubiKey. Nothing is ever sent to a server.
 
 Written in Rust, it ships as three programs that share the same encrypted file:
 
-- **`pm-gui`** — a desktop app: your logins in a searchable list, with copy
+- **`pm-gui`**, a desktop app: your logins in a searchable list, with copy
   buttons, a password generator, two-factor (TOTP) codes with a live countdown,
   and automatic locking. On Windows it lives in the system tray (the small icons
   next to the clock): click the tray icon to open it, and closing the window
   hides it back to the tray and locks the vault.
-- **`pm`** — a command-line tool: commands such as `pm add Email`, for scripts
+- **`pm`**, a command-line tool: commands such as `pm add Email`, for scripts
   and terminals.
-- **`pm-server`** — an optional little server you run yourself, so you can sync
+- **`pm-server`**, an optional little server you run yourself, so you can sync
   the vault across your own devices. It only ever stores the encrypted file; it
   never sees your master password or any password inside.
 
@@ -47,14 +47,14 @@ available as the **password-manager-windows** artifact under the
 
 > **Note:** the executables are not yet code-signed, so Windows SmartScreen may
 > warn ("Windows protected your PC", unknown publisher) on first launch. This is
-> expected for an unsigned build — choose **More info → Run anyway**. Code
+> expected for an unsigned build. Choose **More info → Run anyway**. Code
 > signing is on the roadmap.
 
 ## Security design
 
 1. The master password is stretched with **Argon2id** (256 MiB of memory, three
    passes), which makes each guess cost roughly half a second and 256 MiB of
-   RAM — so an attacker with the file can only try a few guesses per second.
+   RAM, so an attacker with the file can only try a few guesses per second.
 2. That derived key wraps a second, random **vault key**. Changing the master
    password only re-wraps this small key, so the stored logins never have to be
    re-encrypted.
@@ -68,7 +68,7 @@ available as the **password-manager-windows** artifact under the
 6. **Memory hygiene:** keys, passwords and decrypted logins are zeroed as soon
    as they are no longer needed.
 
-Nothing secret is written to disk — not even a hash of the master password. All
+Nothing secret is written to disk, not even a hash of the master password. All
 cryptographic primitives come from the [RustCrypto](https://github.com/RustCrypto)
 libraries; the project implements no cryptography of its own.
 
@@ -81,26 +81,26 @@ keep the vault locked as much as possible and to make a stolen file useless.
 | Situation | Protected? | Why |
 |---|---|---|
 | Laptop stolen, or the vault file copied | Yes | The file is encrypted data only; each guess costs ~0.5 s and 256 MiB |
-| A backup or cloud copy of the file leaks | Yes | Same — nothing readable is stored |
+| A backup or cloud copy of the file leaks | Yes | Same: nothing readable is stored |
 | Master password known, but the file is not available | Yes | The file never leaves the device |
 | Both the file and the master password are obtained | Only with a security key | A hardware-key vault also requires the physical key |
 | The vault file is modified | Detected | Authentication fails and the file refuses to open |
 | The machine is used while the vault is unlocked | Partly | Auto-lock after five idle minutes narrows, but cannot close, this window |
 | A copied password left on the clipboard | Partly | Cleared after 20 seconds, and excluded from Windows clipboard history, but readable by other apps during those 20 seconds |
-| The browser extension asks for a login | Partly | The connector listens only on `127.0.0.1`, needs the app's token, and returns only an exact host match on a click — but any program on your own machine that has the token could ask while the connector runs |
+| The browser extension asks for a login | Partly | The connector listens only on `127.0.0.1`, needs the app's token, and returns only an exact host match on a click, but any program on your own machine that has the token could ask while the connector runs |
 | Malware or a keylogger on the machine | No | It can observe the master password being typed, or read memory while the vault is open |
 | A weak master password | No | Offline guessing remains possible; a minimum of 12 characters is enforced |
 | A forgotten master password | No | There is no recovery, by design |
 
 Also out of scope: physical access to RAM, compromised hardware, and a
-compromised operating system. Memory zeroing is best-effort — the OS may page
+compromised operating system. Memory zeroing is best-effort: the OS may page
 memory to disk before it is wiped, and the GUI toolkit (egui) keeps short-lived
 copies of text-box contents that the project's code cannot reach.
 
 The app makes no network connection on its own. The two that go out are both
 things you turn on: syncing to a server you run (`pm sync`), and the opt-in
 breach check (`pm health --check-breaches`), which sends only a five-character
-hash prefix — never a password — as described under **Password health**. The
+hash prefix (never a password) as described under **Password health**. The
 optional browser connector (`pm connect`) is the one listener: it accepts
 connections only on `127.0.0.1`, so nothing on your network or the internet can
 reach it.
@@ -126,7 +126,7 @@ cargo run --bin pm-gui          # launch the desktop app
 ```
 
 The release build produces `target/release/pm-gui.exe` and
-`target/release/pm.exe` — self-contained executables with no runtime or extra
+`target/release/pm.exe`, self-contained executables with no runtime or extra
 DLLs to ship.
 
 ### Releasing a new version
@@ -213,13 +213,13 @@ Every command accepts `--file NAME` to use a different password file (the older
 `pm health` (and the **Health check** button in the desktop app) looks over your
 saved logins and flags three things:
 
-- **Weak** — a password that's short or low on variety.
-- **Reused** — the same password on more than one login.
-- **Old** — a password you last changed more than a year ago.
+- **Weak**: a password that's short or low on variety.
+- **Reused**: the same password on more than one login.
+- **Old**: a password you last changed more than a year ago.
 
 These checks run entirely on your own machine; nothing leaves it. The strength
 rating is a simple, transparent score based on length and the mix of character
-types — a guide, not a guarantee.
+types. It is a guide, not a guarantee.
 
 ### The breach check (opt-in)
 
@@ -234,7 +234,7 @@ It's built so your password never leaves your machine, using *k-anonymity*:
 1. Your password is run through SHA-1 (a one-way hash).
 2. Only the **first five characters** of that hash are sent to the service.
 3. The service returns every hash it knows starting with those five characters
-   — hundreds of them — and your computer finds the match locally.
+   (hundreds of them), and your computer finds the match locally.
 
 The service never sees your password, or even which of the returned hashes was
 yours. A padding option is used so the size of the reply gives nothing away
@@ -245,7 +245,7 @@ your passwords are clean.
 
 You can keep your vault on more than one device by running your own small
 server. The key point: **the server only ever stores the encrypted file.** It
-never receives your master password, and it cannot read a single entry — all
+never receives your master password, and it cannot read a single entry. All
 the encryption happens on your own machine. A stolen or snooping server learns
 nothing but the file's size and when it changed.
 
@@ -286,7 +286,7 @@ PM_SYNC_TOKEN=some-long-secret pm sync
 
 The token is read from the environment, so it is never written to disk or shown
 in the list of running programs. Because the stored file is already encrypted,
-the token isn't what protects your passwords — it just keeps strangers from
+the token isn't what protects your passwords. It just keeps strangers from
 reading or overwriting your file on a reachable server.
 
 **For now the server speaks plain HTTP**, which is fine on your own machine or a
@@ -304,7 +304,7 @@ to the app over a connector that runs **only on your own computer**
 - The extension has to send a **token** that the app generates, so a random web
   page can't ask for your logins even though it, too, runs in your browser.
 - A login is only ever returned for an **exact** host match, so a look-alike
-  domain like `github.com.evil.example` gets nothing — and it only fills when
+  domain like `github.com.evil.example` gets nothing, and it only fills when
   **you click**, never silently.
 
 The master password never reaches the extension. The app unlocks the vault,
@@ -318,7 +318,7 @@ you need is on the
 
 1. **Download and unzip the extension.** Get `password-manager-extension.zip`
    from the latest release and unzip it. You'll have a
-   `password-manager-extension` folder — put it somewhere you'll keep it, like
+   `password-manager-extension` folder. Put it somewhere you'll keep it, like
    your Documents.
 2. **Open your browser's extensions page.** In Chrome go to
    `chrome://extensions`; in Edge go to `edge://extensions`.
@@ -326,7 +326,7 @@ you need is on the
    unpacked** and pick the `password-manager-extension` folder. The green **pm**
    icon appears in your toolbar.
 4. **Start the connector.** In the desktop app (pm-gui), click **Browser
-   extension** — it copies the token and shows the address. (Or run
+   extension**. It copies the token and shows the address. (Or run
    `pm connect` on the command line, which prints both.)
 5. **Paste the token.** Click the **pm** icon → **Settings**, paste the token,
    and click **Save**. Click **Test connection** to confirm it worked. (The
@@ -342,7 +342,7 @@ Ctrl-C.
 
 ## Security key (optional)
 
-You can require a physical FIDO2 security key — such as a YubiKey 5 — in
+You can require a physical FIDO2 security key (such as a YubiKey 5) in
 addition to your master password. This uses the key's standard **hmac-secret**
 feature over USB. Unlike the older challenge-response method, it needs no USB
 driver change (no Zadig). The downloadable Windows `.exe` is built with this
@@ -389,7 +389,7 @@ password-manager/
 │   ├── main.rs             the pm command-line interface
 │   ├── server.rs           the pm-server sync server
 │   ├── lib.rs              library root and public API overview
-│   ├── vault.rs            create, save and unlock — the encryption core
+│   ├── vault.rs            create, save and unlock: the encryption core
 │   ├── format.rs           on-disk vault file format
 │   ├── session.rs          idle auto-lock
 │   ├── hardware.rs         optional security-key support (FIDO2 / YubiKey)

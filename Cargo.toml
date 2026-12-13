@@ -5,7 +5,7 @@
 
 [package]
 name = "password-manager"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 # There are two programs now. Plain `cargo run` runs the command-line one;
 # `cargo run --bin pm-gui` runs the desktop app.

@@ -4,7 +4,7 @@
 # Releases: when a push to main carries a version number (in Cargo.toml) that
 # has no release yet, GitHub also publishes pm-gui.exe, pm.exe and pm-server.exe
 # on the repository's Releases page as "v<version>". To ship a new version,
-# raise the version in Cargo.toml and push to main — nothing else to do by hand.
+# raise the version in Cargo.toml and push to main. Nothing else to do by hand.
 
 name: Build and test
 
@@ -110,4 +110,4 @@ jobs:
           password-manager-extension.zip
           --target "$GITHUB_SHA"
           --title "pm ${{ steps.version.outputs.tag }}"
-          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below — a single file, no installer. pm-server.exe is the optional sync server you run yourself. password-manager-extension.zip is the optional browser extension: unzip it and load the folder in your browser (steps in the README). See CHANGELOG.md for what changed and the README for how to use it."
+          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below, a single file, no installer. pm-server.exe is the optional sync server you run yourself. password-manager-extension.zip is the optional browser extension: unzip it and load the folder in your browser (steps in the README). See CHANGELOG.md for what changed and the README for how to use it."

@@ -5,7 +5,7 @@ Target release: v0.5.0
 
 ## Intent and why
 
-The project's goal is a self-hosted, privacy-respecting password manager —
+The project's goal is a self-hosted, privacy-respecting password manager:
 "a Bitwarden-type app, self-hosted and super secure." Today the vault is a
 single encrypted file on one computer. Sync lets the owner keep that vault on
 more than one device by pushing and pulling it through a small server they run
@@ -14,7 +14,7 @@ themselves.
 The defining property: **the server only ever stores the encrypted vault
 file.** It never sees the master password, the vault key, or any plaintext
 entry. A stolen or snooping server learns nothing beyond the file's size and
-when it changed. This is end-to-end encryption by construction — the client
+when it changed. This is end-to-end encryption by construction: the client
 does all the crypto, and the server is a dumb, authenticated blob store.
 
 ## Goals
@@ -61,7 +61,7 @@ does all the crypto, and the server is a dumb, authenticated blob store.
    `pm sync` pushes and pulls it with an optimistic version check. Matches the
    stated vision exactly, and a client/server sync protocol the owner wrote is
    strong portfolio material. Trade-off: to sync across devices the server has
-   to be reachable from each, so real multi-device needs hosting — handled by
+   to be reachable from each, so real multi-device needs hosting, handled by
    starting on localhost and hosting later.
 
 2. **Folder sync (point the vault at a Dropbox/Google Drive folder).**
@@ -88,7 +88,7 @@ Endpoints (JSON for metadata, raw bytes for the blob):
     header (`X-Vault-Version`).
   - Response `404`: no vault stored yet.
 - `PUT /vault`
-  - Header `X-Vault-Base-Version: <n>` — the version the client started from
+  - Header `X-Vault-Base-Version: <n>`, the version the client started from
     (`0` means "I believe the server has nothing yet").
   - Body: the new encrypted blob.
   - Response `200` with the new `X-Vault-Version` if `<n>` matches the server's
@@ -97,7 +97,7 @@ Endpoints (JSON for metadata, raw bytes for the blob):
     someone else wrote since the client last synced.
 
 Authentication: a bearer token (`Authorization: Bearer <token>`). The blob is
-already encrypted, so the token is not what protects the passwords — it stops
+already encrypted, so the token is not what protects the passwords. It stops
 strangers from reading or overwriting the owner's blob on a reachable server.
 On localhost the owner may run the server with no token for first testing.
 
@@ -105,7 +105,7 @@ On localhost the owner may run the server with no token for first testing.
 
 `pm sync` takes the server URL (from `--url`, or a saved URL in a small sidecar
 file next to the vault) and the token (from the `PM_SYNC_TOKEN` environment
-variable, or typed in — never stored in plaintext). The sidecar file
+variable, or typed in, never stored in plaintext). The sidecar file
 `<vault>.sync.json` records only the non-secret URL and the `last_synced_version`.
 
 Logic:
@@ -113,9 +113,9 @@ Logic:
 1. `GET /vault` to learn the server's version (and blob, if any).
 2. Compare the server version with `last_synced_version`:
    - **Server has nothing / same version, local unchanged:** nothing to do.
-   - **Server newer, local unchanged since last sync:** pull — write the
+   - **Server newer, local unchanged since last sync:** pull, write the
      server blob to the local vault file, record the new version.
-   - **Local changed, server unchanged since last sync:** push — `PUT` the
+   - **Local changed, server unchanged since last sync:** push, `PUT` the
      local blob with `X-Vault-Base-Version: last_synced_version`, record the
      returned version.
    - **Both changed (conflict):** do not overwrite anything. Tell the owner the
@@ -131,7 +131,7 @@ the master password to sync, because it moves the encrypted bytes as-is.
 
 The server cannot read entries, so it cannot merge two edited vaults. Merging
 would require the client to unlock both copies with the master password and
-reconcile entries — real work for a later release. For an MVP used mostly from
+reconcile entries, real work for a later release. For an MVP used mostly from
 one device, whole-file last-write-wins with a version guard and a conflict
 backup is honest, safe, and simple to reason about.
 

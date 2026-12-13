@@ -9,7 +9,7 @@ generates, and only returns a login for an exact host match, filled on a click.
 
 The easiest way is to download `password-manager-extension.zip` from the
 [latest release](https://github.com/willschronce/password-manager/releases/latest),
-unzip it, and load that folder — you don't need the source. The short version:
+unzip it, and load that folder. You don't need the source. The short version:
 
 1. In Chrome or Edge, open `chrome://extensions` (Edge: `edge://extensions`),
    turn on **Developer mode**, and click **Load unpacked**.
