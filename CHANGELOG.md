@@ -7,6 +7,25 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.7.0] - 2026-12-13
+
+### Added
+- **Browser extension.** A Chrome/Edge extension can now fill your saved logins
+  into websites. Click the **pm** icon on a sign-in page and, if you have a
+  matching login, click **Fill** — it never fills silently. The extension is in
+  the `extension/` folder; load it unpacked (see the README for the two-minute
+  setup).
+- **Local connector (`pm connect`).** The extension talks to the app through a
+  small connector that listens **only on `127.0.0.1`**, so your vault never
+  leaves your computer. It's protected three ways: it accepts connections only
+  from your own machine, it requires a token the app generates (checked in
+  constant time), and only the browser extension — not an ordinary web page —
+  may ask. A login is returned only for an **exact** host match, so a look-alike
+  domain gets nothing. The master password never reaches the extension: the app
+  hands over only the single login you clicked, and the connector locks itself
+  after a quiet spell. The desktop app has a **Browser extension** button that
+  copies the token for setup.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added
@@ -103,6 +122,7 @@ fixes bump the last.
 - A password generator, clipboard copy that clears itself after 20 seconds, and
   automatic locking after five idle minutes.
 
+[0.7.0]: https://github.com/willschronce/password-manager/releases/tag/v0.7.0
 [0.6.0]: https://github.com/willschronce/password-manager/releases/tag/v0.6.0
 [0.5.0]: https://github.com/willschronce/password-manager/releases/tag/v0.5.0
 [0.4.0]: https://github.com/willschronce/password-manager/releases/tag/v0.4.0

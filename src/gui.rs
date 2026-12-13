@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 
 use password_manager::{
     DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, KdfParams,
-    PasswordOptions, Session, Vault, VaultError, clipboard, connect_hardware_key,
+    PasswordOptions, Session, Vault, VaultError, browser, clipboard, connect_hardware_key,
     default_hardware_method, generate_password_with, health,
 };
 
@@ -329,6 +329,8 @@ enum Action {
     HideHealth,
     /// Start the opt-in breach check on the dashboard.
     CheckBreaches,
+    /// Copy the browser-extension token and show how to connect.
+    CopyConnectorToken,
 }
 
 impl App {
@@ -725,6 +727,15 @@ impl App {
                             Action::ShowHealth
                         });
                     }
+                    if ui
+                        .button("Browser extension")
+                        .on_hover_text(
+                            "Copy the token, then run `pm connect` to let the extension fill logins",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::CopyConnectorToken);
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -953,6 +964,27 @@ impl App {
                 screen.health = Some(HealthView { report, breach: BreachStatus::Idle });
             }
             Action::HideHealth => screen.health = None,
+            Action::CopyConnectorToken => match browser::BrowserConfig::load_or_create(&path) {
+                Ok(cfg) => {
+                    match arboard::Clipboard::new().and_then(|mut c| c.set_text(cfg.token)) {
+                        Ok(()) => {
+                            screen.message = Some((
+                                format!(
+                                    "Token copied. Run `pm connect`, then paste it and {} into the extension's settings.",
+                                    browser::DEFAULT_URL
+                                ),
+                                false,
+                            ))
+                        }
+                        Err(e) => {
+                            screen.message = Some((format!("Couldn't copy the token: {e}"), true))
+                        }
+                    }
+                }
+                Err(e) => {
+                    screen.message = Some((format!("Couldn't read the connector token: {e}"), true))
+                }
+            },
             Action::CheckBreaches => {
                 // Gather the passwords to check, then hand them to a helper
                 // thread so the network call doesn't freeze the window. The

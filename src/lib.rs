@@ -49,6 +49,7 @@
 
 // `mod` tells Rust "there is a module in a file with this name".
 // `pub mod` also lets the apps use it as `password_manager::clipboard`.
+pub mod browser;
 pub mod clipboard;
 mod error;
 mod format;

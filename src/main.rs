@@ -21,7 +21,9 @@ use std::error::Error;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,7 +31,7 @@ use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use password_manager::{
-    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault,
+    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault, browser,
     clipboard, connect_hardware_key, default_hardware_method, generate_password,
     generate_password_with, health,
 };
@@ -180,6 +182,14 @@ enum Command {
         #[arg(long, hide = true)]
         idle_seconds: Option<u64>,
     },
+    /// Let the browser extension fill your logins: unlock and run a small
+    /// connector on your own computer that the extension talks to.
+    Connect {
+        /// Lock after this many minutes with no request from the browser.
+        /// Use 0 to stay unlocked until you stop it with Ctrl-C.
+        #[arg(long, default_value_t = 15)]
+        idle_minutes: u64,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +237,7 @@ fn main() -> ExitCode {
             };
             run_open(&cli.file, &mut input, timeout)
         }
+        Command::Connect { idle_minutes } => run_connect(&cli.file, &mut input, *idle_minutes),
     };
 
     // If anything went wrong, print a friendly message and exit with an error
@@ -753,6 +764,84 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
 
 /// Read the vault file, ask for the master password (and the hardware key if
 /// the vault needs one), and unlock it.
+/// `pm connect`: run the small connector on this computer that the browser
+/// extension talks to, so it can fill your logins.
+///
+/// The master password never reaches the extension. We unlock once, copy the
+/// plain logins into a snapshot, and lock the vault again straight away; from
+/// then on only that snapshot is held, and it's wiped when the connector locks
+/// (on a quiet spell, or when you stop it with Ctrl-C).
+fn run_connect(path: &Path, input: &mut Input, idle_minutes: u64) -> AppResult<()> {
+    let config = browser::BrowserConfig::load_or_create(path)
+        .map_err(|e| format!("couldn't read or create the connector token: {e}"))?;
+
+    let vault = unlock(path, input)?;
+    let records: Vec<browser::LoginRecord> = vault
+        .entries()
+        .iter()
+        .map(|e| browser::LoginRecord {
+            name: e.name.clone(),
+            url: e.url.clone(),
+            username: e.username.clone(),
+            password: e.password.clone(),
+        })
+        .collect();
+    let count = records.len();
+    vault.lock(); // the snapshot now holds what we need; wipe the vault
+
+    let mut state = browser::ConnectorState::new(config.token.clone());
+    state.logins = browser::LoginSnapshot { unlocked: true, records };
+    let state = Arc::new(Mutex::new(state));
+
+    let server = tiny_http::Server::http(browser::DEFAULT_ADDR).map_err(|e| {
+        format!(
+            "couldn't start the connector on {}: {e}. It may already be running.",
+            browser::DEFAULT_ADDR
+        )
+    })?;
+
+    println!("The browser connector is running. Your vault stays on this computer.");
+    println!();
+    println!("In the extension's options, paste these two things:");
+    println!("  Server:  {}", browser::DEFAULT_URL);
+    println!("  Token:   {}", config.token);
+    println!();
+    println!(
+        "{count} logins are ready. Only the site you're on is ever sent, and only when you click."
+    );
+    if idle_minutes > 0 {
+        println!("It locks itself after {idle_minutes} idle minute(s); restart to use it again.");
+    }
+    println!("Press Ctrl-C to stop (this locks your vault).");
+
+    // Watchdog: wipe the snapshot after a quiet spell, so the plain logins
+    // don't sit in memory longer than they're being used.
+    let activity = Arc::new(AtomicU64::new(browser::now_millis()));
+    if idle_minutes > 0 {
+        let state = Arc::clone(&state);
+        let activity = Arc::clone(&activity);
+        let timeout_ms = idle_minutes.saturating_mul(60_000);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                let idle = browser::now_millis().saturating_sub(activity.load(Ordering::SeqCst));
+                if idle >= timeout_ms {
+                    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.logins.unlocked {
+                        st.logins.clear();
+                        println!(
+                            "\nLocked after {idle_minutes} idle minute(s). Restart `pm connect` to use the extension again."
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    browser::serve(server, state, activity);
+    Ok(())
+}
+
 fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
     let bytes = std::fs::read(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {

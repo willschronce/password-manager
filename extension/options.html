@@ -1,0 +1,80 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>pm extension settings</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #1a1a1a;
+        --muted: #666;
+        --bg: #ffffff;
+        --border: #cfcfcf;
+        --green: #16a34a;
+        --green-dark: #128a3e;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root { --fg: #ececec; --muted: #a0a0a0; --bg: #202124; --border: #3a3b3d; }
+      }
+      body {
+        font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        color: var(--fg);
+        background: var(--bg);
+        max-width: 520px;
+        margin: 40px auto;
+        padding: 0 20px;
+      }
+      h1 { font-size: 18px; display: flex; align-items: center; gap: 10px; }
+      h1 img { width: 24px; height: 24px; }
+      p.hint { color: var(--muted); }
+      label { display: block; margin: 18px 0 6px; font-weight: 600; }
+      input[type="text"], input[type="password"] {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--bg);
+        color: var(--fg);
+        font: inherit;
+      }
+      .row { margin-top: 20px; display: flex; gap: 10px; align-items: center; }
+      button {
+        border: 0;
+        background: var(--green);
+        color: #fff;
+        padding: 9px 16px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-weight: 600;
+        font: inherit;
+      }
+      button:hover { background: var(--green-dark); }
+      button.secondary { background: transparent; color: var(--green); border: 1px solid var(--green); }
+      #result { margin-top: 16px; min-height: 20px; }
+      code { background: rgba(127,127,127,0.15); padding: 1px 4px; border-radius: 4px; }
+    </style>
+  </head>
+  <body>
+    <h1><img src="icons/icon48.png" alt="" /> pm extension settings</h1>
+    <p class="hint">
+      Start the app's connector on your computer with <code>pm connect</code>. It prints a
+      token. Paste that token below. The vault never leaves your computer.
+    </p>
+
+    <label for="serverUrl">Server</label>
+    <input id="serverUrl" type="text" spellcheck="false" />
+
+    <label for="token">Token</label>
+    <input id="token" type="password" spellcheck="false" autocomplete="off" />
+
+    <div class="row">
+      <button id="save">Save</button>
+      <button id="test" class="secondary">Test connection</button>
+    </div>
+    <div id="result"></div>
+
+    <script src="connector.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>

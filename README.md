@@ -87,6 +87,7 @@ keep the vault locked as much as possible and to make a stolen file useless.
 | The vault file is modified | Detected | Authentication fails and the file refuses to open |
 | The machine is used while the vault is unlocked | Partly | Auto-lock after five idle minutes narrows, but cannot close, this window |
 | A copied password left on the clipboard | Partly | Cleared after 20 seconds, and excluded from Windows clipboard history, but readable by other apps during those 20 seconds |
+| The browser extension asks for a login | Partly | The connector listens only on `127.0.0.1`, needs the app's token, and returns only an exact host match on a click — but any program on your own machine that has the token could ask while the connector runs |
 | Malware or a keylogger on the machine | No | It can observe the master password being typed, or read memory while the vault is open |
 | A weak master password | No | Offline guessing remains possible; a minimum of 12 characters is enforced |
 | A forgotten master password | No | There is no recovery, by design |
@@ -96,10 +97,13 @@ compromised operating system. Memory zeroing is best-effort — the OS may page
 memory to disk before it is wiped, and the GUI toolkit (egui) keeps short-lived
 copies of text-box contents that the project's code cannot reach.
 
-The app makes no network connection on its own. The two that exist are both
+The app makes no network connection on its own. The two that go out are both
 things you turn on: syncing to a server you run (`pm sync`), and the opt-in
 breach check (`pm health --check-breaches`), which sends only a five-character
-hash prefix — never a password — as described under **Password health**.
+hash prefix — never a password — as described under **Password health**. The
+optional browser connector (`pm connect`) is the one listener: it accepts
+connections only on `127.0.0.1`, so nothing on your network or the internet can
+reach it.
 
 ## Building from source
 
@@ -198,6 +202,7 @@ Both programs share the same file, so a login added in one appears in the other.
 | `pm generate` | Print a strong random password (`--no-digits` / `--no-symbols` to leave those out) |
 | `pm passwd` | Change the master password |
 | `pm open` | Stay unlocked and enter commands; auto-locks after 5 idle minutes |
+| `pm connect` | Run the local connector so the browser extension can fill your logins |
 | `pm-gui` | Launch the desktop app |
 
 Every command accepts `--file NAME` to use a different password file (the older
@@ -290,6 +295,52 @@ trusted home network. Running it on the public internet safely needs HTTPS
 step. See [the sync design note](docs/superpowers/specs/2026-12-11-self-hosted-sync-design.md)
 for how it all fits together.
 
+## Browser extension (optional)
+
+A small Chrome/Edge extension can fill your saved logins into websites. It talks
+to the app over a connector that runs **only on your own computer**
+(`127.0.0.1`), so your vault never goes anywhere. Two things keep that safe:
+
+- The extension has to send a **token** that the app generates, so a random web
+  page can't ask for your logins even though it, too, runs in your browser.
+- A login is only ever returned for an **exact** host match, so a look-alike
+  domain like `github.com.evil.example` gets nothing — and it only fills when
+  **you click**, never silently.
+
+The master password never reaches the extension. The app unlocks the vault,
+hands over only the single login you clicked, and locks itself when idle.
+
+### Set it up (one time, about two minutes)
+
+The extension isn't on the Chrome Web Store, so you load it yourself. On Windows:
+
+1. **Get the files.** You already have them if you cloned or downloaded this
+   project — they're in the `extension/` folder. (On the
+   [releases page](https://github.com/willschronce/password-manager/releases),
+   download the source zip for the version you're on and unzip it; the
+   `extension/` folder is inside.)
+2. **Open the extensions page.** In Chrome or Edge, go to `chrome://extensions`
+   (Edge: `edge://extensions`).
+3. **Turn on Developer mode** — the switch in the top-right corner.
+4. **Click “Load unpacked”** and pick the `extension/` folder. The green **pm**
+   icon appears in your toolbar.
+5. **Start the connector.** In a terminal, run:
+   ```
+   pm connect
+   ```
+   It prints a web address (`http://127.0.0.1:8765`) and a token.
+6. **Paste them into the extension.** Click the **pm** icon → **Settings**, put
+   the address in **Server** and the token in **Token**, then **Save**. Click
+   **Test connection** to check it worked.
+
+That's it. Now, on a site's sign-in page, click the **pm** icon, and if you have
+a matching login, click **Fill**.
+
+The connector locks itself after 15 idle minutes (restart `pm connect` to use it
+again), or run `pm connect --idle-minutes 0` to keep it unlocked until you stop
+it with Ctrl-C. The desktop app has a **Browser extension** button that copies
+the token for you.
+
 ## Security key (optional)
 
 You can require a physical FIDO2 security key — such as a YubiKey 5 — in
@@ -347,10 +398,17 @@ password-manager/
 │   ├── generator.rs        random password generation
 │   ├── totp.rs             two-factor (TOTP) code generation
 │   ├── health.rs           weak/reused/old checks and the breach lookup
+│   ├── browser.rs          the local connector the browser extension talks to
 │   ├── sync.rs             sync protocol, client, server storage
 │   ├── clipboard.rs        copy with timed clear
 │   ├── logo.rs             the app logo, drawn in code (window/tray icons)
 │   └── error.rs            error types
+├── extension/             the Chrome/Edge browser extension (load unpacked)
+│   ├── manifest.json       extension manifest (Manifest V3)
+│   ├── popup.html/.js      the toolbar popup: pick a login and fill it
+│   ├── options.html/.js    settings: the connector's address and token
+│   ├── connector.js        shared code that talks to the local connector
+│   └── icons/              toolbar icons (the pm logo)
 ├── tests/
 │   ├── vault_tests.rs      round-trip, wrong password, tamper detection
 │   ├── protection_tests.rs auto-lock, hardware key, password change
@@ -374,6 +432,10 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
   internet.
 - **Sync in the desktop app:** a sync button in `pm-gui`, mirroring the
   `pm sync` command.
+- **Firefox support:** the browser extension targets Chrome and Edge
+  (Manifest V3) today; a Firefox build is a small step from here.
+- **Connector in the desktop app:** run the browser connector from `pm-gui`
+  itself, so there's no separate `pm connect` terminal command.
 
 ## Known limitations
 
@@ -390,6 +452,11 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
 - Sync resolves conflicts at the whole-file level, not by merging entries: if
   the same vault changed on two devices, you pick one copy to keep (the other
   is backed up), rather than having both sets of edits combined.
+- The browser extension isn't signed or on any store; you load it unpacked, and
+  `pm connect` has to be running (and the vault unlocked) for it to fill. It
+  fills Chrome and Edge; Firefox isn't built yet.
+- Autofill finds the username and password fields by common patterns, so an
+  unusual sign-in form may need you to type the login in by hand.
 
 ## License
 
