@@ -198,6 +198,10 @@ struct App {
     working: Option<Working>,
     /// A password we copied, waiting to be cleared off the clipboard.
     copied: Option<Copied>,
+    /// The browser-extension connector, while it's running. It serves the
+    /// current logins to the local extension over `127.0.0.1` and is wiped and
+    /// stopped the moment the vault locks or the app closes.
+    connector: Option<browser::ConnectorServer>,
     /// The system-tray icon (Windows only). `None` if the tray wasn't
     /// available, in which case we just show the window.
     #[cfg(windows)]
@@ -242,6 +246,8 @@ struct MainScreen {
     unsaved: bool,
     /// `Some` while the password health dashboard is showing.
     health: Option<HealthView>,
+    /// `true` while the browser-extension pop-up is open.
+    connector_panel: bool,
 }
 
 /// The password health dashboard's state: the checked results, and how the
@@ -329,7 +335,15 @@ enum Action {
     HideHealth,
     /// Start the opt-in breach check on the dashboard.
     CheckBreaches,
-    /// Copy the browser-extension token and show how to connect.
+    /// Open the browser-extension pop-up.
+    ShowConnectorPanel,
+    /// Close the browser-extension pop-up.
+    HideConnectorPanel,
+    /// Start the local connector so the extension can fill logins.
+    StartConnector,
+    /// Stop the local connector.
+    StopConnector,
+    /// Copy the browser-extension token.
     CopyConnectorToken,
 }
 
@@ -342,6 +356,7 @@ impl App {
             main_screen: MainScreen::default(),
             working: None,
             copied: None,
+            connector: None,
             #[cfg(windows)]
             tray: tray::Tray::new(),
             #[cfg(windows)]
@@ -363,6 +378,9 @@ impl App {
         }
         self.main_screen = MainScreen::default();
         self.copied = None;
+        // Dropping the connector stops its thread and wipes the login snapshot,
+        // so nothing is served once the vault is locked.
+        self.connector = None;
         self.lock_screen.notice = notice;
         self.lock_screen.focus_password = true;
     }
@@ -693,7 +711,7 @@ impl App {
 
         // Split `self` into its parts, so we can use the vault and the screen
         // state at the same time.
-        let App { session, main_screen: screen, copied, .. } = self;
+        let App { session, main_screen: screen, copied, connector, .. } = self;
         let Some(session) = session.as_mut() else {
             return;
         };
@@ -727,14 +745,13 @@ impl App {
                             Action::ShowHealth
                         });
                     }
+                    let connector_on = connector.is_some();
                     if ui
-                        .button("Browser extension")
-                        .on_hover_text(
-                            "Copy the token, then run `pm connect` to let the extension fill logins",
-                        )
+                        .selectable_label(connector_on, "Browser extension")
+                        .on_hover_text("Let the browser extension fill your logins")
                         .clicked()
                     {
-                        actions.push(Action::CopyConnectorToken);
+                        actions.push(Action::ShowConnectorPanel);
                     }
                 });
             });
@@ -836,9 +853,87 @@ impl App {
             }
         }
 
+        // The browser-extension pop-up.
+        if screen.connector_panel {
+            let modal =
+                egui::Modal::new(egui::Id::unique("connector_panel")).show(ui.ctx(), |ui| {
+                    ui.set_width(380.0);
+                    ui.heading("Browser extension");
+                    ui.add_space(6.0);
+                    match connector.as_ref() {
+                        None => {
+                            ui.label(
+                                "Turn this on and the browser extension can fill your saved \
+                                 logins. It runs only on this computer, only while the app is \
+                                 unlocked, and your vault never leaves your machine.",
+                            );
+                            ui.add_space(10.0);
+                            if ui.button("Turn on").clicked() {
+                                actions.push(Action::StartConnector);
+                            }
+                        }
+                        Some(server) => {
+                            ui.label(
+                                "On. The extension on this computer can now fill logins for \
+                                 sites you have saved.",
+                            );
+                            ui.add_space(10.0);
+                            ui.label("Paste this token into the extension's settings:");
+                            ui.add_space(4.0);
+                            let mut token = server.token().to_string();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut token)
+                                    .desired_width(300.0)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                            ui.add_space(4.0);
+                            if ui.button("Copy token").clicked() {
+                                actions.push(Action::CopyConnectorToken);
+                            }
+                            ui.add_space(10.0);
+                            if ui.button("Turn off").clicked() {
+                                actions.push(Action::StopConnector);
+                            }
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Installing the extension in your browser is a one-time step you do \
+                             yourself. The extension's README has the steps.",
+                        )
+                        .weak(),
+                    );
+                    ui.add_space(10.0);
+                    if ui.button("Close").clicked() {
+                        actions.push(Action::HideConnectorPanel);
+                    }
+                });
+            if modal.should_close() {
+                screen.connector_panel = false;
+            }
+        }
+
         for action in actions {
             self.apply(action);
         }
+    }
+
+    /// The current logins, as the connector serves them. Called whenever the
+    /// vault changes so the running extension sees an up-to-date list.
+    fn connector_records(vault: &Vault) -> Vec<browser::LoginRecord> {
+        vault
+            .entries()
+            .iter()
+            .map(|e| browser::LoginRecord {
+                name: e.name.clone(),
+                url: e.url.clone(),
+                username: e.username.clone(),
+                password: e.password.clone(),
+            })
+            .collect()
     }
 
     /// Carry out a click from the main screen.
@@ -877,6 +972,9 @@ impl App {
                 if vault.remove_entry(&name) {
                     screen.selected = None;
                     save(vault, &path, screen, &format!("Deleted {name}."));
+                    if let Some(server) = self.connector.as_ref() {
+                        server.update_logins(Self::connector_records(vault));
+                    }
                 }
             }
             Action::CopyPassword(name) | Action::CopyUsername(name)
@@ -952,6 +1050,9 @@ impl App {
                 screen.selected = Some(name.clone());
                 screen.show_password = false;
                 save(vault, &path, screen, &format!("Saved {name}."));
+                if let Some(server) = self.connector.as_ref() {
+                    server.update_logins(Self::connector_records(vault));
+                }
             }
             Action::CancelEditor => screen.editor = None,
             Action::SaveAgain => save(vault, &path, screen, "Saved."),
@@ -964,20 +1065,24 @@ impl App {
                 screen.health = Some(HealthView { report, breach: BreachStatus::Idle });
             }
             Action::HideHealth => screen.health = None,
-            Action::CopyConnectorToken => match browser::BrowserConfig::load_or_create(&path) {
+            Action::ShowConnectorPanel => screen.connector_panel = true,
+            Action::HideConnectorPanel => screen.connector_panel = false,
+            Action::StartConnector => match browser::BrowserConfig::load_or_create(&path) {
                 Ok(cfg) => {
-                    match arboard::Clipboard::new().and_then(|mut c| c.set_text(cfg.token)) {
-                        Ok(()) => {
-                            screen.message = Some((
-                                format!(
-                                    "Token copied. Run `pm connect`, then paste it and {} into the extension's settings.",
-                                    browser::DEFAULT_URL
-                                ),
-                                false,
-                            ))
+                    let records = Self::connector_records(vault);
+                    match browser::ConnectorServer::start(browser::DEFAULT_ADDR, cfg.token, records)
+                    {
+                        Ok(server) => {
+                            self.connector = Some(server);
+                            screen.message = Some(("Browser extension is on.".into(), false));
                         }
                         Err(e) => {
-                            screen.message = Some((format!("Couldn't copy the token: {e}"), true))
+                            screen.message = Some((
+                                format!(
+                                    "Couldn't turn on the browser extension: {e}. It may already be running."
+                                ),
+                                true,
+                            ))
                         }
                     }
                 }
@@ -985,6 +1090,37 @@ impl App {
                     screen.message = Some((format!("Couldn't read the connector token: {e}"), true))
                 }
             },
+            Action::StopConnector => {
+                self.connector = None;
+                screen.message = Some(("Browser extension is off.".into(), false));
+            }
+            Action::CopyConnectorToken => {
+                // Prefer the running server's token; fall back to the stored one.
+                let token = match self.connector.as_ref() {
+                    Some(server) => Ok(server.token().to_string()),
+                    None => browser::BrowserConfig::load_or_create(&path).map(|c| c.token),
+                };
+                match token {
+                    Ok(token) => {
+                        match arboard::Clipboard::new().and_then(|mut c| c.set_text(token)) {
+                            Ok(()) => {
+                                screen.message = Some((
+                                    "Token copied. Paste it into the extension's settings.".into(),
+                                    false,
+                                ))
+                            }
+                            Err(e) => {
+                                screen.message =
+                                    Some((format!("Couldn't copy the token: {e}"), true))
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        screen.message =
+                            Some((format!("Couldn't read the connector token: {e}"), true))
+                    }
+                }
+            }
             Action::CheckBreaches => {
                 // Gather the passwords to check, then hand them to a helper
                 // thread so the network call doesn't freeze the window. The

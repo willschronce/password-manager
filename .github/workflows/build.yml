@@ -91,15 +91,24 @@ jobs:
         if: steps.version.outputs.new == 'true'
         run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
 
-      # Package the browser extension into one zip, so it can be downloaded and
-      # loaded without the source. The folder inside the zip is named clearly,
-      # so unzipping gives a "password-manager-extension" folder to load.
+      # Package the browser extension into downloadable zips, so it can be loaded
+      # without the source. There are two: one for Chrome and Edge, one for
+      # Firefox. They share every file except the manifest; Firefox needs an
+      # add-on id, which lives in manifest.firefox.json.
       - name: Package the browser extension
         if: steps.version.outputs.new == 'true'
         shell: pwsh
         run: |
+          # Chrome and Edge: the extension folder as it is, minus the Firefox manifest.
           Copy-Item -Recurse -Force extension password-manager-extension
+          Remove-Item -Force password-manager-extension/manifest.firefox.json
           Compress-Archive -Path password-manager-extension -DestinationPath password-manager-extension.zip -Force
+
+          # Firefox: the same files, with manifest.firefox.json used as the manifest.
+          Copy-Item -Recurse -Force extension password-manager-extension-firefox
+          Remove-Item -Force password-manager-extension-firefox/manifest.json
+          Move-Item -Force password-manager-extension-firefox/manifest.firefox.json password-manager-extension-firefox/manifest.json
+          Compress-Archive -Path password-manager-extension-firefox -DestinationPath password-manager-extension-firefox.zip -Force
 
       - name: Publish the release
         if: steps.version.outputs.new == 'true'
@@ -107,7 +116,7 @@ jobs:
         run: >
           gh release create "${{ steps.version.outputs.tag }}"
           target/release/pm-gui.exe target/release/pm.exe target/release/pm-server.exe
-          password-manager-extension.zip
+          password-manager-extension.zip password-manager-extension-firefox.zip
           --target "$GITHUB_SHA"
           --title "pm ${{ steps.version.outputs.tag }}"
-          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below, a single file, no installer. pm-server.exe is the optional sync server you run yourself. password-manager-extension.zip is the optional browser extension: unzip it and load the folder in your browser (steps in the README). See CHANGELOG.md for what changed and the README for how to use it."
+          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below, a single file, no installer. pm-server.exe is the optional sync server you run yourself. The optional browser extension comes in two zips: password-manager-extension.zip for Chrome and Edge, password-manager-extension-firefox.zip for Firefox. Unzip the one for your browser and load the folder (steps in the README). See CHANGELOG.md for what changed and the README for how to use it."

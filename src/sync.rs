@@ -490,7 +490,11 @@ pub fn sync(
         Force::Auto => match decide(local_changed, state.last_synced_version, server_version) {
             Decision::UpToDate => Ok(SyncOutcome::UpToDate),
             Decision::Pull { server_version } => {
-                let (blob, _) = server.expect("Pull means the server had a copy");
+                // decide() only returns Pull when the server had a copy, so this
+                // is belt and braces rather than a path we expect to hit.
+                let Some((blob, _)) = server else {
+                    return Err(SyncError::Server("there's nothing on the server to pull".into()));
+                };
                 write_local(vault_path, &blob)?;
                 state.last_synced_version = server_version;
                 state.last_synced_fingerprint = fingerprint(&blob);

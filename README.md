@@ -297,9 +297,10 @@ for how it all fits together.
 
 ## Browser extension (optional)
 
-A small Chrome/Edge extension can fill your saved logins into websites. It talks
-to the app over a connector that runs **only on your own computer**
-(`127.0.0.1`), so your vault never goes anywhere. Two things keep that safe:
+A small extension for Chrome, Edge and Firefox can fill your saved logins into
+websites. It talks to the app over a connector that runs **only on your own
+computer** (`127.0.0.1`), so your vault never goes anywhere. Two things keep
+that safe:
 
 - The extension has to send a **token** that the app generates, so a random web
   page can't ask for your logins even though it, too, runs in your browser.
@@ -312,33 +313,40 @@ hands over only the single login you clicked, and locks itself when idle.
 
 ### Set it up (one time, about two minutes)
 
-The extension isn't on the Chrome Web Store, so you load it yourself. Everything
-you need is on the
+The extension isn't on a web store, so you load it yourself. Everything you need
+is on the
 [latest release](https://github.com/willschronce/password-manager/releases/latest):
 
-1. **Download and unzip the extension.** Get `password-manager-extension.zip`
-   from the latest release and unzip it. You'll have a
-   `password-manager-extension` folder. Put it somewhere you'll keep it, like
-   your Documents.
-2. **Open your browser's extensions page.** In Chrome go to
-   `chrome://extensions`; in Edge go to `edge://extensions`.
-3. **Turn on Developer mode** with the switch in the corner, then click **Load
-   unpacked** and pick the `password-manager-extension` folder. The green **pm**
-   icon appears in your toolbar.
-4. **Start the connector.** In the desktop app (pm-gui), click **Browser
-   extension**. It copies the token and shows the address. (Or run
-   `pm connect` on the command line, which prints both.)
-5. **Paste the token.** Click the **pm** icon → **Settings**, paste the token,
-   and click **Save**. Click **Test connection** to confirm it worked. (The
-   server address is already filled in; you only need to touch it under
-   **Advanced** if you changed the connector's address.)
+1. **Download and unzip the extension for your browser.** For Chrome or Edge,
+   get `password-manager-extension.zip`. For Firefox, get
+   `password-manager-extension-firefox.zip`. Unzip it and put the folder
+   somewhere you'll keep it, like your Documents.
+2. **Load it.**
+   - **Chrome or Edge:** open `chrome://extensions` (Edge: `edge://extensions`),
+     turn on **Developer mode** with the switch in the corner, click **Load
+     unpacked**, and pick the `password-manager-extension` folder.
+   - **Firefox:** open `about:debugging`, click **This Firefox**, click **Load
+     Temporary Add-on**, and pick the `manifest.json` inside the
+     `password-manager-extension-firefox` folder. (Firefox clears a temporary
+     add-on when it closes, so you load it again next time.)
+
+   Either way, the green **pm** icon appears in your toolbar.
+3. **Turn on the connector in the app.** In the desktop app (pm-gui), click
+   **Browser extension**, then **Turn on**, then **Copy token**. The app runs
+   the connector itself, so there's no terminal step. (If you prefer the command
+   line, `pm connect` does the same thing and prints the token.)
+4. **Paste the token.** Click the **pm** icon in your browser, then
+   **Settings**, paste the token, and click **Save**. Click **Test connection**
+   to confirm it worked. (The server address is already filled in; you only need
+   to touch it under **Advanced** if you changed the connector's address.)
 
 That's it. On a site's sign-in page, click the **pm** icon, and if you have a
 matching login, click **Fill**.
 
-The connector locks itself after 15 idle minutes (restart it to use it again),
-or run `pm connect --idle-minutes 0` to keep it unlocked until you stop it with
-Ctrl-C.
+The in-app connector turns off when the app locks itself (after 5 idle minutes)
+or when you click **Turn off**. If you use `pm connect` on the command line
+instead, it locks itself after 15 idle minutes, or run
+`pm connect --idle-minutes 0` to keep it unlocked until you stop it with Ctrl-C.
 
 ## Security key (optional)
 
@@ -402,8 +410,9 @@ password-manager/
 │   ├── clipboard.rs        copy with timed clear
 │   ├── logo.rs             the app logo, drawn in code (window/tray icons)
 │   └── error.rs            error types
-├── extension/             the Chrome/Edge browser extension (load unpacked)
-│   ├── manifest.json       extension manifest (Manifest V3)
+├── extension/             the browser extension (load unpacked)
+│   ├── manifest.json       extension manifest for Chrome and Edge (Manifest V3)
+│   ├── manifest.firefox.json  the same manifest with the add-on id Firefox needs
 │   ├── popup.html/.js      the toolbar popup: pick a login and fill it
 │   ├── options.html/.js    settings: the connector's address and token
 │   ├── connector.js        shared code that talks to the local connector
@@ -431,10 +440,8 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
   internet.
 - **Sync in the desktop app:** a sync button in `pm-gui`, mirroring the
   `pm sync` command.
-- **Firefox support:** the browser extension targets Chrome and Edge
-  (Manifest V3) today; a Firefox build is a small step from here.
-- **Connector in the desktop app:** run the browser connector from `pm-gui`
-  itself, so there's no separate `pm connect` terminal command.
+- **A signed Firefox add-on:** the Firefox build loads as a temporary add-on
+  today; signing it through Mozilla would make it install permanently.
 
 ## Known limitations
 
@@ -452,8 +459,9 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
   the same vault changed on two devices, you pick one copy to keep (the other
   is backed up), rather than having both sets of edits combined.
 - The browser extension isn't signed or on any store; you load it unpacked, and
-  `pm connect` has to be running (and the vault unlocked) for it to fill. It
-  fills Chrome and Edge; Firefox isn't built yet.
+  the connector has to be running (from pm-gui or `pm connect`) with the vault
+  unlocked for it to fill. It works in Chrome, Edge and Firefox; the Firefox
+  build loads as a temporary add-on, so Firefox clears it when it closes.
 - Autofill finds the username and password fields by common patterns, so an
   unusual sign-in form may need you to type the login in by hand.
 

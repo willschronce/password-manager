@@ -36,9 +36,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::OsRng;
 use chacha20poly1305::aead::rand_core::RngCore;
@@ -473,44 +474,151 @@ pub fn serve(
     activity: Arc<AtomicU64>,
 ) {
     for request in server.incoming_requests() {
-        activity.store(now_millis(), Ordering::SeqCst);
-        let method = request.method().as_str().to_string();
-        let target = request.url().to_string();
-        let host = header_value(&request, "Host");
-        let origin = header_value(&request, "Origin");
-        let auth = header_value(&request, "Authorization");
+        respond_to(request, &state, &activity);
+    }
+}
 
-        let result = {
-            let state = match state.lock() {
-                Ok(s) => s,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            handle_request(
-                &state,
-                &ConnectorRequest {
-                    method: &method,
-                    target: &target,
-                    host_header: host.as_deref(),
-                    origin_header: origin.as_deref(),
-                    auth_header: auth.as_deref(),
-                },
-            )
+/// Answer one real HTTP request: stamp the activity clock, run it through
+/// [`handle_request`], and write the reply with its headers. Shared by [`serve`]
+/// (the command-line `pm connect`) and [`ConnectorServer`] (the desktop app), so
+/// both answer requests exactly the same way.
+fn respond_to(
+    request: tiny_http::Request,
+    state: &Arc<Mutex<ConnectorState>>,
+    activity: &AtomicU64,
+) {
+    activity.store(now_millis(), Ordering::SeqCst);
+    let method = request.method().as_str().to_string();
+    let target = request.url().to_string();
+    let host = header_value(&request, "Host");
+    let origin = header_value(&request, "Origin");
+    let auth = header_value(&request, "Authorization");
+
+    let result = {
+        let state = match state.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        handle_request(
+            &state,
+            &ConnectorRequest {
+                method: &method,
+                target: &target,
+                host_header: host.as_deref(),
+                origin_header: origin.as_deref(),
+                auth_header: auth.as_deref(),
+            },
+        )
+    };
+
+    let mut response = tiny_http::Response::from_data(result.body).with_status_code(result.status);
+    add_header(&mut response, "Content-Type", result.content_type);
+    if let Some(origin) = result.allow_origin {
+        add_header(&mut response, "Access-Control-Allow-Origin", &origin);
+        add_header(&mut response, "Vary", "Origin");
+        add_header(&mut response, "Access-Control-Allow-Headers", "Authorization, Content-Type");
+        add_header(&mut response, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    }
+    let _ = request.respond(response);
+}
+
+/// A running connector the desktop app can start and stop on its own, with no
+/// terminal. It owns a background thread that serves requests until [`stop`]
+/// (or until it's dropped), exactly like the command-line `pm connect`, and
+/// with the same checks in [`handle_request`]. When it stops, the plain-text
+/// login snapshot is wiped at once.
+///
+/// [`stop`]: ConnectorServer::stop
+pub struct ConnectorServer {
+    state: Arc<Mutex<ConnectorState>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    url: String,
+    token: String,
+}
+
+impl ConnectorServer {
+    /// Start listening on `addr` (use [`DEFAULT_ADDR`]) with the given token,
+    /// serving the given logins as an unlocked snapshot. Returns an error if the
+    /// address can't be bound, for example because something is already on the
+    /// port (the command-line `pm connect`, or another copy of the app).
+    pub fn start(
+        addr: &str,
+        token: String,
+        records: Vec<LoginRecord>,
+    ) -> std::io::Result<ConnectorServer> {
+        let server =
+            tiny_http::Server::http(addr).map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Prefer the address actually bound, so a test can ask for port 0.
+        let url = match server.server_addr().to_ip() {
+            Some(sock) => format!("http://{sock}"),
+            None => format!("http://{addr}"),
         };
 
-        let mut response =
-            tiny_http::Response::from_data(result.body).with_status_code(result.status);
-        add_header(&mut response, "Content-Type", result.content_type);
-        if let Some(origin) = result.allow_origin {
-            add_header(&mut response, "Access-Control-Allow-Origin", &origin);
-            add_header(&mut response, "Vary", "Origin");
-            add_header(
-                &mut response,
-                "Access-Control-Allow-Headers",
-                "Authorization, Content-Type",
-            );
-            add_header(&mut response, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        let mut connector_state = ConnectorState::new(token.clone());
+        connector_state.logins = LoginSnapshot { unlocked: true, records };
+        let state = Arc::new(Mutex::new(connector_state));
+        let stop = Arc::new(AtomicBool::new(false));
+        let activity = Arc::new(AtomicU64::new(now_millis()));
+
+        let thread = {
+            let state = Arc::clone(&state);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                // Poll with a short timeout so we notice the stop flag promptly
+                // instead of blocking forever on the next request.
+                while !stop.load(Ordering::SeqCst) {
+                    match server.recv_timeout(Duration::from_millis(200)) {
+                        Ok(Some(request)) => respond_to(request, &state, &activity),
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+                // Wipe the plain logins the moment we stop serving.
+                if let Ok(mut s) = state.lock() {
+                    s.logins.clear();
+                }
+            })
+        };
+
+        Ok(ConnectorServer { state, stop, thread: Some(thread), url, token })
+    }
+
+    /// The base URL the extension should talk to.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The token the extension must present.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Replace the served logins (call this after the vault changes, so the
+    /// extension always sees the current logins).
+    pub fn update_logins(&self, records: Vec<LoginRecord>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.logins = LoginSnapshot { unlocked: true, records };
         }
-        let _ = request.respond(response);
+    }
+
+    /// Stop serving and wipe the login snapshot. Called automatically on drop.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.logins.clear();
+        }
+    }
+}
+
+impl Drop for ConnectorServer {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.stop();
+        }
     }
 }
 
@@ -783,5 +891,87 @@ mod tests {
             Some("x.example")
         );
         assert_eq!(query_param(Some("other=1"), "host"), None);
+    }
+
+    // -- the in-app server, over a real socket --
+
+    fn one_login() -> Vec<LoginRecord> {
+        vec![LoginRecord {
+            name: "GitHub".into(),
+            url: "https://github.com/login".into(),
+            username: "will".into(),
+            password: "hunter2".into(),
+        }]
+    }
+
+    // GET a path with the extension origin and (optionally) a token. Returns
+    // (status, body). A non-2xx reply comes back as an error in ureq, which we
+    // turn back into (status, body) so the tests can check it.
+    fn get(url: &str, token: Option<&str>) -> (u16, String) {
+        let mut req = ureq::get(url).set("Origin", EXT);
+        if let Some(t) = token {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
+        match req.call() {
+            Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
+            Err(e) => panic!("request to {url} failed: {e}"),
+        }
+    }
+
+    #[test]
+    fn in_app_server_serves_status_and_matching_logins() {
+        let mut server =
+            ConnectorServer::start("127.0.0.1:0", "secret-token".into(), one_login()).unwrap();
+        let base = server.url().to_string();
+
+        // /status needs no token and reports unlocked.
+        let (status, body) = get(&format!("{base}/status"), None);
+        assert_eq!(status, 200);
+        assert!(body.contains("\"unlocked\":true"));
+
+        // /logins needs the token.
+        assert_eq!(get(&format!("{base}/logins?host=github.com"), None).0, 401);
+        assert_eq!(get(&format!("{base}/logins?host=github.com"), Some("nope")).0, 401);
+
+        // With the token, only the exact-host login comes back.
+        let (status, body) = get(&format!("{base}/logins?host=github.com"), Some("secret-token"));
+        assert_eq!(status, 200);
+        assert!(body.contains("GitHub") && body.contains("hunter2"));
+
+        // A look-alike host gets nothing.
+        let (_, body) =
+            get(&format!("{base}/logins?host=github.com.evil.example"), Some("secret-token"));
+        assert!(body.contains("\"logins\":[]"));
+
+        server.stop();
+    }
+
+    #[test]
+    fn in_app_server_update_logins_is_reflected() {
+        let mut server =
+            ConnectorServer::start("127.0.0.1:0", "secret-token".into(), one_login()).unwrap();
+        let base = server.url().to_string();
+
+        server.update_logins(Vec::new());
+        let (status, body) = get(&format!("{base}/logins?host=github.com"), Some("secret-token"));
+        assert_eq!(status, 200);
+        assert!(body.contains("\"logins\":[]"), "no logins after they're cleared");
+
+        server.stop();
+    }
+
+    #[test]
+    fn in_app_server_stops_listening_after_stop() {
+        let mut server =
+            ConnectorServer::start("127.0.0.1:0", "secret-token".into(), one_login()).unwrap();
+        let base = server.url().to_string();
+        assert_eq!(get(&format!("{base}/status"), None).0, 200);
+
+        server.stop();
+        // Give the OS a moment to release the port, then confirm it's gone.
+        std::thread::sleep(Duration::from_millis(200));
+        let err = ureq::get(&format!("{base}/status")).set("Origin", EXT).call();
+        assert!(err.is_err(), "the connector should refuse connections once stopped");
     }
 }

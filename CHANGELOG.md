@@ -7,6 +7,30 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.8.0] - 2026-12-13
+
+### Added
+- **Run the browser connector from the desktop app.** pm-gui now has a
+  **Browser extension** pop-up with **Turn on** and **Turn off** buttons, and it
+  shows the token with a **Copy token** button. The app runs the connector
+  itself, so there's no terminal step: you no longer need `pm connect` to let
+  the extension fill logins. The security model is unchanged (localhost only, a
+  token the app generates, exact-host match, fill on click), and the connector
+  turns off the moment the vault locks.
+- **Firefox build of the extension.** Each release now also includes
+  `password-manager-extension-firefox.zip`. Load it in Firefox through
+  `about:debugging`. The Chrome and Edge zip (`password-manager-extension.zip`)
+  is unchanged. The two builds share every file except the manifest; the Firefox
+  one carries the add-on id Firefox requires.
+
+### Changed
+- The extension's live login list now updates in the desktop app as you add,
+  edit or delete logins, so the connector always serves your current vault.
+
+### Fixed
+- Removed a crash path in the sync code: an unexpected state during an automatic
+  pull now returns a clear error instead of panicking.
+
 ## [0.7.2] - 2026-12-13
 
 ### Changed
