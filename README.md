@@ -16,9 +16,10 @@ Written in Rust, it ships as three programs that share the same encrypted file:
 - **`pm`**, the desktop app: your logins in a searchable list, with copy
   buttons, a password generator, two-factor (TOTP) codes with a live countdown,
   and automatic locking. On Windows it lives in the system tray (the small icons
-  next to the clock): click the tray icon to open it, and closing the window
-  hides it back to the tray and locks the vault. This is the one most people
-  run.
+  next to the clock): clicking the tray icon opens a compact flyout above the
+  tray where you can unlock and copy a login without opening the full window,
+  and the full app is one click away. Closing a window hides it back to the tray
+  and locks the vault. This is the one most people run.
 - **`pm-cli`**, a command-line tool: commands such as `pm-cli add Email`, for
   scripts and terminals.
 - **`pm-server`**, an optional little server you run yourself, so you can sync
@@ -159,9 +160,13 @@ It auto-locks after five idle minutes. A login that has a two-factor secret
 shows its current 6-digit code with a countdown and a **Copy** button.
 
 On Windows the app starts in the system tray rather than opening a window right
-away. Left-click the tray icon to open it; right-click for a **Show** / **Quit**
-menu. Closing the window hides it back to the tray and locks the vault, so the
-app stays a click away without leaving your passwords on screen.
+away. Left-click the tray icon to open the compact flyout above the tray: when
+locked it asks only for your master password, and once unlocked it shows a
+search box and your logins with buttons to copy the username, password or 2FA
+code. From there, **Open full app** switches to the full window, and **Lock**
+locks the vault. Right-click the tray icon for a **Show** / **Quit** menu.
+Closing a window hides it back to the tray and locks the vault, so the app stays
+a click away without leaving your passwords on screen.
 
 By default the app uses `my-passwords.pmv` in the working directory. To use a
 different file, type its path in the **Password file** box, or pass it on the

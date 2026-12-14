@@ -7,6 +7,17 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.9.0] - 2026-12-14
+
+### Added
+- A compact flyout from the tray. Clicking the tray icon now opens a small
+  window anchored above the tray, rather than the full app. When locked it asks
+  only for the master password; once unlocked it shows a search box and your
+  logins with buttons to copy the username, password or 2FA code, plus a Lock
+  button and an "Open full app" link. It stays open until you close it, and is
+  kept above other windows while open. The full app is unchanged and one click
+  away.
+
 ## [0.8.5] - 2026-12-14
 
 ### Fixed

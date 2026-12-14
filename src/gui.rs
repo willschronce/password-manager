@@ -274,6 +274,10 @@ struct App {
     /// of hiding back to the tray (Windows only).
     #[cfg(windows)]
     quitting: bool,
+    /// `true` while the window is the compact flyout above the tray rather than
+    /// the full app (Windows only).
+    #[cfg(windows)]
+    compact: bool,
 }
 
 #[derive(Default)]
@@ -413,6 +417,23 @@ enum Action {
     SaveExtensionFirefox,
 }
 
+/// The flyout's size, and the full app's size (both in points).
+#[cfg(windows)]
+const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
+#[cfg(windows)]
+const FULL_SIZE: [f32; 2] = [860.0, 560.0];
+
+/// Where the flyout sits: bottom-right of the monitor, clear of the taskbar,
+/// with a small margin. Pure, so it can be tested without a window.
+#[cfg(windows)]
+fn flyout_position(monitor: egui::Vec2, window: egui::Vec2) -> egui::Pos2 {
+    const EDGE: f32 = 12.0; // gap from the screen edge
+    const TASKBAR: f32 = 48.0; // room for a typical Windows taskbar
+    let x = (monitor.x - window.x - EDGE).max(EDGE);
+    let y = (monitor.y - window.y - TASKBAR - EDGE).max(EDGE);
+    egui::pos2(x, y)
+}
+
 impl App {
     fn new(vault_path: String) -> App {
         App {
@@ -429,6 +450,8 @@ impl App {
             visible: false,
             #[cfg(windows)]
             quitting: false,
+            #[cfg(windows)]
+            compact: true,
         }
     }
 
@@ -488,12 +511,50 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
-    /// Show and focus the window.
+    /// Show the window. A tray click opens the compact flyout above the tray;
+    /// the full app is one click away from there.
     #[cfg(windows)]
     fn show_window(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
         self.visible = true;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        self.enter_compact(ctx);
+    }
+
+    /// Shrink to the compact flyout: a small window anchored above the tray,
+    /// kept on top, where you can unlock and copy without the full app.
+    #[cfg(windows)]
+    fn enter_compact(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+        self.compact = true;
+        let size = egui::Vec2::from(FLYOUT_SIZE);
+        // The startup minimum is for the full app; the flyout is smaller, so
+        // lower it first or the resize below is clamped.
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(300.0, 340.0)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+            egui::viewport::WindowLevel::AlwaysOnTop,
+        ));
+        if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(flyout_position(monitor, size)));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    /// Grow to the full app window: normal size, centered, no longer on top.
+    #[cfg(windows)]
+    fn enter_full(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+        self.compact = false;
+        let size = egui::Vec2::from(FULL_SIZE);
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(600.0, 420.0)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+            let x = ((monitor.x - size.x) / 2.0).max(0.0);
+            let y = ((monitor.y - size.y) / 2.0).max(0.0);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+        }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
@@ -770,6 +831,138 @@ impl App {
         }
         if !busy && create_clicked {
             self.start_create(ui.ctx());
+        }
+    }
+
+    // The compact flyout (Windows only)
+
+    /// The small window that pops up above the tray: a quick unlock, then search
+    /// and copy, without opening the full app.
+    #[cfg(windows)]
+    fn compact_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut actions: Vec<Action> = Vec::new();
+        let mut open_full = false;
+        let mut unlock = false;
+
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            let busy = self.working.is_some();
+            let App { session, main_screen: screen, lock_screen, copied, vault_path, .. } = self;
+
+            // Header: the name, with Lock and Open full app on the right.
+            ui.horizontal(|ui| {
+                ui.heading("pm");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Open full app").clicked() {
+                        open_full = true;
+                    }
+                    if session.is_some() && ui.small_button("Lock").clicked() {
+                        actions.push(Action::Lock);
+                    }
+                });
+            });
+            ui.separator();
+            ui.add_space(4.0);
+
+            if let Some(session) = session.as_mut() {
+                // Unlocked: search and a list of logins with copy buttons.
+                let Some(vault) = session.peek() else { return };
+
+                ui.add(
+                    egui::TextEdit::singleline(&mut screen.search)
+                        .hint_text("Search")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.0);
+
+                let mut logins: Vec<&Entry> =
+                    vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
+                logins.sort_by_key(|e| e.name.to_lowercase());
+
+                if logins.is_empty() {
+                    ui.weak("No matching logins.");
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for entry in logins {
+                            ui.label(egui::RichText::new(&entry.name).strong());
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Username").clicked() {
+                                    actions.push(Action::CopyUsername(entry.name.clone()));
+                                }
+                                if ui.small_button("Password").clicked() {
+                                    actions.push(Action::CopyPassword(entry.name.clone()));
+                                }
+                                if !entry.totp_secret.is_empty()
+                                    && ui.small_button("2FA code").clicked()
+                                {
+                                    actions.push(Action::CopyTotp(entry.name.clone()));
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.separator();
+                        }
+                    });
+                }
+
+                // A short line so a copy is never silent.
+                if let Some(copied) = copied.as_ref() {
+                    let left = copied.clear_at.saturating_duration_since(Instant::now());
+                    ui.add_space(4.0);
+                    ui.weak(format!("Copied. Clipboard clears in {} s.", left.as_secs() + 1));
+                } else if let Some((message, _)) = &screen.message {
+                    ui.add_space(4.0);
+                    ui.weak(message.as_str());
+                }
+            } else {
+                // Locked: a quick unlock if a file is already here, otherwise a
+                // pointer to the full app to set one up.
+                let exists = std::path::Path::new(vault_path.trim()).is_file();
+                if exists {
+                    ui.label("Master password");
+                    let response = ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut *lock_screen.master)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if !busy && lock_screen.focus_password {
+                        response.request_focus();
+                        lock_screen.focus_password = false;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        unlock = true;
+                    }
+                    ui.add_space(8.0);
+                    unlock |= big_button(ui, !busy, "Unlock");
+                    if busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Unlocking...");
+                        });
+                    }
+                    if let Some(error) = &lock_screen.error {
+                        ui.add_space(4.0);
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    if let Some(notice) = &lock_screen.notice {
+                        ui.add_space(4.0);
+                        ui.weak(notice.as_str());
+                    }
+                } else {
+                    ui.label("No password file here yet.");
+                    ui.weak("Open the full app to set one up.");
+                }
+            }
+        });
+
+        for action in actions {
+            self.apply(action);
+        }
+        if unlock {
+            self.start_unlock(&ctx);
+        }
+        if open_full {
+            self.enter_full(&ctx);
         }
     }
 
@@ -1322,6 +1515,12 @@ impl eframe::App for App {
             session.touch();
         }
 
+        #[cfg(windows)]
+        if self.compact {
+            self.compact_ui(ui);
+            return;
+        }
+
         if self.session.is_some() {
             self.main_screen_ui(ui);
         } else {
@@ -1835,5 +2034,29 @@ mod tests {
         let line = breach_result_line(1, 0);
         assert!(!line.is_empty());
         assert!(line.contains("checked 1"), "got: {line}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flyout_sits_in_the_bottom_right() {
+        use super::{egui, flyout_position};
+        let monitor = egui::vec2(1920.0, 1080.0);
+        let window = egui::vec2(360.0, 470.0);
+        let pos = flyout_position(monitor, window);
+        // Anchored toward the bottom-right, inside the screen, clear of the edge.
+        assert!(pos.x > monitor.x / 2.0, "should hug the right: {pos:?}");
+        assert!(pos.y > monitor.y / 2.0, "should hug the bottom: {pos:?}");
+        assert!(pos.x + window.x <= monitor.x, "should stay on screen: {pos:?}");
+        assert!(pos.y + window.y <= monitor.y, "should stay on screen: {pos:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flyout_stays_on_a_tiny_screen() {
+        use super::{egui, flyout_position};
+        // On a screen smaller than the window, it clamps to the margin, never
+        // off into negative coordinates.
+        let pos = flyout_position(egui::vec2(200.0, 200.0), egui::vec2(360.0, 470.0));
+        assert!(pos.x >= 0.0 && pos.y >= 0.0, "never off-screen: {pos:?}");
     }
 }
