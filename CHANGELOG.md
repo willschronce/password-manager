@@ -7,6 +7,25 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.8.2] - 2026-12-14
+
+### Changed
+- **The download is now a single file.** Each release is just `pm-gui.exe`, the
+  whole desktop app. No zip, nothing to unzip, no installer: double-click it and
+  it runs.
+- **The browser extension is built into the app.** Open the **Browser
+  extension** pop-up and use **Save for Chrome or Edge** or **Save for Firefox**;
+  the app writes the extension folder next to `pm-gui.exe` and tells you the
+  path, ready to load. There are no extension files to download separately.
+- **The command line (`pm`) and the sync server (`pm-server`) are no longer on
+  the Releases page.** This keeps the page to the one file most people want. Both
+  still build from source with `cargo`.
+
+### Fixed
+- The tray window stays open when you click into another window. It now closes to
+  the tray only when you click the **X** (this was already the case, and is now
+  confirmed and covered by this release).
+
 ## [0.8.1] - 2026-12-14
 
 ### Changed

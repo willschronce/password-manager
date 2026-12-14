@@ -27,6 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use include_dir::{Dir, include_dir};
 use zeroize::Zeroizing;
 
 use password_manager::{
@@ -43,6 +44,88 @@ const HIDDEN: &str = "••••••••••••";
 
 /// How wide the username and password values are on the details page.
 const VALUE_WIDTH: f32 = 240.0;
+
+// ---------------------------------------------------------------------------
+// The browser extension, baked into this binary.
+//
+// So the whole app can ship as a single pm-gui.exe, the extension's files are
+// embedded here at build time. The "Browser extension" pop-up writes them back
+// out as a ready-to-load folder, and you load that folder in your browser.
+// ---------------------------------------------------------------------------
+
+/// The extension's files, baked in at build time.
+static EXTENSION_FILES: Dir = include_dir!("$CARGO_MANIFEST_DIR/extension");
+
+/// Which browser a saved extension folder is for.
+#[derive(Clone, Copy)]
+enum ExtensionFlavor {
+    /// Chrome, Edge and other Chromium browsers.
+    Chromium,
+    /// Firefox.
+    Firefox,
+}
+
+impl ExtensionFlavor {
+    /// The folder name written to disk.
+    fn folder(self) -> &'static str {
+        match self {
+            ExtensionFlavor::Chromium => "pm-extension-chrome",
+            ExtensionFlavor::Firefox => "pm-extension-firefox",
+        }
+    }
+}
+
+/// Write the embedded extension into `<parent>/<folder>` as a fresh,
+/// ready-to-load folder, and return its full path. For Firefox the Firefox
+/// manifest is written as `manifest.json`; for Chromium the Firefox manifest is
+/// left out. The source README is skipped, so the loaded folder stays clean.
+fn save_extension(parent: &std::path::Path, flavor: ExtensionFlavor) -> std::io::Result<PathBuf> {
+    let dest = parent.join(flavor.folder());
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)?;
+    }
+    std::fs::create_dir_all(&dest)?;
+    for file in embedded_files(&EXTENSION_FILES) {
+        let rel = file.path();
+        let out_rel: &std::path::Path = match rel.to_string_lossy().as_ref() {
+            "README.md" => continue,
+            "manifest.firefox.json" => match flavor {
+                ExtensionFlavor::Firefox => std::path::Path::new("manifest.json"),
+                ExtensionFlavor::Chromium => continue,
+            },
+            "manifest.json" => match flavor {
+                ExtensionFlavor::Firefox => continue,
+                ExtensionFlavor::Chromium => rel,
+            },
+            _ => rel,
+        };
+        let out = dest.join(out_rel);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(out, file.contents())?;
+    }
+    Ok(dest)
+}
+
+/// Every embedded file, walking subfolders (like `icons/`).
+fn embedded_files<'a>(dir: &'a Dir<'a>) -> Vec<&'a include_dir::File<'a>> {
+    let mut files: Vec<&include_dir::File> = dir.files().collect();
+    for sub in dir.dirs() {
+        files.extend(embedded_files(sub));
+    }
+    files
+}
+
+/// Where to write the extension: next to pm-gui.exe, falling back to the
+/// current folder.
+fn extension_save_parent() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
 // ---------------------------------------------------------------------------
 // The Windows system tray.
@@ -345,6 +428,10 @@ enum Action {
     StopConnector,
     /// Copy the browser-extension token.
     CopyConnectorToken,
+    /// Write the extension files out for Chrome or Edge.
+    SaveExtensionChrome,
+    /// Write the extension files out for Firefox.
+    SaveExtensionFirefox,
 }
 
 impl App {
@@ -857,43 +944,59 @@ impl App {
         if screen.connector_panel {
             let modal =
                 egui::Modal::new(egui::Id::unique("connector_panel")).show(ui.ctx(), |ui| {
-                    ui.set_width(380.0);
+                    ui.set_width(420.0);
                     ui.heading("Browser extension");
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        "Let the extension fill your saved logins. Your vault stays on this \
+                         computer and fills only on a click.",
+                    );
+                    ui.add_space(12.0);
+
+                    // Step 1: write the extension files out (they're baked into
+                    // the app, so there's nothing extra to download).
+                    ui.strong("1. Save the extension files, then load the folder in your browser.");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save for Chrome or Edge").clicked() {
+                            actions.push(Action::SaveExtensionChrome);
+                        }
+                        if ui.button("Save for Firefox").clicked() {
+                            actions.push(Action::SaveExtensionFirefox);
+                        }
+                    });
+                    ui.add_space(12.0);
+
+                    // Step 2: run the connector and hand over the token.
+                    ui.strong(
+                        "2. Turn the connector on and paste the token into the extension's \
+                         settings.",
+                    );
+                    ui.add_space(4.0);
                     match connector.as_ref() {
                         None => {
-                            ui.label(
-                                "Turn this on and the browser extension can fill your saved \
-                                 logins. It runs only on this computer, only while the app is \
-                                 unlocked, and your vault never leaves your machine.",
-                            );
-                            ui.add_space(10.0);
                             if ui.button("Turn on").clicked() {
                                 actions.push(Action::StartConnector);
                             }
                         }
                         Some(server) => {
-                            ui.label(
-                                "On. The extension on this computer can now fill logins for \
-                                 sites you have saved.",
-                            );
-                            ui.add_space(10.0);
-                            ui.label("Paste this token into the extension's settings:");
+                            ui.label("On.");
                             ui.add_space(4.0);
                             let mut token = server.token().to_string();
                             ui.add(
                                 egui::TextEdit::singleline(&mut token)
-                                    .desired_width(300.0)
+                                    .desired_width(320.0)
                                     .font(egui::TextStyle::Monospace),
                             );
                             ui.add_space(4.0);
-                            if ui.button("Copy token").clicked() {
-                                actions.push(Action::CopyConnectorToken);
-                            }
-                            ui.add_space(10.0);
-                            if ui.button("Turn off").clicked() {
-                                actions.push(Action::StopConnector);
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Copy token").clicked() {
+                                    actions.push(Action::CopyConnectorToken);
+                                }
+                                if ui.button("Turn off").clicked() {
+                                    actions.push(Action::StopConnector);
+                                }
+                            });
                         }
                     }
                     ui.add_space(12.0);
@@ -901,8 +1004,9 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "Installing the extension in your browser is a one-time step you do \
-                             yourself. The extension's README has the steps.",
+                            "The files save next to pm-gui.exe. Loading the folder in your \
+                             browser is a one-time step you do yourself; the README on the \
+                             project page has the exact steps for each browser.",
                         )
                         .weak(),
                     );
@@ -1118,6 +1222,38 @@ impl App {
                     Err(e) => {
                         screen.message =
                             Some((format!("Couldn't read the connector token: {e}"), true))
+                    }
+                }
+            }
+            Action::SaveExtensionChrome => {
+                match save_extension(&extension_save_parent(), ExtensionFlavor::Chromium) {
+                    Ok(dest) => {
+                        screen.message = Some((
+                            format!(
+                                "Saved the Chrome and Edge files to {}. In Chrome or Edge, open the extensions page, turn on Developer mode, and use Load unpacked to pick that folder.",
+                                dest.display()
+                            ),
+                            false,
+                        ))
+                    }
+                    Err(e) => {
+                        screen.message = Some((format!("Couldn't save the files: {e}"), true))
+                    }
+                }
+            }
+            Action::SaveExtensionFirefox => {
+                match save_extension(&extension_save_parent(), ExtensionFlavor::Firefox) {
+                    Ok(dest) => {
+                        screen.message = Some((
+                            format!(
+                                "Saved the Firefox files to {}. In Firefox, open about:debugging, choose This Firefox, Load Temporary Add-on, and pick manifest.json in that folder.",
+                                dest.display()
+                            ),
+                            false,
+                        ))
+                    }
+                    Err(e) => {
+                        screen.message = Some((format!("Couldn't save the files: {e}"), true))
                     }
                 }
             }

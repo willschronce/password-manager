@@ -8,26 +8,26 @@ filled on a click.
 
 ## Install (one time)
 
-Download `password-manager-windows.zip` from the
-[latest release](https://github.com/willschronce/password-manager/releases/latest)
-and unzip it. Inside the `password-manager` folder are two ready-to-load
-extension folders: `browser-extension-chrome` and `browser-extension-firefox`.
-You don't need the source.
+The extension is built into the desktop app, so there's nothing to download
+separately. In pm-gui, open **Browser extension** and click **Save for Chrome
+or Edge** or **Save for Firefox**; the app writes the folder next to
+`pm-gui.exe` and tells you the path. (This `extension/` folder is the same
+source, if you're working from the repository.)
 
 **Chrome or Edge:**
 
 1. Open `chrome://extensions` (Edge: `edge://extensions`), turn on **Developer
    mode**, and click **Load unpacked**.
-2. Pick the `browser-extension-chrome` folder (or this `extension/` folder if
-   you have the source).
+2. Pick the `pm-extension-chrome` folder the app saved (or this `extension/`
+   folder if you have the source).
 
 **Firefox:**
 
 1. Open `about:debugging`, click **This Firefox**, then **Load Temporary
    Add-on**.
-2. Pick the `manifest.json` inside the `browser-extension-firefox` folder.
-   (Firefox clears a temporary add-on when it closes, so you load it again next
-   time. A signed, permanent build is a later step.)
+2. Pick the `manifest.json` inside the `pm-extension-firefox` folder the app
+   saved. (Firefox clears a temporary add-on when it closes, so you load it
+   again next time. A signed, permanent build is a later step.)
 
 **Then, in both:**
 

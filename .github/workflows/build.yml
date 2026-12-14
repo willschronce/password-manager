@@ -2,9 +2,10 @@
 # every time code is pushed. You can watch it run on the "Actions" tab.
 #
 # Releases: when a push to main carries a version number (in Cargo.toml) that
-# has no release yet, GitHub also publishes pm-gui.exe, pm.exe and pm-server.exe
-# on the repository's Releases page as "v<version>". To ship a new version,
-# raise the version in Cargo.toml and push to main. Nothing else to do by hand.
+# has no release yet, GitHub also publishes pm-gui.exe, the whole desktop app in
+# one file, on the repository's Releases page as "v<version>". To ship a new
+# version, raise the version in Cargo.toml and push to main. Nothing else to do
+# by hand.
 
 name: Build and test
 
@@ -37,17 +38,17 @@ jobs:
       - name: Run the tests
         run: cargo test --release --features fido2
 
-      # 3. Build both finished programs in "release" mode (optimised, no
-      #    console window on the desktop app). The `fido2` feature turns on the
-      #    security-key option, which uses Windows' built-in WebAuthn support
-      #    and needs no drivers.
+      # 3. Build all three programs in "release" mode (optimised, no console
+      #    window on the desktop app). pm-gui is the one people download;
+      #    pm (command line) and pm-server (optional sync server) are built here
+      #    too so they stay compiling, and you can grab them from the artifact
+      #    below if you want them.
       - name: Build the apps
         run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
 
-      # 4. Save the .exe files and the browser extension so you can download
-      #    them from the run's page (under "Artifacts"). Rust puts release
-      #    builds in target\release; the extension is just the extension folder.
-      - name: Save the .exe files and the extension
+      # 4. Save the .exe files so you can download them from the run's page
+      #    (under "Artifacts"). Rust puts release builds in target\release.
+      - name: Save the .exe files
         uses: actions/upload-artifact@v4
         with:
           name: password-manager-windows
@@ -55,7 +56,6 @@ jobs:
             target/release/pm-gui.exe
             target/release/pm.exe
             target/release/pm-server.exe
-            extension/**
 
   release:
     name: Publish a release when the version changes
@@ -86,47 +86,18 @@ jobs:
             echo "v$version has no release yet; will publish one."
           fi
 
-      # The rest only runs when this version hasn't been released yet.
-      - name: Build the apps
+      # The rest only runs when this version hasn't been released yet. Build
+      # just the desktop app, since that is the only file we publish.
+      - name: Build the app
         if: steps.version.outputs.new == 'true'
-        run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
-
-      # Put everything into one download: the three apps, both browser
-      # extensions (each as a folder you can load) and a short README, all in a
-      # single zip. Unzipping gives one "password-manager" folder with the lot.
-      - name: Build the one-file bundle
-        if: steps.version.outputs.new == 'true'
-        shell: pwsh
-        run: |
-          $bundle = "password-manager"
-          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
-
-          # The apps.
-          Copy-Item target/release/pm-gui.exe    $bundle
-          Copy-Item target/release/pm.exe        $bundle
-          Copy-Item target/release/pm-server.exe $bundle
-
-          # A short, plain guide to what each file is.
-          Copy-Item release/BUNDLE_README.txt "$bundle/README.txt"
-
-          # The browser extension as two ready-to-load folders. They share every
-          # file except the manifest; Firefox needs an add-on id, which lives in
-          # manifest.firefox.json.
-          Copy-Item -Recurse -Force extension "$bundle/browser-extension-chrome"
-          Remove-Item -Force "$bundle/browser-extension-chrome/manifest.firefox.json"
-
-          Copy-Item -Recurse -Force extension "$bundle/browser-extension-firefox"
-          Remove-Item -Force "$bundle/browser-extension-firefox/manifest.json"
-          Move-Item -Force "$bundle/browser-extension-firefox/manifest.firefox.json" "$bundle/browser-extension-firefox/manifest.json"
-
-          Compress-Archive -Path $bundle -DestinationPath password-manager-windows.zip -Force
+        run: cargo build --release --features fido2 --bin pm-gui
 
       - name: Publish the release
         if: steps.version.outputs.new == 'true'
         shell: bash
         run: >
           gh release create "${{ steps.version.outputs.tag }}"
-          password-manager-windows.zip
+          target/release/pm-gui.exe
           --target "$GITHUB_SHA"
           --title "pm ${{ steps.version.outputs.tag }}"
-          --notes "One download: password-manager-windows.zip. Unzip it and you have a password-manager folder with everything inside. Double-click pm-gui.exe to run the desktop app, no installer. The folder also has pm.exe (the command line), pm-server.exe (the optional sync server) and the browser extension as two ready-to-load folders, one for Chrome and Edge and one for Firefox (steps in the README). The two Source code links below are added by GitHub. See CHANGELOG.md for what changed."
+          --notes "One download: pm-gui.exe. Double-click it to run, no installer and nothing to unzip. The browser extension is built in: open the app, click Browser extension, and use Save to write the extension folder out for Chrome, Edge or Firefox. The command line (pm) and the sync server (pm-server) are not on this page; you can build them from source with cargo. The two Source code links below are added by GitHub. See CHANGELOG.md for what changed."

@@ -5,7 +5,7 @@
 
 [package]
 name = "password-manager"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 # There are two programs now. Plain `cargo run` runs the command-line one;
 # `cargo run --bin pm-gui` runs the desktop app.
@@ -73,6 +73,11 @@ challenge_response = { version = "0.5", optional = true }
 # eframe + egui: draw the app's window, buttons and text boxes. Written in
 # pure Rust, so the desktop app is one .exe with nothing else to install.
 eframe = "0.38"
+
+# include_dir: bakes the browser-extension files into pm-gui.exe at build time,
+# so the one .exe can write them back out for you to load. That keeps the
+# download a single file with nothing extra to grab.
+include_dir = "0.7"
 
 # Optional: the modern FIDO2 hardware-key method, using a key's standard
 # hmac-secret feature over USB HID. Only built with `--features fido2`.
