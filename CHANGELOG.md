@@ -7,6 +7,17 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.8.5] - 2026-12-14
+
+### Fixed
+- The desktop breach check now always reports its result. When it finishes it
+  says plainly whether anything was found ("No breached passwords found
+  (checked N)", or how many turned up), notes any logins it could not reach, and
+  shows a clear message if the check fails. Before, a clean result showed almost
+  nothing.
+- Added connect and read timeouts to the breach lookup, so a stalled network
+  fails in a few seconds instead of leaving the check spinning.
+
 ## [0.8.4] - 2026-12-14
 
 ### Changed

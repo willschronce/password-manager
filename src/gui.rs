@@ -330,8 +330,10 @@ enum BreachStatus {
     /// Running on a helper thread; the result comes back through here as a list
     /// of (login name, times seen in breaches).
     Running(mpsc::Receiver<Result<Vec<(String, u64)>, String>>),
-    /// Finished. `partial` is true if some logins couldn't be checked.
-    Done { partial: bool },
+    /// Finished. `checked` is how many logins got an answer, `breached` how many
+    /// of those turned up in a breach, and `unchecked` how many couldn't be
+    /// reached.
+    Done { checked: usize, breached: usize, unchecked: usize },
     /// The whole check failed (offline, service down); here's why.
     Failed(String),
 }
@@ -638,7 +640,10 @@ impl App {
                         answered += 1;
                     }
                 }
-                hv.breach = BreachStatus::Done { partial: answered < total };
+                let breached =
+                    hv.report.iter().filter(|r| r.breached.is_some_and(|c| c > 0)).count();
+                hv.breach =
+                    BreachStatus::Done { checked: answered, breached, unchecked: total - answered };
             }
             Ok(Err(message)) => hv.breach = BreachStatus::Failed(message),
             Err(TryRecvError::Empty) => {} // still working
@@ -1266,7 +1271,7 @@ impl App {
                             results.push((name.clone(), count));
                         }
                     }
-                    let message = if any_ok {
+                    let message = if any_ok || items.is_empty() {
                         Ok(results)
                     } else {
                         Err("Couldn't reach the breach-check service. Check your \
@@ -1621,6 +1626,16 @@ fn human_age(updated_at: u64) -> Option<String> {
 }
 
 /// The password health dashboard.
+/// The one-line result shown after a breach check finishes: a plain "clean"
+/// message with the count, or how many passwords turned up in a breach.
+fn breach_result_line(checked: usize, breached: usize) -> String {
+    if breached > 0 {
+        format!("{breached} of your passwords appear in known breaches. See the list below.")
+    } else {
+        format!("No breached passwords found (checked {checked}).")
+    }
+}
+
 fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     ui.heading("Password health");
     ui.add_space(4.0);
@@ -1683,12 +1698,17 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
                     ui.label("Checking...");
                 });
             }
-            BreachStatus::Done { partial } => {
-                ui.label("Breach check complete.");
-                if *partial {
+            BreachStatus::Done { checked, breached, unchecked } => {
+                let line = breach_result_line(*checked, *breached);
+                if *breached > 0 {
+                    ui.colored_label(ui.visuals().error_fg_color, line);
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(40, 160, 70), line);
+                }
+                if *unchecked > 0 {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        "Some logins couldn't be checked.",
+                        format!("{unchecked} couldn't be checked, so try again in a moment."),
                     );
                 }
                 if ui.button("Check again").clicked() {
@@ -1788,5 +1808,32 @@ fn sentence(text: &str) -> String {
             s
         }
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::breach_result_line;
+
+    #[test]
+    fn clean_result_says_clean_with_count() {
+        let line = breach_result_line(7, 0);
+        assert!(line.contains("No breached passwords found"), "got: {line}");
+        assert!(line.contains('7'), "should name how many were checked: {line}");
+    }
+
+    #[test]
+    fn breached_result_states_the_count() {
+        let line = breach_result_line(7, 3);
+        assert!(line.contains('3'), "should name how many were breached: {line}");
+        assert!(line.to_lowercase().contains("breach"), "got: {line}");
+    }
+
+    #[test]
+    fn a_single_clean_login_still_reports() {
+        // The point of the fix: even a clean, one-login check says something.
+        let line = breach_result_line(1, 0);
+        assert!(!line.is_empty());
+        assert!(line.contains("checked 1"), "got: {line}");
     }
 }

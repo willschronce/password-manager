@@ -332,7 +332,15 @@ impl BreachChecker for PwnedChecker {
         let prefix = &hash[..5];
         let url = format!("{HIBP_RANGE_URL}{prefix}");
 
-        let response = ureq::get(&url)
+        // Bounded timeouts so a stalled connection fails in a few seconds
+        // instead of hanging the check forever on a flaky network.
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(8))
+            .timeout_read(std::time::Duration::from_secs(12))
+            .build();
+
+        let response = agent
+            .get(&url)
             .set("Add-Padding", "true")
             .set("User-Agent", "password-manager-health-check")
             .call()
