@@ -53,9 +53,7 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:8765";
 /// The base URL the extension talks to.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8765";
 
-// ---------------------------------------------------------------------------
 // Host of a URL, and matching two hosts
-// ---------------------------------------------------------------------------
 
 /// Pull the bare host out of whatever is in an entry's `url` field.
 ///
@@ -111,9 +109,7 @@ pub fn hosts_match(entry_url: &str, request_host: &str) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The token
-// ---------------------------------------------------------------------------
 
 /// Make a fresh random token (128 bits, as hex). The extension sends it back on
 /// every request so the app knows the request really came from the browser the
@@ -197,9 +193,7 @@ pub fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-// ---------------------------------------------------------------------------
 // Which callers are allowed
-// ---------------------------------------------------------------------------
 
 /// Only the browser extension may call. Its requests carry a `chrome-extension://`
 /// or `moz-extension://` origin; a web page carries its own web address, so it's
@@ -228,9 +222,7 @@ pub fn host_is_local(host_header: &str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
-// ---------------------------------------------------------------------------
 // The logins the connector is willing to hand out
-// ---------------------------------------------------------------------------
 
 /// One login the extension can ask for. Holds plain text while the vault is
 /// unlocked, exactly as the app itself does; it's wiped when the vault locks.
@@ -300,9 +292,7 @@ impl ConnectorState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The request and the response
-// ---------------------------------------------------------------------------
 
 /// The parts of an incoming request the handler looks at.
 pub struct ConnectorRequest<'a> {
@@ -451,9 +441,7 @@ pub fn handle_request(state: &ConnectorState, req: &ConnectorRequest) -> Connect
     json_response(404, json!({ "error": "not_found" }), allow)
 }
 
-// ---------------------------------------------------------------------------
 // The HTTP plumbing (thin; the logic above is what's tested)
-// ---------------------------------------------------------------------------
 
 /// Read one header's value off a request, case-insensitively.
 fn header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
@@ -480,7 +468,7 @@ pub fn serve(
 
 /// Answer one real HTTP request: stamp the activity clock, run it through
 /// [`handle_request`], and write the reply with its headers. Shared by [`serve`]
-/// (the command-line `pm connect`) and [`ConnectorServer`] (the desktop app), so
+/// (the command-line `pm-cli connect`) and [`ConnectorServer`] (the desktop app), so
 /// both answer requests exactly the same way.
 fn respond_to(
     request: tiny_http::Request,
@@ -524,7 +512,7 @@ fn respond_to(
 
 /// A running connector the desktop app can start and stop on its own, with no
 /// terminal. It owns a background thread that serves requests until [`stop`]
-/// (or until it's dropped), exactly like the command-line `pm connect`, and
+/// (or until it's dropped), exactly like the command-line `pm-cli connect`, and
 /// with the same checks in [`handle_request`]. When it stops, the plain-text
 /// login snapshot is wiped at once.
 ///
@@ -541,7 +529,7 @@ impl ConnectorServer {
     /// Start listening on `addr` (use [`DEFAULT_ADDR`]) with the given token,
     /// serving the given logins as an unlocked snapshot. Returns an error if the
     /// address can't be bound, for example because something is already on the
-    /// port (the command-line `pm connect`, or another copy of the app).
+    /// port (the command-line `pm-cli connect`, or another copy of the app).
     pub fn start(
         addr: &str,
         token: String,
@@ -702,7 +690,7 @@ mod tests {
         assert!(!host_is_local("myapp.example:8765"));
     }
 
-    // -- the router, end to end over the pure function --
+    // the router, end to end over the pure function
 
     fn state_with(unlocked: bool) -> ConnectorState {
         let mut state = ConnectorState::new("secret-token".into());
@@ -893,7 +881,7 @@ mod tests {
         assert_eq!(query_param(Some("other=1"), "host"), None);
     }
 
-    // -- the in-app server, over a real socket --
+    // the in-app server, over a real socket
 
     fn one_login() -> Vec<LoginRecord> {
         vec![LoginRecord {

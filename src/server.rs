@@ -1,23 +1,7 @@
-//! `pm-server`: the little sync server you run yourself.
-//!
-//! It holds exactly one thing - your **encrypted** vault file - plus a version
-//! number, and hands it back to `pm sync` when asked. It never sees your master
-//! password or any password inside the vault; everything it stores is already
-//! locked by the time it arrives.
-//!
-//! Run it like this:
-//!
-//! ```text
-//! pm-server                       # listens on 127.0.0.1:8080, no token
-//! pm-server --addr 0.0.0.0:8080   # listen on every network interface
-//! pm-server --data ./vault-data   # where to keep the stored file
-//! ```
-//!
-//! Set a token to stop strangers reading or overwriting your file:
-//!
-//! ```text
-//! PM_SERVER_TOKEN=some-long-secret pm-server
-//! ```
+//! `pm-server`: the optional sync server. It stores one encrypted vault file
+//! and a version number and serves them to `pm-cli sync`. It never sees the
+//! master password or any entry; everything it holds is already encrypted. An
+//! optional `PM_SERVER_TOKEN` gates reads and writes. See the README for usage.
 //!
 //! The matching client reads the same value from `PM_SYNC_TOKEN`.
 

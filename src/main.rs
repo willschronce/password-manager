@@ -1,21 +1,7 @@
-//! `pm`: the command-line password manager.
-//!
-//! This is the program you actually run. It's a thin layer on top of the
-//! library in `src/lib.rs`: it reads what you type, asks for passwords without
-//! showing them, and calls the library to do the real work.
-//!
-//! Try `cargo run -- --help` to see every command. (When you use `cargo run`,
-//! everything after the `--` is passed to `pm` instead of to Cargo.)
-//!
-//!     cargo run -- init              create a new vault
-//!     cargo run -- add Email -u me   save a login (asks for its password)
-//!     cargo run -- add Bank -g       save a login with a generated password
-//!     cargo run -- list              show the names of your saved logins
-//!     cargo run -- get Email         copy a password to the clipboard for 20 s
-//!     cargo run -- remove Email      delete a login
-//!     cargo run -- generate          print a strong random password
-//!     cargo run -- passwd            change the master password
-//!     cargo run -- open              stay unlocked, auto-lock after 5 idle minutes
+//! `pm-cli`: the command-line interface, a thin layer over the library in
+//! `lib.rs`. It parses arguments, reads passwords without echoing them, and
+//! calls the library to do the work. Run with `--help` for the full command
+//! list.
 
 use std::error::Error;
 use std::io::{self, BufRead, Write};
@@ -36,8 +22,6 @@ use password_manager::{
     generate_password_with, health,
 };
 
-/// "Any kind of error". `Box<dyn Error>` lets one function return errors from
-/// many different places (our library, the file system, the clipboard...).
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
 /// How long a copied password stays on the clipboard, in seconds.
@@ -47,15 +31,13 @@ const CLIPBOARD_SECONDS: u64 = clipboard::CLIPBOARD_CLEAR_AFTER.as_secs();
 /// four or five random words is easy to remember and very hard to guess.
 const MIN_MASTER_LENGTH: usize = 12;
 
-// ---------------------------------------------------------------------------
 // The commands and options. Clap reads these definitions and builds the
 // parser, the error messages and the --help text for us. The `///` comments
 // become the help text, so they're written for the person using the app.
-// ---------------------------------------------------------------------------
 
 /// A self-hosted password manager: your passwords in one encrypted file.
 #[derive(Parser)]
-#[command(name = "pm", version)]
+#[command(name = "pm-cli", version)]
 struct Cli {
     /// The file your passwords are saved in.
     #[arg(long, global = true, default_value = "my-passwords.pmv", alias = "vault")]
@@ -192,9 +174,7 @@ enum Command {
     },
 }
 
-// ---------------------------------------------------------------------------
 // Starting point
-// ---------------------------------------------------------------------------
 
 fn main() -> ExitCode {
     // Clap reads the command line. If it's wrong, clap prints help and exits.
@@ -251,11 +231,9 @@ fn main() -> ExitCode {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The commands
-// ---------------------------------------------------------------------------
 
-/// `pm init`: create a new vault file.
+/// `pm-cli init`: create a new vault file.
 fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult<()> {
     // Never overwrite an existing vault by accident.
     if path.exists() {
@@ -285,7 +263,7 @@ fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult
     Ok(())
 }
 
-/// `pm add`: save a login.
+/// `pm-cli add`: save a login.
 fn run_add(
     path: &Path,
     input: &mut Input,
@@ -317,14 +295,14 @@ fn run_add(
     }
     if generate {
         println!(
-            "Generated a {}-character password. Use `pm get {name}` to copy it.",
+            "Generated a {}-character password. Use `pm-cli get {name}` to copy it.",
             length.clamp(8, 128)
         );
     }
     Ok(())
 }
 
-/// `pm health`: look over the saved passwords and point out weak, reused or
+/// `pm-cli health`: look over the saved passwords and point out weak, reused or
 /// old ones, and optionally ones found in known breaches.
 fn run_health(path: &Path, input: &mut Input, check_breaches: bool) -> AppResult<()> {
     let vault = unlock(path, input)?;
@@ -413,18 +391,20 @@ fn run_health(path: &Path, input: &mut Input, check_breaches: bool) -> AppResult
     }
 
     if !check_breaches {
-        println!("\nTip: run `pm health --check-breaches` to also check against known breaches.");
+        println!(
+            "\nTip: run `pm-cli health --check-breaches` to also check against known breaches."
+        );
     }
 
     Ok(())
 }
 
-/// `pm list`: show what's saved, without any passwords.
+/// `pm-cli list`: show what's saved, without any passwords.
 fn run_list(path: &Path, input: &mut Input) -> AppResult<()> {
     let vault = unlock(path, input)?;
 
     if vault.entries().is_empty() {
-        println!("No passwords saved yet. Add one with: pm add NAME");
+        println!("No passwords saved yet. Add one with: pm-cli add NAME");
     } else {
         // Sort the names alphabetically so the list is easy to scan.
         let mut entries: Vec<&Entry> = vault.entries().iter().collect();
@@ -441,7 +421,7 @@ fn run_list(path: &Path, input: &mut Input) -> AppResult<()> {
     Ok(())
 }
 
-/// `pm get`: copy a password to the clipboard (or print it with --show).
+/// `pm-cli get`: copy a password to the clipboard (or print it with --show).
 fn run_get(path: &Path, input: &mut Input, name: &str, show: bool) -> AppResult<()> {
     let vault = unlock(path, input)?;
     let entry = vault.find(name).ok_or_else(|| not_found(name))?;
@@ -468,7 +448,7 @@ fn run_get(path: &Path, input: &mut Input, name: &str, show: bool) -> AppResult<
     Ok(())
 }
 
-/// `pm remove`: delete a login.
+/// `pm-cli remove`: delete a login.
 fn run_remove(path: &Path, input: &mut Input, name: &str) -> AppResult<()> {
     let mut vault = unlock(path, input)?;
     if !vault.remove_entry(name) {
@@ -480,7 +460,7 @@ fn run_remove(path: &Path, input: &mut Input, name: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// `pm totp`: show a two-factor code, or (with --set / --remove) manage the secret.
+/// `pm-cli totp`: show a two-factor code, or (with --set / --remove) manage the secret.
 fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool) -> AppResult<()> {
     if set && remove {
         return Err("use either --set or --remove, not both.".into());
@@ -503,7 +483,7 @@ fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool)
             vault.add_entry(entry);
             vault.save_to_file(path)?;
             vault.lock();
-            println!("Saved a two-factor secret for {name}. See the code with: pm totp {name}");
+            println!("Saved a two-factor secret for {name}. See the code with: pm-cli totp {name}");
         } else {
             entry.totp_secret.clear();
             vault.add_entry(entry);
@@ -521,7 +501,7 @@ fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool)
         let entry_name = entry.name.clone();
         vault.lock();
         return Err(format!(
-            "{entry_name} has no two-factor code set. Add one with: pm totp {name} --set"
+            "{entry_name} has no two-factor code set. Add one with: pm-cli totp {name} --set"
         )
         .into());
     }
@@ -536,7 +516,7 @@ fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool)
     Ok(())
 }
 
-/// `pm sync`: push/pull the encrypted vault to a server you run yourself.
+/// `pm-cli sync`: push/pull the encrypted vault to a server you run yourself.
 fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult<()> {
     use password_manager::sync::{self, Force, HttpStore, SyncOutcome, SyncState};
 
@@ -550,7 +530,7 @@ fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult
         state.url = url.trim().trim_end_matches('/').to_string();
     }
     if state.url.is_empty() {
-        return Err("no sync server set yet. Run: pm sync --url http://127.0.0.1:8080".into());
+        return Err("no sync server set yet. Run: pm-cli sync --url http://127.0.0.1:8080".into());
     }
 
     // The token (if the server needs one) comes from the environment, so it's
@@ -587,14 +567,14 @@ fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult
                 "Both your copy and the server's (version {server_version}) changed since the last sync."
             );
             println!("Nothing was moved, so nothing is lost. Choose one:");
-            println!("  pm sync --pull   keep the server's copy (yours is backed up first)");
-            println!("  pm sync --push   keep your copy (the server's is backed up first)");
+            println!("  pm-cli sync --pull   keep the server's copy (yours is backed up first)");
+            println!("  pm-cli sync --push   keep your copy (the server's is backed up first)");
         }
     }
     Ok(())
 }
 
-/// `pm passwd`: change the master password.
+/// `pm-cli passwd`: change the master password.
 fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
     println!("First, your current master password.");
     let mut vault = unlock(path, input)?;
@@ -613,7 +593,7 @@ fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
     Ok(())
 }
 
-/// `pm open`: unlock once, then type commands. Locks itself when idle.
+/// `pm-cli open`: unlock once, then type commands. Locks itself when idle.
 ///
 /// The tricky part: waiting for you to type blocks the program, so it can't
 /// also watch the clock. We solve that with two "threads" (two things running
@@ -676,7 +656,7 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
                 // Otherwise it was the idle timer: lock and stop.
                 session.lock();
                 println!(
-                    "\nLocked after {} idle. Run `pm open` to unlock again.",
+                    "\nLocked after {} idle. Run `pm-cli open` to unlock again.",
                     describe(idle_timeout)
                 );
                 break;
@@ -758,13 +738,11 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Helpers shared by the commands
-// ---------------------------------------------------------------------------
 
 /// Read the vault file, ask for the master password (and the hardware key if
 /// the vault needs one), and unlock it.
-/// `pm connect`: run the small connector on this computer that the browser
+/// `pm-cli connect`: run the small connector on this computer that the browser
 /// extension talks to, so it can fill your logins.
 ///
 /// The master password never reaches the extension. We unlock once, copy the
@@ -830,7 +808,7 @@ fn run_connect(path: &Path, input: &mut Input, idle_minutes: u64) -> AppResult<(
                     if st.logins.unlocked {
                         st.logins.clear();
                         println!(
-                            "\nLocked after {idle_minutes} idle minute(s). Restart `pm connect` to use the extension again."
+                            "\nLocked after {idle_minutes} idle minute(s). Restart `pm-cli connect` to use the extension again."
                         );
                     }
                 }
@@ -845,7 +823,7 @@ fn run_connect(path: &Path, input: &mut Input, idle_minutes: u64) -> AppResult<(
 fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
     let bytes = std::fs::read(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            format!("there's no password file at {}. Create one with: pm init", path.display())
+            format!("there's no password file at {}. Create one with: pm-cli init", path.display())
         } else {
             format!("couldn't read {}: {e}", path.display())
         }
@@ -861,7 +839,7 @@ fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
 }
 
 fn not_found(name: &str) -> Box<dyn Error> {
-    format!("there's no login named \"{name}\". Use `pm list` to see the names.").into()
+    format!("there's no login named \"{name}\". Use `pm-cli list` to see the names.").into()
 }
 
 /// "5 minutes", "1 minute" or "3 seconds", for messages.

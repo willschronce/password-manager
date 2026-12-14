@@ -1,24 +1,11 @@
-//! `pm`: the desktop app, with a window, buttons and text boxes.
-//!
-//! It uses the same library as the command-line app (src/lib.rs), so the
-//! encryption, the vault file and the auto-lock are exactly the same. This
-//! file is only about drawing the window and reacting to clicks.
-//!
-//! How to run it:
-//!
-//!     cargo run --bin pm                  opens my.vault in this folder
-//!     cargo run --bin pm -- other.vault   opens another vault file
-//!
-//! How egui works, in one paragraph: there's no "button object" that lives on
-//! and calls you back later. Instead, many times a second, the `ui` function
-//! below runs from the top and describes the whole window again: "a heading
-//! here, a text box there, a button here". When you call `ui.button("Save")`,
-//! it draws the button and tells you, right there, whether it was clicked
-//! this time. This style is called "immediate mode", and it keeps the code
-//! close to what you see on screen.
+//! `pm`: the desktop app. It shares the library in `lib.rs` with the command
+//! line, so encryption, the vault file and auto-lock are identical; this file
+//! only draws the window and handles input. The UI is built with egui in
+//! immediate mode: the `ui` method re-describes the whole window each frame and
+//! reports clicks inline.
 
-// On Windows, a release build (`cargo build --release`) shouldn't open a black
-// console window behind the app. Debug builds keep it, so errors show there.
+// Release builds on Windows hide the console window; debug builds keep it so
+// errors are visible.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -45,15 +32,9 @@ const HIDDEN: &str = "••••••••••••";
 /// How wide the username and password values are on the details page.
 const VALUE_WIDTH: f32 = 240.0;
 
-// ---------------------------------------------------------------------------
-// The browser extension, baked into this binary.
-//
-// So the whole app can ship as a single pm.exe, the extension's files are
-// embedded here at build time. The "Browser extension" pop-up writes them back
-// out as a ready-to-load folder, and you load that folder in your browser.
-// ---------------------------------------------------------------------------
-
-/// The extension's files, baked in at build time.
+/// The browser extension, embedded at build time so the app ships as a single
+/// exe. The "Browser extension" pop-up writes these files back out as a
+/// ready-to-load folder.
 static EXTENSION_FILES: Dir = include_dir!("$CARGO_MANIFEST_DIR/extension");
 
 /// Which browser a saved extension folder is for.
@@ -127,7 +108,6 @@ fn extension_save_parent() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-// ---------------------------------------------------------------------------
 // The Windows system tray.
 //
 // On Windows the app lives in the tray (the little icons next to the clock)
@@ -138,7 +118,6 @@ fn extension_save_parent() -> PathBuf {
 // All of this is Windows-only. On macOS and Linux the app is an ordinary
 // window: nothing in this module is compiled there, so those builds need no
 // extra system libraries.
-// ---------------------------------------------------------------------------
 #[cfg(windows)]
 mod tray {
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
@@ -262,9 +241,7 @@ fn main() -> eframe::Result {
     )
 }
 
-// ---------------------------------------------------------------------------
 // The app's state: everything the window needs to remember between redraws.
-// ---------------------------------------------------------------------------
 
 struct App {
     /// The vault file's path, as typed in the box on the lock screen.
@@ -472,7 +449,7 @@ impl App {
         self.lock_screen.focus_password = true;
     }
 
-    // ----- The system tray (Windows only) ----------------------------------
+    // The system tray (Windows only)
 
     /// Act on tray clicks and the window's close button once per frame.
     #[cfg(windows)]
@@ -528,7 +505,7 @@ impl App {
         self.lock(None);
     }
 
-    // ----- Unlocking and creating ------------------------------------------
+    // Unlocking and creating
 
     fn start_unlock(&mut self, ctx: &egui::Context) {
         let path = self.path();
@@ -671,7 +648,7 @@ impl App {
         }
     }
 
-    // ----- The lock screen ---------------------------------------------------
+    // The lock screen
 
     fn lock_screen_ui(&mut self, ui: &mut egui::Ui) {
         let busy = self.working.is_some();
@@ -791,7 +768,7 @@ impl App {
         }
     }
 
-    // ----- The main screen (unlocked) ----------------------------------------
+    // The main screen (unlocked)
 
     fn main_screen_ui(&mut self, ui: &mut egui::Ui) {
         let mut actions = Vec::new();
@@ -1348,9 +1325,7 @@ impl eframe::App for App {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Pieces of the main screen
-// ---------------------------------------------------------------------------
 
 impl Editor {
     fn new(original_name: Option<String>, entry: Entry) -> Editor {
@@ -1573,9 +1548,7 @@ fn details_ui(
     });
 }
 
-// ---------------------------------------------------------------------------
 // Small helpers
-// ---------------------------------------------------------------------------
 
 /// A wide, highlighted button for the lock screen. Returns `true` if clicked.
 fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {

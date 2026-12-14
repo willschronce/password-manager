@@ -7,6 +7,15 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.8.4] - 2026-12-14
+
+### Changed
+- Tidied the source comments and documentation: removed decorative comment
+  banners, rewrote a few module headers in plain prose, and made the naming
+  consistent after the `pm` / `pm-cli` rename. No behavior or security change;
+  all 84 tests still pass.
+- Added a short note to the README about how the project was built.
+
 ## [0.8.3] - 2026-12-14
 
 ### Changed

@@ -476,6 +476,11 @@ command line).
 - Autofill finds the username and password fields by common patterns, so an
   unusual sign-in form may need you to type the login in by hand.
 
+## About this project
+
+Parts of this project were written with the help of AI coding tools. The code
+and tests are reviewed and run on every release.
+
 ## License
 
 Released under the MIT License. See [LICENSE](LICENSE).

@@ -38,9 +38,7 @@ pub const VERSION_HEADER: &str = "X-Vault-Version";
 /// The header the client sends on a push: the version it started from.
 pub const BASE_VERSION_HEADER: &str = "X-Vault-Base-Version";
 
-// ---------------------------------------------------------------------------
 // Errors
-// ---------------------------------------------------------------------------
 
 /// Something that can go wrong while syncing.
 #[derive(Debug)]
@@ -66,7 +64,7 @@ impl std::fmt::Display for SyncError {
             SyncError::Conflict { server_version } => write!(
                 f,
                 "the server has a newer copy (version {server_version}). \
-                 Use `pm sync --pull` to take the server's copy, or `pm sync --push` to \
+                 Use `pm-cli sync --pull` to take the server's copy, or `pm-cli sync --push` to \
                  upload yours. The copy that loses is backed up first."
             ),
             SyncError::Protocol(m) => write!(f, "unexpected answer from the sync server ({m})"),
@@ -77,9 +75,7 @@ impl std::fmt::Display for SyncError {
 
 impl std::error::Error for SyncError {}
 
-// ---------------------------------------------------------------------------
 // Fingerprinting the file
-// ---------------------------------------------------------------------------
 
 /// A short, stable fingerprint (SHA-256, as lower-case hex) of some bytes.
 /// We use it to tell whether the local file changed since the last sync.
@@ -89,9 +85,7 @@ pub fn fingerprint(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
-// ---------------------------------------------------------------------------
 // The little file that remembers where we sync and what we last agreed on
-// ---------------------------------------------------------------------------
 
 /// Notes kept next to the vault, in `<vault>.sync.json`.
 ///
@@ -143,9 +137,7 @@ impl SyncState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Deciding what to do
-// ---------------------------------------------------------------------------
 
 /// What a sync should do, worked out from what both sides know.
 #[derive(Debug, PartialEq, Eq)]
@@ -185,9 +177,7 @@ pub fn decide(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Talking to the server
-// ---------------------------------------------------------------------------
 
 /// Anything that can fetch and store the encrypted vault blob for us. The real
 /// one talks HTTP; tests use a fake in-memory one, so the sync logic can be
@@ -270,9 +260,7 @@ impl VaultStore for HttpStore {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The server's side: storing the blob and its version on disk
-// ---------------------------------------------------------------------------
 
 /// Where `pm-server` keeps the encrypted blob and its version, in a folder.
 pub struct ServerStorage {
@@ -331,9 +319,7 @@ impl ServerStorage {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The request handler, shared by the server binary and the tests
-// ---------------------------------------------------------------------------
 
 /// A plain description of what to send back, so the HTTP plumbing in the
 /// server binary stays thin and this part can be tested on its own.
@@ -402,9 +388,7 @@ pub fn handle(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Putting it together: one sync
-// ---------------------------------------------------------------------------
 
 /// How to resolve things when both sides changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

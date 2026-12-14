@@ -134,9 +134,7 @@ pub fn connect(method: HardwareMethod) -> Result<Box<dyn HardwareKey>, VaultErro
     }
 }
 
-// ---------------------------------------------------------------------------
 // The older challenge-response method (HMAC-SHA1, YubiKey slot 2).
-// ---------------------------------------------------------------------------
 
 #[cfg(feature = "yubikey")]
 mod challenge_response_key {
@@ -203,9 +201,7 @@ mod challenge_response_key {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The modern FIDO2 method (the key's "hmac-secret" feature).
-// ---------------------------------------------------------------------------
 
 #[cfg(feature = "fido2")]
 mod fido2;
