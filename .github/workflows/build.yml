@@ -91,32 +91,42 @@ jobs:
         if: steps.version.outputs.new == 'true'
         run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
 
-      # Package the browser extension into downloadable zips, so it can be loaded
-      # without the source. There are two: one for Chrome and Edge, one for
-      # Firefox. They share every file except the manifest; Firefox needs an
-      # add-on id, which lives in manifest.firefox.json.
-      - name: Package the browser extension
+      # Put everything into one download: the three apps, both browser
+      # extensions (each as a folder you can load) and a short README, all in a
+      # single zip. Unzipping gives one "password-manager" folder with the lot.
+      - name: Build the one-file bundle
         if: steps.version.outputs.new == 'true'
         shell: pwsh
         run: |
-          # Chrome and Edge: the extension folder as it is, minus the Firefox manifest.
-          Copy-Item -Recurse -Force extension password-manager-extension
-          Remove-Item -Force password-manager-extension/manifest.firefox.json
-          Compress-Archive -Path password-manager-extension -DestinationPath password-manager-extension.zip -Force
+          $bundle = "password-manager"
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
 
-          # Firefox: the same files, with manifest.firefox.json used as the manifest.
-          Copy-Item -Recurse -Force extension password-manager-extension-firefox
-          Remove-Item -Force password-manager-extension-firefox/manifest.json
-          Move-Item -Force password-manager-extension-firefox/manifest.firefox.json password-manager-extension-firefox/manifest.json
-          Compress-Archive -Path password-manager-extension-firefox -DestinationPath password-manager-extension-firefox.zip -Force
+          # The apps.
+          Copy-Item target/release/pm-gui.exe    $bundle
+          Copy-Item target/release/pm.exe        $bundle
+          Copy-Item target/release/pm-server.exe $bundle
+
+          # A short, plain guide to what each file is.
+          Copy-Item release/BUNDLE_README.txt "$bundle/README.txt"
+
+          # The browser extension as two ready-to-load folders. They share every
+          # file except the manifest; Firefox needs an add-on id, which lives in
+          # manifest.firefox.json.
+          Copy-Item -Recurse -Force extension "$bundle/browser-extension-chrome"
+          Remove-Item -Force "$bundle/browser-extension-chrome/manifest.firefox.json"
+
+          Copy-Item -Recurse -Force extension "$bundle/browser-extension-firefox"
+          Remove-Item -Force "$bundle/browser-extension-firefox/manifest.json"
+          Move-Item -Force "$bundle/browser-extension-firefox/manifest.firefox.json" "$bundle/browser-extension-firefox/manifest.json"
+
+          Compress-Archive -Path $bundle -DestinationPath password-manager-windows.zip -Force
 
       - name: Publish the release
         if: steps.version.outputs.new == 'true'
         shell: bash
         run: >
           gh release create "${{ steps.version.outputs.tag }}"
-          target/release/pm-gui.exe target/release/pm.exe target/release/pm-server.exe
-          password-manager-extension.zip password-manager-extension-firefox.zip
+          password-manager-windows.zip
           --target "$GITHUB_SHA"
           --title "pm ${{ steps.version.outputs.tag }}"
-          --notes "Download pm-gui.exe (desktop app) or pm.exe (command line) below, a single file, no installer. pm-server.exe is the optional sync server you run yourself. The optional browser extension comes in two zips: password-manager-extension.zip for Chrome and Edge, password-manager-extension-firefox.zip for Firefox. Unzip the one for your browser and load the folder (steps in the README). See CHANGELOG.md for what changed and the README for how to use it."
+          --notes "One download: password-manager-windows.zip. Unzip it and you have a password-manager folder with everything inside. Double-click pm-gui.exe to run the desktop app, no installer. The folder also has pm.exe (the command line), pm-server.exe (the optional sync server) and the browser extension as two ready-to-load folders, one for Chrome and Edge and one for Firefox (steps in the README). The two Source code links below are added by GitHub. See CHANGELOG.md for what changed."

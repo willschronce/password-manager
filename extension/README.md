@@ -8,28 +8,26 @@ filled on a click.
 
 ## Install (one time)
 
-Download the zip for your browser from the
+Download `password-manager-windows.zip` from the
 [latest release](https://github.com/willschronce/password-manager/releases/latest)
-and unzip it. You don't need the source.
-
-- Chrome and Edge: `password-manager-extension.zip`
-- Firefox: `password-manager-extension-firefox.zip`
+and unzip it. Inside the `password-manager` folder are two ready-to-load
+extension folders: `browser-extension-chrome` and `browser-extension-firefox`.
+You don't need the source.
 
 **Chrome or Edge:**
 
 1. Open `chrome://extensions` (Edge: `edge://extensions`), turn on **Developer
    mode**, and click **Load unpacked**.
-2. Pick the unzipped `password-manager-extension` folder (or this `extension/`
-   folder if you have the source).
+2. Pick the `browser-extension-chrome` folder (or this `extension/` folder if
+   you have the source).
 
 **Firefox:**
 
 1. Open `about:debugging`, click **This Firefox**, then **Load Temporary
    Add-on**.
-2. Pick the `manifest.json` inside the unzipped
-   `password-manager-extension-firefox` folder. (Firefox clears a temporary
-   add-on when it closes, so you load it again next time. A signed, permanent
-   build is a later step.)
+2. Pick the `manifest.json` inside the `browser-extension-firefox` folder.
+   (Firefox clears a temporary add-on when it closes, so you load it again next
+   time. A signed, permanent build is a later step.)
 
 **Then, in both:**
 

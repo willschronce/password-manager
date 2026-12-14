@@ -7,6 +7,16 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.8.1] - 2026-12-14
+
+### Changed
+- **The release is now a single download.** Instead of five separate files, each
+  release has one `password-manager-windows.zip`. Unzip it and you get a
+  `password-manager` folder with the desktop app (`pm-gui.exe`), the command
+  line (`pm.exe`), the sync server (`pm-server.exe`), the browser extension as
+  two ready-to-load folders (one for Chrome and Edge, one for Firefox), and a
+  short README. Nothing in the apps or the extension changed.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added

@@ -33,10 +33,14 @@ apps it is shown simply as "your password file".
 
 The quickest way to try it, with no toolchain to install:
 
-1. Open the [Releases page](https://github.com/willschronce/password-manager/releases).
-2. Download `pm-gui.exe` (desktop app) or `pm.exe` (command line).
-   `pm-server.exe` is also there if you want to sync across devices.
-3. Double-click `pm-gui.exe`.
+1. Open the [Releases page](https://github.com/willschronce/password-manager/releases)
+   and download `password-manager-windows.zip`.
+2. Unzip it. You get one `password-manager` folder with everything inside.
+3. Double-click `pm-gui.exe` to run the desktop app.
+
+The folder also holds `pm.exe` (the command line), `pm-server.exe` (the optional
+sync server) and the browser extension. A short `README.txt` in the folder says
+what each one is.
 
 The [Releases page](https://github.com/willschronce/password-manager/releases)
 always has the latest tagged version; see [CHANGELOG.md](CHANGELOG.md) for
@@ -133,9 +137,10 @@ DLLs to ship.
 
 Releases are automatic. Raise the `version` in `Cargo.toml`, add a matching
 section to [CHANGELOG.md](CHANGELOG.md), and push to `main`. GitHub Actions then
-builds the apps and publishes a new `v<version>` release with `pm-gui.exe` and
-`pm.exe` attached. If the version already has a release, nothing is published,
-so ordinary pushes are safe.
+builds the apps and publishes a new `v<version>` release with a single
+`password-manager-windows.zip` attached (the apps, both browser extensions and a
+README). If the version already has a release, nothing is published, so ordinary
+pushes are safe.
 
 ## Usage
 
@@ -313,22 +318,22 @@ hands over only the single login you clicked, and locks itself when idle.
 
 ### Set it up (one time, about two minutes)
 
-The extension isn't on a web store, so you load it yourself. Everything you need
-is on the
-[latest release](https://github.com/willschronce/password-manager/releases/latest):
+The extension isn't on a web store, so you load it yourself. It's inside
+`password-manager-windows.zip` from the
+[latest release](https://github.com/willschronce/password-manager/releases/latest),
+in two ready-to-load folders: `browser-extension-chrome` and
+`browser-extension-firefox`.
 
-1. **Download and unzip the extension for your browser.** For Chrome or Edge,
-   get `password-manager-extension.zip`. For Firefox, get
-   `password-manager-extension-firefox.zip`. Unzip it and put the folder
-   somewhere you'll keep it, like your Documents.
+1. **Unzip the download** if you haven't already. You'll have a
+   `password-manager` folder with the two extension folders inside.
 2. **Load it.**
    - **Chrome or Edge:** open `chrome://extensions` (Edge: `edge://extensions`),
      turn on **Developer mode** with the switch in the corner, click **Load
-     unpacked**, and pick the `password-manager-extension` folder.
+     unpacked**, and pick the `browser-extension-chrome` folder.
    - **Firefox:** open `about:debugging`, click **This Firefox**, click **Load
      Temporary Add-on**, and pick the `manifest.json` inside the
-     `password-manager-extension-firefox` folder. (Firefox clears a temporary
-     add-on when it closes, so you load it again next time.)
+     `browser-extension-firefox` folder. (Firefox clears a temporary add-on when
+     it closes, so you load it again next time.)
 
    Either way, the green **pm** icon appears in your toolbar.
 3. **Turn on the connector in the app.** In the desktop app (pm-gui), click
