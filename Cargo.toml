@@ -7,9 +7,9 @@
 name = "password-manager"
 version = "0.8.3"
 edition = "2024"
-# There are two programs now. Plain `cargo run` runs the command-line one;
-# `cargo run --bin pm-gui` runs the desktop app.
-default-run = "pm"
+# Plain `cargo run` runs the command-line tool (it needs no display);
+# `cargo run --bin pm` runs the desktop app.
+default-run = "pm-cli"
 description = "A self-hosted password vault: one encrypted file that only your master password can open."
 license = "MIT"
 
@@ -102,15 +102,16 @@ fido2 = ["dep:ctap-hid-fido2"]
 # `cargo build --features yubikey` adds the older challenge-response method.
 yubikey = ["dep:challenge_response"]
 
-# The program you run is called `pm` (short for password manager).
+# The desktop app with a window. This is the one most people run, so it gets
+# the plain name `pm`: `cargo run --bin pm`.
 [[bin]]
 name = "pm"
-path = "src/main.rs"
-
-# The desktop app with a window: `cargo run --bin pm-gui`.
-[[bin]]
-name = "pm-gui"
 path = "src/gui.rs"
+
+# The command line version: `cargo run --bin pm-cli`.
+[[bin]]
+name = "pm-cli"
+path = "src/main.rs"
 
 # The sync server you run yourself: `cargo run --bin pm-server`.
 [[bin]]

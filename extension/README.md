@@ -9,9 +9,9 @@ filled on a click.
 ## Install (one time)
 
 The extension is built into the desktop app, so there's nothing to download
-separately. In pm-gui, open **Browser extension** and click **Save for Chrome
+separately. In pm, open **Browser extension** and click **Save for Chrome
 or Edge** or **Save for Firefox**; the app writes the folder next to
-`pm-gui.exe` and tells you the path. (This `extension/` folder is the same
+`pm.exe` and tells you the path. (This `extension/` folder is the same
 source, if you're working from the repository.)
 
 **Chrome or Edge:**
@@ -31,8 +31,8 @@ source, if you're working from the repository.)
 
 **Then, in both:**
 
-3. In the app, open **Browser extension** in pm-gui and click **Turn on**, then
-   **Copy token**. (Or run `pm connect` from a terminal.)
+3. In the app, open **Browser extension** in pm and click **Turn on**, then
+   **Copy token**. (Or run `pm-cli connect` from a terminal.)
 4. Click the **pm** icon in the browser, then **Settings**, paste the token,
    **Save**, then **Test connection**.
 

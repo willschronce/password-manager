@@ -1,4 +1,4 @@
-//! `pm-gui`: the desktop app, with a window, buttons and text boxes.
+//! `pm`: the desktop app, with a window, buttons and text boxes.
 //!
 //! It uses the same library as the command-line app (src/lib.rs), so the
 //! encryption, the vault file and the auto-lock are exactly the same. This
@@ -6,8 +6,8 @@
 //!
 //! How to run it:
 //!
-//!     cargo run --bin pm-gui                  opens my.vault in this folder
-//!     cargo run --bin pm-gui -- other.vault   opens another vault file
+//!     cargo run --bin pm                  opens my.vault in this folder
+//!     cargo run --bin pm -- other.vault   opens another vault file
 //!
 //! How egui works, in one paragraph: there's no "button object" that lives on
 //! and calls you back later. Instead, many times a second, the `ui` function
@@ -48,7 +48,7 @@ const VALUE_WIDTH: f32 = 240.0;
 // ---------------------------------------------------------------------------
 // The browser extension, baked into this binary.
 //
-// So the whole app can ship as a single pm-gui.exe, the extension's files are
+// So the whole app can ship as a single pm.exe, the extension's files are
 // embedded here at build time. The "Browser extension" pop-up writes them back
 // out as a ready-to-load folder, and you load that folder in your browser.
 // ---------------------------------------------------------------------------
@@ -117,7 +117,7 @@ fn embedded_files<'a>(dir: &'a Dir<'a>) -> Vec<&'a include_dir::File<'a>> {
     files
 }
 
-/// Where to write the extension: next to pm-gui.exe, falling back to the
+/// Where to write the extension: next to pm.exe, falling back to the
 /// current folder.
 fn extension_save_parent() -> PathBuf {
     std::env::current_exe()
@@ -1004,7 +1004,7 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "The files save next to pm-gui.exe. Loading the folder in your \
+                            "The files save next to pm.exe. Loading the folder in your \
                              browser is a one-time step you do yourself; the README on the \
                              project page has the exact steps for each browser.",
                         )

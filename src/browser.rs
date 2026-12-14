@@ -713,7 +713,7 @@ mod tests {
                     LoginRecord {
                         name: "GitHub".into(),
                         url: "https://github.com/login".into(),
-                        username: "will".into(),
+                        username: "alex".into(),
                         password: "hunter2".into(),
                     },
                     LoginRecord {
@@ -899,7 +899,7 @@ mod tests {
         vec![LoginRecord {
             name: "GitHub".into(),
             url: "https://github.com/login".into(),
-            username: "will".into(),
+            username: "alex".into(),
             password: "hunter2".into(),
         }]
     }

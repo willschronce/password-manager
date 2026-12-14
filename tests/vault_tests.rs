@@ -32,7 +32,7 @@ fn make_vault_file() -> Vec<u8> {
 
     vault.add_entry(Entry {
         name: "Email".to_string(),
-        username: "will@example.com".to_string(),
+        username: "alex@example.com".to_string(),
         password: "hunter2-but-longer".to_string(),
         url: "https://mail.example.com".to_string(),
         notes: "my test entry".to_string(),
@@ -63,13 +63,13 @@ fn create_writes_a_vault_file_with_no_plain_secrets() {
     // None of the secrets should appear anywhere in the file in readable form.
     assert!(!contains(&bytes, MASTER), "master password leaked into the file");
     assert!(!contains(&bytes, "hunter2-but-longer"), "entry password leaked");
-    assert!(!contains(&bytes, "will@example.com"), "username leaked");
+    assert!(!contains(&bytes, "alex@example.com"), "username leaked");
 
     // Also save it through the real file-saving code and read it back,
     // to prove the "write to disk" path works too.
     let path = std::env::temp_dir().join("pm-test-create.vault");
     let mut vault = Vault::create(MASTER, KdfParams::fast_for_tests()).unwrap();
-    vault.add_entry(Entry::new("Bank", "will", "s3cret!"));
+    vault.add_entry(Entry::new("Bank", "alex", "s3cret!"));
     vault.save_to_file(&path).expect("saving to a file should work");
 
     let on_disk = std::fs::read(&path).expect("the file should exist");
@@ -90,7 +90,7 @@ fn right_password_unlocks_and_returns_entries() {
     assert_eq!(vault.entries().len(), 1);
     let entry = &vault.entries()[0];
     assert_eq!(entry.name, "Email");
-    assert_eq!(entry.username, "will@example.com");
+    assert_eq!(entry.username, "alex@example.com");
     assert_eq!(entry.password, "hunter2-but-longer");
     assert_eq!(entry.url, "https://mail.example.com");
     assert_eq!(entry.notes, "my test entry");
@@ -147,10 +147,10 @@ fn totp_secret_round_trips_and_old_entries_still_load() {
     let mut vault = Vault::create(MASTER, KdfParams::fast_for_tests()).unwrap();
 
     // One login with a 2FA secret, one without (standing in for an old entry).
-    let mut with_2fa = Entry::new("Email", "will@example.com", "pw");
+    let mut with_2fa = Entry::new("Email", "alex@example.com", "pw");
     with_2fa.totp_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_string();
     vault.add_entry(with_2fa);
-    vault.add_entry(Entry::new("Bank", "will", "pw2"));
+    vault.add_entry(Entry::new("Bank", "alex", "pw2"));
 
     let bytes = vault.to_bytes().unwrap();
     // The secret must not sit in the file in readable form.

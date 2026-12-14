@@ -1,6 +1,6 @@
 //! Copying passwords to the clipboard, and clearing them again.
 //!
-//! Both apps (the command-line `pm` and the desktop `pm-gui`) use this, so
+//! Both apps (the command-line `pm-cli` and the desktop `pm`) use this, so
 //! the rules live in one place:
 //! - On Windows, the password is marked so that Windows' clipboard history
 //!   (Win+V) and cloud clipboard sync skip it.

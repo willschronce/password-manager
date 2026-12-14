@@ -13,13 +13,14 @@ optionally, a security key such as a YubiKey. Nothing is ever sent to a server.
 
 Written in Rust, it ships as three programs that share the same encrypted file:
 
-- **`pm-gui`**, a desktop app: your logins in a searchable list, with copy
+- **`pm`**, the desktop app: your logins in a searchable list, with copy
   buttons, a password generator, two-factor (TOTP) codes with a live countdown,
   and automatic locking. On Windows it lives in the system tray (the small icons
   next to the clock): click the tray icon to open it, and closing the window
-  hides it back to the tray and locks the vault.
-- **`pm`**, a command-line tool: commands such as `pm add Email`, for scripts
-  and terminals.
+  hides it back to the tray and locks the vault. This is the one most people
+  run.
+- **`pm-cli`**, a command-line tool: commands such as `pm-cli add Email`, for
+  scripts and terminals.
 - **`pm-server`**, an optional little server you run yourself, so you can sync
   the vault across your own devices. It only ever stores the encrypted file; it
   never sees your master password or any password inside.
@@ -34,14 +35,14 @@ apps it is shown simply as "your password file".
 Each [release](https://github.com/willschronce/password-manager/releases) has
 two downloads. Most people want the first.
 
-**The app:** download `pm-gui.exe` and double-click it. No installer, and
-nothing to unzip. That one file is the whole desktop app, and the browser
-extension is built in: open the app, click **Browser extension**, and use
-**Save** to write the extension folder out (see
-[Browser extension](#browser-extension-optional) below).
+**The app:** download `pm.exe` and double-click it. No installer, and nothing
+to unzip. That one file is the whole desktop app, and the browser extension is
+built in: open the app, click **Browser extension**, and use **Save** to write
+the extension folder out (see [Browser extension](#browser-extension-optional)
+below).
 
 **Command line tools (optional):** download `pm-command-line-tools.zip` only if
-you want to work from a terminal. It holds `pm.exe` (the command line) and
+you want to work from a terminal. It holds `pm-cli.exe` (the command line) and
 `pm-server.exe` (the sync server), with a short readme. The desktop app does
 everything these do, so most people can skip this. You can also
 [build them from source](#building-from-source).
@@ -106,12 +107,12 @@ memory to disk before it is wiped, and the GUI toolkit (egui) keeps short-lived
 copies of text-box contents that the project's code cannot reach.
 
 The app makes no network connection on its own. The two that go out are both
-things you turn on: syncing to a server you run (`pm sync`), and the opt-in
-breach check (`pm health --check-breaches`), which sends only a five-character
-hash prefix (never a password) as described under **Password health**. The
-optional browser connector (`pm connect`) is the one listener: it accepts
-connections only on `127.0.0.1`, so nothing on your network or the internet can
-reach it.
+things you turn on: syncing to a server you run (`pm-cli sync`), and the opt-in
+breach check (`pm-cli health --check-breaches`), which sends only a
+five-character hash prefix (never a password) as described under **Password
+health**. The optional browser connector (run from the app, or `pm-cli
+connect`) is the one listener: it accepts connections only on `127.0.0.1`, so
+nothing on your network or the internet can reach it.
 
 ## Building from source
 
@@ -129,28 +130,28 @@ cargo --version
 
 ```
 cargo test                      # run the test suite
-cargo build --release           # build both pm and pm-gui
-cargo run --bin pm-gui          # launch the desktop app
+cargo build --release           # build the app (pm), pm-cli and pm-server
+cargo run --bin pm              # launch the desktop app
 ```
 
-The release build produces `target/release/pm-gui.exe` and
-`target/release/pm.exe`, self-contained executables with no runtime or extra
-DLLs to ship.
+The release build produces `target/release/pm.exe` (the desktop app),
+`target/release/pm-cli.exe` and `target/release/pm-server.exe`, self-contained
+executables with no runtime or extra DLLs to ship.
 
 ### Releasing a new version
 
 Releases are automatic. Raise the `version` in `Cargo.toml`, add a matching
 section to [CHANGELOG.md](CHANGELOG.md), and push to `main`. GitHub Actions then
-builds the apps and publishes a new `v<version>` release with `pm-gui.exe` (the
+builds the apps and publishes a new `v<version>` release with `pm.exe` (the
 whole desktop app, with the browser extension built in) and the optional
-`pm-command-line-tools.zip` (`pm.exe` and `pm-server.exe`). If the version
+`pm-command-line-tools.zip` (`pm-cli.exe` and `pm-server.exe`). If the version
 already has a release, nothing is published, so ordinary pushes are safe.
 
 ## Usage
 
 ### Desktop app
 
-Launch `pm-gui` (or run `cargo run --bin pm-gui`). On first run it offers to
+Launch `pm` (or run `cargo run --bin pm`). On first run it offers to
 create a password file; afterwards it asks for the master password. From the
 window you can add and edit logins, generate passwords, search, copy a password
 to the clipboard (cleared automatically after 20 seconds), and lock the vault.
@@ -167,31 +168,31 @@ different file, type its path in the **Password file** box, or pass it on the
 command line:
 
 ```
-cargo run --bin pm-gui -- other-passwords.pmv
+cargo run --bin pm -- other-passwords.pmv
 ```
 
 ### Command line
 
-The `pm` tool operates on `my-passwords.pmv` by default. Passwords are not
+The `pm-cli` tool operates on `my-passwords.pmv` by default. Passwords are not
 echoed while typing.
 
 ```
-pm init                         # create a new password file
-pm add Email -u you@example.com # save a login (prompts for its password)
-pm add Bank -g                  # save a login with a generated password
-pm list                         # list names and usernames (never passwords)
-pm get Email                    # copy a password to the clipboard for 20 s
-pm totp Email --set             # add a two-factor secret to a login
-pm totp Email                   # show its current 6-digit code
-pm health                       # flag weak, reused or old passwords
-pm health --check-breaches      # also check against known breaches (opt-in)
-pm sync --url http://host:8080  # set a sync server and sync (see "Sync" below)
-pm passwd                       # change the master password
-pm remove Bank                  # delete a login
-pm open                         # stay unlocked; auto-locks after 5 idle minutes
-pm generate                     # print a strong random password
-pm generate --no-symbols        # ...using only letters and digits
-pm --help                       # list every command
+pm-cli init                         # create a new password file
+pm-cli add Email -u you@example.com # save a login (prompts for its password)
+pm-cli add Bank -g                  # save a login with a generated password
+pm-cli list                         # list names and usernames (never passwords)
+pm-cli get Email                    # copy a password to the clipboard for 20 s
+pm-cli totp Email --set             # add a two-factor secret to a login
+pm-cli totp Email                   # show its current 6-digit code
+pm-cli health                       # flag weak, reused or old passwords
+pm-cli health --check-breaches      # also check against known breaches (opt-in)
+pm-cli sync --url http://host:8080  # set a sync server and sync (see "Sync" below)
+pm-cli passwd                       # change the master password
+pm-cli remove Bank                  # delete a login
+pm-cli open                         # stay unlocked; auto-locks after 5 idle minutes
+pm-cli generate                     # print a strong random password
+pm-cli generate --no-symbols        # ...using only letters and digits
+pm-cli --help                       # list every command
 ```
 
 Both programs share the same file, so a login added in one appears in the other.
@@ -200,27 +201,27 @@ Both programs share the same file, so a login added in one appears in the other.
 
 | Command | Description |
 |---|---|
-| `pm init` | Create a new password file (`--hardware-key` requires a FIDO2 security key) |
-| `pm add NAME -u USER` | Save a login; prompts for its password (`-g` generates one) |
-| `pm list` | List names and usernames |
-| `pm get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
-| `pm totp NAME` | Show the login's two-factor code (`--set` adds a secret, `--remove` clears it) |
-| `pm health` | Flag weak, reused or old passwords (`--check-breaches` also checks Have I Been Pwned) |
-| `pm sync` | Sync with your server (`--url` sets it; `--push` / `--pull` resolve a conflict) |
-| `pm remove NAME` | Delete a login |
-| `pm generate` | Print a strong random password (`--no-digits` / `--no-symbols` to leave those out) |
-| `pm passwd` | Change the master password |
-| `pm open` | Stay unlocked and enter commands; auto-locks after 5 idle minutes |
-| `pm connect` | Run the local connector so the browser extension can fill your logins |
-| `pm-gui` | Launch the desktop app |
+| `pm-cli init` | Create a new password file (`--hardware-key` requires a FIDO2 security key) |
+| `pm-cli add NAME -u USER` | Save a login; prompts for its password (`-g` generates one) |
+| `pm-cli list` | List names and usernames |
+| `pm-cli get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
+| `pm-cli totp NAME` | Show the login's two-factor code (`--set` adds a secret, `--remove` clears it) |
+| `pm-cli health` | Flag weak, reused or old passwords (`--check-breaches` also checks Have I Been Pwned) |
+| `pm-cli sync` | Sync with your server (`--url` sets it; `--push` / `--pull` resolve a conflict) |
+| `pm-cli remove NAME` | Delete a login |
+| `pm-cli generate` | Print a strong random password (`--no-digits` / `--no-symbols` to leave those out) |
+| `pm-cli passwd` | Change the master password |
+| `pm-cli open` | Stay unlocked and enter commands; auto-locks after 5 idle minutes |
+| `pm-cli connect` | Run the local connector so the browser extension can fill your logins |
+| `pm` | Launch the desktop app |
 
 Every command accepts `--file NAME` to use a different password file (the older
 `--vault` spelling still works).
 
 ## Password health
 
-`pm health` (and the **Health check** button in the desktop app) looks over your
-saved logins and flags three things:
+`pm-cli health` (and the **Health check** button in the desktop app) looks over
+your saved logins and flags three things:
 
 - **Weak**: a password that's short or low on variety.
 - **Reused**: the same password on more than one login.
@@ -235,8 +236,8 @@ types. It is a guide, not a guarantee.
 You can also have each password looked up in the
 [Have I Been Pwned](https://haveibeenpwned.com/) Pwned Passwords database to see
 if it has appeared in a known data breach. This is **off until you ask for it**
-(the button on the dashboard, or `pm health --check-breaches`), because it makes
-a network request.
+(the button on the dashboard, or `pm-cli health --check-breaches`), because it
+makes a network request.
 
 It's built so your password never leaves your machine, using *k-anonymity*:
 
@@ -266,21 +267,21 @@ pm-server --addr 0.0.0.0:8080   # listen for other machines on your network
 pm-server --data ./vault-data   # where to keep the stored file
 ```
 
-Then, on each device, point `pm sync` at it once; after that, just run
-`pm sync`:
+Then, on each device, point `pm-cli sync` at it once; after that, just run
+`pm-cli sync`:
 
 ```
-pm sync --url http://127.0.0.1:8080   # first time: remember this server
-pm sync                                # upload your changes / download others'
+pm-cli sync --url http://127.0.0.1:8080   # first time: remember this server
+pm-cli sync                                # upload your changes / download others'
 ```
 
 How it decides what to do:
 
 - If you changed your vault and the server hasn't, your copy is uploaded.
 - If the server has a newer copy and you haven't changed yours, it's downloaded.
-- If **both** changed since you last synced, nothing is moved. `pm sync` tells
-  you and you choose: `pm sync --pull` (keep the server's copy) or
-  `pm sync --push` (keep yours). Either way, the copy that loses is saved next
+- If **both** changed since you last synced, nothing is moved. `pm-cli sync`
+  tells you and you choose: `pm-cli sync --pull` (keep the server's copy) or
+  `pm-cli sync --push` (keep yours). Either way, the copy that loses is saved next
   to your vault as `<vault>.conflict-<timestamp>` first, so nothing is lost.
 
 To require an access token (worth doing the moment the server is reachable by
@@ -290,7 +291,7 @@ anyone else), set the same secret on both sides:
 # on the server
 PM_SERVER_TOKEN=some-long-secret pm-server
 # on each device
-PM_SYNC_TOKEN=some-long-secret pm sync
+PM_SYNC_TOKEN=some-long-secret pm-cli sync
 ```
 
 The token is read from the environment, so it is never written to disk or shown
@@ -301,8 +302,7 @@ reading or overwriting your file on a reachable server.
 **For now the server speaks plain HTTP**, which is fine on your own machine or a
 trusted home network. Running it on the public internet safely needs HTTPS
 (for example behind a reverse proxy that adds TLS); that is the planned next
-step. See [the sync design note](docs/superpowers/specs/2026-12-11-self-hosted-sync-design.md)
-for how it all fits together.
+step.
 
 ## Browser extension (optional)
 
@@ -325,9 +325,9 @@ hands over only the single login you clicked, and locks itself when idle.
 The extension is built into the app, so there's nothing extra to download. The
 app writes it out for you as a ready-to-load folder.
 
-1. **Save the files from the app.** In the desktop app (pm-gui), click
+1. **Save the files from the app.** In the desktop app (pm), click
    **Browser extension**, then **Save for Chrome or Edge** or **Save for
-   Firefox**. The app writes the extension folder next to `pm-gui.exe` and tells
+   Firefox**. The app writes the extension folder next to `pm.exe` and tells
    you the exact path.
 2. **Load it.**
    - **Chrome or Edge:** open `chrome://extensions` (Edge: `edge://extensions`),
@@ -342,8 +342,8 @@ app writes it out for you as a ready-to-load folder.
 3. **Turn on the connector in the app.** In the same **Browser extension**
    pop-up, click **Turn on**, then **Copy token**. The app runs the connector
    itself, so there's no terminal step. (If you prefer the command line, build
-   `pm` from source and run `pm connect`, which does the same thing and prints
-   the token.)
+   `pm-cli` from source and run `pm-cli connect`, which does the same thing and
+   prints the token.)
 4. **Paste the token.** Click the **pm** icon in your browser, then
    **Settings**, paste the token, and click **Save**. Click **Test connection**
    to confirm it worked. (The server address is already filled in; you only need
@@ -353,9 +353,10 @@ That's it. On a site's sign-in page, click the **pm** icon, and if you have a
 matching login, click **Fill**.
 
 The in-app connector turns off when the app locks itself (after 5 idle minutes)
-or when you click **Turn off**. If you use `pm connect` on the command line
+or when you click **Turn off**. If you use `pm-cli connect` on the command line
 instead, it locks itself after 15 idle minutes, or run
-`pm connect --idle-minutes 0` to keep it unlocked until you stop it with Ctrl-C.
+`pm-cli connect --idle-minutes 0` to keep it unlocked until you stop it with
+Ctrl-C.
 
 ## Security key (optional)
 
@@ -380,8 +381,8 @@ master password.
 To build it yourself:
 
 ```
-cargo run --release --features fido2 --bin pm-gui
-cargo run --release --features fido2 -- --file key-passwords.pmv init --hardware-key
+cargo run --release --features fido2 --bin pm
+cargo run --release --features fido2 --bin pm-cli -- --file key-passwords.pmv init --hardware-key
 ```
 
 > **Experimental.** The FIDO2 code is new and has not yet been verified against
@@ -402,8 +403,8 @@ password-manager/
 ├── Cargo.lock              pinned dependency versions (reproducible builds)
 ├── CHANGELOG.md            what changed in each version
 ├── src/
-│   ├── gui.rs              the pm-gui desktop app (window, widgets, Windows tray)
-│   ├── main.rs             the pm command-line interface
+│   ├── gui.rs              the pm desktop app (window, widgets, Windows tray)
+│   ├── main.rs             the pm-cli command-line interface
 │   ├── server.rs           the pm-server sync server
 │   ├── lib.rs              library root and public API overview
 │   ├── vault.rs            create, save and unlock: the encryption core
@@ -430,13 +431,14 @@ password-manager/
 │   ├── vault_tests.rs      round-trip, wrong password, tamper detection
 │   ├── protection_tests.rs auto-lock, hardware key, password change
 │   ├── sync_tests.rs       end-to-end sync over real HTTP
-│   └── cli_tests.rs        end-to-end tests of the pm binary
+│   └── cli_tests.rs        end-to-end tests of the pm-cli binary
 └── examples/
     └── demo.rs             a short end-to-end example
 ```
 
 A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
-`src/vault.rs`, `src/session.rs`, `src/gui.rs` and `src/main.rs`.
+`src/vault.rs`, `src/session.rs`, `src/gui.rs` (the app) and `src/main.rs` (the
+command line).
 
 ## Roadmap
 
@@ -447,15 +449,15 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
 - **HTTPS for hosted sync:** the sync server speaks plain HTTP today, which is
   fine on your own machine. Add TLS so it can be run safely on the open
   internet.
-- **Sync in the desktop app:** a sync button in `pm-gui`, mirroring the
-  `pm sync` command.
+- **Sync in the desktop app:** a sync button in the app, mirroring the
+  `pm-cli sync` command.
 - **A signed Firefox add-on:** the Firefox build loads as a temporary add-on
   today; signing it through Mozilla would make it install permanently.
 
 ## Known limitations
 
-- Interrupting `pm get` with Ctrl+C leaves the clipboard uncleared (closing the
-  desktop app clears it).
+- Interrupting `pm-cli get` with Ctrl+C leaves the clipboard uncleared (closing
+  the desktop app clears it).
 - The desktop app can only open a security-key vault when built with the method
   that made it (`--features fido2`, as the Windows download is, or the older
   `--features yubikey`).
@@ -468,7 +470,7 @@ A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
   the same vault changed on two devices, you pick one copy to keep (the other
   is backed up), rather than having both sets of edits combined.
 - The browser extension isn't signed or on any store; you load it unpacked, and
-  the connector has to be running (from pm-gui or `pm connect`) with the vault
+  the connector has to be running (from the app or `pm-cli connect`) with the vault
   unlocked for it to fill. It works in Chrome, Edge and Firefox; the Firefox
   build loads as a temporary add-on, so Firefox clears it when it closes.
 - Autofill finds the username and password fields by common patterns, so an

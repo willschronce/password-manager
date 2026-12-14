@@ -63,7 +63,7 @@ impl HardwareKey for FakeKey {
 
 fn vault_with_one_entry() -> Vault {
     let mut vault = Vault::create(MASTER, KdfParams::fast_for_tests()).unwrap();
-    vault.add_entry(Entry::new("Email", "will", "hunter2-but-longer"));
+    vault.add_entry(Entry::new("Email", "alex", "hunter2-but-longer"));
     vault
 }
 
@@ -140,7 +140,7 @@ fn hardware_key_vault_needs_the_key() {
     let key = FakeKey::fido2(42);
     let mut vault =
         Vault::create_with_key(MASTER, KdfParams::fast_for_tests(), Some(&key)).unwrap();
-    vault.add_entry(Entry::new("Email", "will", "hunter2-but-longer"));
+    vault.add_entry(Entry::new("Email", "alex", "hunter2-but-longer"));
     let file = vault.to_bytes().unwrap();
 
     // The header says a key is needed.
@@ -245,7 +245,7 @@ fn find_replace_and_remove_entries() {
     assert!(vault.find("email").is_some());
 
     // Adding with the same name replaces the old entry instead of duplicating it.
-    vault.add_entry(Entry::new("EMAIL", "will", "a-newer-password"));
+    vault.add_entry(Entry::new("EMAIL", "alex", "a-newer-password"));
     assert_eq!(vault.entries().len(), 1);
     assert_eq!(vault.find("Email").unwrap().password, "a-newer-password");
 
@@ -258,7 +258,7 @@ fn find_replace_and_remove_entries() {
 
 #[test]
 fn debug_printing_hides_the_password() {
-    let entry = Entry::new("Email", "will", "hunter2-but-longer");
+    let entry = Entry::new("Email", "alex", "hunter2-but-longer");
     let printed = format!("{entry:?}");
     assert!(printed.contains("Email"));
     assert!(!printed.contains("hunter2"), "the password must never be printed");

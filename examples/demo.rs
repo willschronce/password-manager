@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Creating a vault with the recommended settings...");
     let mut vault = Vault::create(master, KdfParams::recommended())?;
-    vault.add_entry(Entry::new("Example site", "will", "a-long-random-password"));
+    vault.add_entry(Entry::new("Example site", "alex", "a-long-random-password"));
     vault.save_to_file(&path)?;
     let size = std::fs::metadata(&path)?.len();
     println!("Saved {} bytes to {}", size, path.display());

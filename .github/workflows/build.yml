@@ -3,9 +3,10 @@
 #
 # Releases: when a push to main carries a version number (in Cargo.toml) that
 # has no release yet, GitHub publishes it on the repository's Releases page as
-# "v<version>". Each release has pm-gui.exe (the whole desktop app, the main
-# download) and an optional pm-command-line-tools.zip (pm.exe and pm-server.exe
-# for people who want the terminal tools). To ship a new version, raise the
+# "v<version>". Each release has pm.exe (the whole desktop app, the main
+# download) and an optional pm-command-line-tools.zip (pm-cli.exe and
+# pm-server.exe for people who want the terminal tools). To ship a new version,
+# raise the
 # version in Cargo.toml and push to main. Nothing else to do by hand.
 
 name: Build and test
@@ -40,12 +41,12 @@ jobs:
         run: cargo test --release --features fido2
 
       # 3. Build all three programs in "release" mode (optimised, no console
-      #    window on the desktop app). pm-gui is the one people download;
-      #    pm (command line) and pm-server (optional sync server) are built here
-      #    too so they stay compiling, and you can grab them from the artifact
-      #    below if you want them.
+      #    window on the desktop app). pm (the desktop app) is the one people
+      #    download; pm-cli (command line) and pm-server (optional sync server)
+      #    are built here too so they stay compiling, and you can grab them from
+      #    the artifact below if you want them.
       - name: Build the apps
-        run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
+        run: cargo build --release --features fido2 --bin pm --bin pm-cli --bin pm-server
 
       # 4. Save the .exe files so you can download them from the run's page
       #    (under "Artifacts"). Rust puts release builds in target\release.
@@ -54,8 +55,8 @@ jobs:
         with:
           name: password-manager-windows
           path: |
-            target/release/pm-gui.exe
             target/release/pm.exe
+            target/release/pm-cli.exe
             target/release/pm-server.exe
 
   release:
@@ -88,11 +89,11 @@ jobs:
           fi
 
       # The rest only runs when this version hasn't been released yet. Build
-      # all three programs: pm-gui is the main download, and pm plus pm-server
-      # go into the optional tools zip.
+      # all three programs: pm (the desktop app) is the main download, and pm-cli
+      # plus pm-server go into the optional tools zip.
       - name: Build the apps
         if: steps.version.outputs.new == 'true'
-        run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
+        run: cargo build --release --features fido2 --bin pm --bin pm-cli --bin pm-server
 
       # Zip the two command-line tools with a short readme, so advanced users
       # have them without cluttering the main download.
@@ -102,7 +103,7 @@ jobs:
         run: |
           $tools = "pm-command-line-tools"
           New-Item -ItemType Directory -Force -Path $tools | Out-Null
-          Copy-Item target/release/pm.exe        $tools
+          Copy-Item target/release/pm-cli.exe    $tools
           Copy-Item target/release/pm-server.exe $tools
           Copy-Item release/COMMAND_LINE_TOOLS.txt "$tools/README.txt"
           Compress-Archive -Path $tools -DestinationPath pm-command-line-tools.zip -Force
@@ -112,8 +113,8 @@ jobs:
         shell: bash
         run: >
           gh release create "${{ steps.version.outputs.tag }}"
-          target/release/pm-gui.exe
+          target/release/pm.exe
           pm-command-line-tools.zip
           --target "$GITHUB_SHA"
           --title "pm ${{ steps.version.outputs.tag }}"
-          --notes "Main download: pm-gui.exe. Double-click it to run, no installer and nothing to unzip. The browser extension is built in: open the app, click Browser extension, and use Save to write the extension folder out for Chrome, Edge or Firefox. Optional, for people who want the terminal tools: pm-command-line-tools.zip holds pm.exe (the command line) and pm-server.exe (the sync server). Most people don't need it. The two Source code links below are added by GitHub. See CHANGELOG.md for what changed."
+          --notes "Main download: pm.exe. Double-click it to run, no installer and nothing to unzip. The browser extension is built in: open the app, click Browser extension, and use Save to write the extension folder out for Chrome, Edge or Firefox. Optional, for people who want the terminal tools: pm-command-line-tools.zip holds pm-cli.exe (the command line) and pm-server.exe (the sync server). Most people don't need it. The two Source code links below are added by GitHub. See CHANGELOG.md for what changed."

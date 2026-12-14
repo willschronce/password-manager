@@ -9,17 +9,23 @@ fixes bump the last.
 
 ## [0.8.3] - 2026-12-14
 
-### Added
-- **The command line tools are back as an optional download.** Each release now
-  also has `pm-command-line-tools.zip` with `pm.exe` (the command line) and
-  `pm-server.exe` (the sync server), plus a short readme. The desktop app
-  (`pm-gui.exe`) is still the main, one-file download; the zip is there for
-  people who want the terminal tools, without cluttering the simple path.
-
 ### Changed
-- The README's download section now lays out the two options cleanly: the app
-  for most people, and the optional command line tools for anyone who wants
-  them.
+- **The desktop app is now just `pm.exe`.** It was `pm-gui.exe`; since it is the
+  main download, it gets the plain name. The command line tool, previously
+  `pm.exe`, is now `pm-cli.exe` so the two no longer clash. The sync server stays
+  `pm-server.exe`. Command examples in the README now read `pm-cli ...`.
+
+### Added
+- **The command line tools are back as an optional download.** Each release has
+  `pm.exe` as the main, one-file download, plus `pm-command-line-tools.zip` with
+  `pm-cli.exe` (the command line) and `pm-server.exe` (the sync server) and a
+  short readme. The zip is there for people who want the terminal tools, without
+  cluttering the simple path. The README's download section lays out the two
+  options cleanly.
+
+### Removed
+- An internal design note has been dropped from the repository, so everything
+  here reads as documentation written for people using the project.
 
 ## [0.8.2] - 2026-12-14
 

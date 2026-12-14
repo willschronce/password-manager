@@ -1,7 +1,7 @@
 //! Tests that run the real `pm` program, the same way you would by hand.
 //!
 //! Cargo builds `pm` before running these and tells us where it is through
-//! `CARGO_BIN_EXE_pm`. Instead of typing passwords at a hidden prompt, the
+//! `CARGO_BIN_EXE_pm-cli`. Instead of typing passwords at a hidden prompt, the
 //! tests use the hidden `--password-stdin` option and send them in as lines.
 //!
 //! These use the real, heavy Argon2id settings, so each unlock takes about a
@@ -24,7 +24,7 @@ fn temp_folder(name: &str) -> PathBuf {
 
 /// Run `pm` with these arguments, feed it `stdin_text`, and wait for it.
 fn pm(vault: &Path, args: &[&str], stdin_text: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pm"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pm-cli"))
         .arg("--vault")
         .arg(vault)
         .arg("--password-stdin")
@@ -60,7 +60,7 @@ fn init_add_list_get_remove() {
     // Save a login: master password first, then the login's password.
     let out = pm(
         &vault,
-        &["add", "Email", "-u", "will@example.com"],
+        &["add", "Email", "-u", "alex@example.com"],
         &format!("{MASTER}\nhunter2-but-longer\n"),
     );
     assert!(out.status.success(), "add failed: {}", text(&out.stderr));
@@ -72,7 +72,7 @@ fn init_add_list_get_remove() {
     // List shows the name and username, never the password.
     let out = pm(&vault, &["list"], &master);
     let listed = text(&out.stdout);
-    assert!(listed.contains("Email") && listed.contains("will@example.com"));
+    assert!(listed.contains("Email") && listed.contains("alex@example.com"));
     assert!(!listed.contains("hunter2"));
 
     // Get with --show prints the password.
@@ -111,7 +111,7 @@ fn open_session_locks_itself_when_idle() {
 
     // Start `pm open` with a 1-second idle limit. Send the master password and
     // then nothing else, but keep the input open, like a person who walked away.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pm"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pm-cli"))
         .arg("--vault")
         .arg(&vault)
         .args(["--password-stdin", "open", "--idle-seconds", "1"])

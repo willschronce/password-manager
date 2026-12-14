@@ -1,13 +1,13 @@
 pm command line tools
 =====================
 
-These are optional. The desktop app (pm-gui.exe) does everything most
-people need, including the browser extension. You only need these if you
-want to work from a terminal.
+These are optional. The desktop app (pm.exe) does everything most people
+need, including the browser extension. You only need these if you want to
+work from a terminal.
 
-pm.exe
-  The command line version of the password manager. Run "pm --help" to
-  see what it can do: add, get, list, generate, health, sync and more.
+pm-cli.exe
+  The command line version of the password manager. Run "pm-cli --help"
+  to see what it can do: add, get, list, generate, health, sync and more.
 
 pm-server.exe
   The optional sync server. Run it on one computer you control to sync
