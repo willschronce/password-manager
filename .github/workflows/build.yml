@@ -2,10 +2,11 @@
 # every time code is pushed. You can watch it run on the "Actions" tab.
 #
 # Releases: when a push to main carries a version number (in Cargo.toml) that
-# has no release yet, GitHub also publishes pm-gui.exe, the whole desktop app in
-# one file, on the repository's Releases page as "v<version>". To ship a new
-# version, raise the version in Cargo.toml and push to main. Nothing else to do
-# by hand.
+# has no release yet, GitHub publishes it on the repository's Releases page as
+# "v<version>". Each release has pm-gui.exe (the whole desktop app, the main
+# download) and an optional pm-command-line-tools.zip (pm.exe and pm-server.exe
+# for people who want the terminal tools). To ship a new version, raise the
+# version in Cargo.toml and push to main. Nothing else to do by hand.
 
 name: Build and test
 
@@ -87,10 +88,24 @@ jobs:
           fi
 
       # The rest only runs when this version hasn't been released yet. Build
-      # just the desktop app, since that is the only file we publish.
-      - name: Build the app
+      # all three programs: pm-gui is the main download, and pm plus pm-server
+      # go into the optional tools zip.
+      - name: Build the apps
         if: steps.version.outputs.new == 'true'
-        run: cargo build --release --features fido2 --bin pm-gui
+        run: cargo build --release --features fido2 --bin pm-gui --bin pm --bin pm-server
+
+      # Zip the two command-line tools with a short readme, so advanced users
+      # have them without cluttering the main download.
+      - name: Build the optional tools zip
+        if: steps.version.outputs.new == 'true'
+        shell: pwsh
+        run: |
+          $tools = "pm-command-line-tools"
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          Copy-Item target/release/pm.exe        $tools
+          Copy-Item target/release/pm-server.exe $tools
+          Copy-Item release/COMMAND_LINE_TOOLS.txt "$tools/README.txt"
+          Compress-Archive -Path $tools -DestinationPath pm-command-line-tools.zip -Force
 
       - name: Publish the release
         if: steps.version.outputs.new == 'true'
@@ -98,6 +113,7 @@ jobs:
         run: >
           gh release create "${{ steps.version.outputs.tag }}"
           target/release/pm-gui.exe
+          pm-command-line-tools.zip
           --target "$GITHUB_SHA"
           --title "pm ${{ steps.version.outputs.tag }}"
-          --notes "One download: pm-gui.exe. Double-click it to run, no installer and nothing to unzip. The browser extension is built in: open the app, click Browser extension, and use Save to write the extension folder out for Chrome, Edge or Firefox. The command line (pm) and the sync server (pm-server) are not on this page; you can build them from source with cargo. The two Source code links below are added by GitHub. See CHANGELOG.md for what changed."
+          --notes "Main download: pm-gui.exe. Double-click it to run, no installer and nothing to unzip. The browser extension is built in: open the app, click Browser extension, and use Save to write the extension folder out for Chrome, Edge or Firefox. Optional, for people who want the terminal tools: pm-command-line-tools.zip holds pm.exe (the command line) and pm-server.exe (the sync server). Most people don't need it. The two Source code links below are added by GitHub. See CHANGELOG.md for what changed."

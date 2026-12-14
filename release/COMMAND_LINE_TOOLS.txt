@@ -1,0 +1,21 @@
+pm command line tools
+=====================
+
+These are optional. The desktop app (pm-gui.exe) does everything most
+people need, including the browser extension. You only need these if you
+want to work from a terminal.
+
+pm.exe
+  The command line version of the password manager. Run "pm --help" to
+  see what it can do: add, get, list, generate, health, sync and more.
+
+pm-server.exe
+  The optional sync server. Run it on one computer you control to sync
+  your vault to your other devices over your own network. See the Sync
+  section of the README for setup.
+
+Both use the same vault file as the desktop app. Nothing here phones
+home; your data stays on your own computers.
+
+Prefer to build from source? The full instructions are in the project
+README under "Building from source".

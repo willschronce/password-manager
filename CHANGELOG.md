@@ -7,6 +7,20 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.8.3] - 2026-12-14
+
+### Added
+- **The command line tools are back as an optional download.** Each release now
+  also has `pm-command-line-tools.zip` with `pm.exe` (the command line) and
+  `pm-server.exe` (the sync server), plus a short readme. The desktop app
+  (`pm-gui.exe`) is still the main, one-file download; the zip is there for
+  people who want the terminal tools, without cluttering the simple path.
+
+### Changed
+- The README's download section now lays out the two options cleanly: the app
+  for most people, and the optional command line tools for anyone who wants
+  them.
+
 ## [0.8.2] - 2026-12-14
 
 ### Changed

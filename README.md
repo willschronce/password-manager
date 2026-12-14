@@ -31,17 +31,19 @@ apps it is shown simply as "your password file".
 
 ## Download (Windows)
 
-The quickest way to try it, with no toolchain to install:
+Each [release](https://github.com/willschronce/password-manager/releases) has
+two downloads. Most people want the first.
 
-1. Open the [Releases page](https://github.com/willschronce/password-manager/releases)
-   and download `pm-gui.exe`.
-2. Double-click it to run. No installer, and nothing to unzip.
+**The app:** download `pm-gui.exe` and double-click it. No installer, and
+nothing to unzip. That one file is the whole desktop app, and the browser
+extension is built in: open the app, click **Browser extension**, and use
+**Save** to write the extension folder out (see
+[Browser extension](#browser-extension-optional) below).
 
-That one file is the whole desktop app. The browser extension is built into it:
-open the app, click **Browser extension**, and use **Save** to write the
-extension folder out (see [Browser extension](#browser-extension-optional)
-below). The command line (`pm`) and the optional sync server (`pm-server`) are
-not on the Releases page to keep it simple; you can
+**Command line tools (optional):** download `pm-command-line-tools.zip` only if
+you want to work from a terminal. It holds `pm.exe` (the command line) and
+`pm-server.exe` (the sync server), with a short readme. The desktop app does
+everything these do, so most people can skip this. You can also
 [build them from source](#building-from-source).
 
 The [Releases page](https://github.com/willschronce/password-manager/releases)
@@ -139,10 +141,10 @@ DLLs to ship.
 
 Releases are automatic. Raise the `version` in `Cargo.toml`, add a matching
 section to [CHANGELOG.md](CHANGELOG.md), and push to `main`. GitHub Actions then
-builds the app and publishes a new `v<version>` release with a single
-`pm-gui.exe` attached (the whole desktop app, with the browser extension built
-in). If the version already has a release, nothing is published, so ordinary
-pushes are safe.
+builds the apps and publishes a new `v<version>` release with `pm-gui.exe` (the
+whole desktop app, with the browser extension built in) and the optional
+`pm-command-line-tools.zip` (`pm.exe` and `pm-server.exe`). If the version
+already has a release, nothing is published, so ordinary pushes are safe.
 
 ## Usage
 
