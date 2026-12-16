@@ -58,7 +58,7 @@ available as the **password-manager-windows** artifact under the
 > **Note:** the executables are not yet code-signed, so Windows SmartScreen may
 > warn ("Windows protected your PC", unknown publisher) on first launch. This is
 > expected for an unsigned build. Choose **More info → Run anyway**. Code
-> signing is on the roadmap.
+> signing is on the [roadmap](#roadmap).
 
 ## Security design
 
@@ -206,7 +206,8 @@ pm-cli generate --no-symbols        # ...using only letters and digits
 pm-cli --help                       # list every command
 ```
 
-Both programs share the same file, so a login added in one appears in the other.
+The desktop app and `pm-cli` share the same file, so a login added in one
+appears in the other.
 
 ### Command reference
 
@@ -449,8 +450,11 @@ password-manager/
 │   ├── protection_tests.rs auto-lock, hardware key, password change
 │   ├── sync_tests.rs       end-to-end sync over real HTTP
 │   └── cli_tests.rs        end-to-end tests of the pm-cli binary
-└── examples/
-    └── demo.rs             a short end-to-end example
+├── examples/
+│   ├── demo.rs             a short end-to-end example
+│   └── gen-logo.rs         writes docs/logo.png from the app's logo code
+├── docs/                   the logo and screenshot used in this README
+└── release/                the readme bundled in the optional tools zip
 ```
 
 A good reading order is `src/lib.rs`, then `tests/vault_tests.rs`, then
@@ -470,6 +474,8 @@ command line).
   `pm-cli sync` command.
 - **A signed Firefox add-on:** the Firefox build loads as a temporary add-on
   today; signing it through Mozilla would make it install permanently.
+- **Code signing:** sign the Windows executables so SmartScreen stops warning
+  about an unknown publisher.
 
 ## Known limitations
 
@@ -495,8 +501,8 @@ command line).
 
 ## About this project
 
-Parts of this project were written with the help of AI coding tools. The code
-and tests are reviewed and run on every release.
+Parts of this project were written with the help of AI coding tools. The test
+suite runs on every push.
 
 ## License
 
