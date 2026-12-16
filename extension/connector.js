@@ -1,5 +1,5 @@
-// Talking to the local pm connector (the server `pm connect` runs on your own
-// computer). Shared by the popup and the options page.
+// Talking to the local pm connector (the small server the pm app, or
+// `pm-cli connect`, runs on your own computer). Shared by the popup and the options page.
 
 const PM_DEFAULT_URL = "http://127.0.0.1:8765";
 

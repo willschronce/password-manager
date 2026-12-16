@@ -151,18 +151,18 @@ async function main() {
   try {
     status = await pmStatus(cfg);
   } catch (e) {
-    showMessage("Can't reach the app. Start it with `pm connect` and try again.");
+    showMessage("Can't reach the app. In pm, click Browser extension, then Turn on.");
     return;
   }
   if (!status.unlocked) {
-    showMessage("Your vault is locked. Run `pm connect` to unlock it for the browser.");
+    showMessage("Your passwords are locked. Unlock pm and turn the connector on again.");
     return;
   }
 
   try {
     const result = await pmLogins(cfg, host);
     if (!result.unlocked) {
-      showMessage("Your vault is locked. Run `pm connect` to unlock it for the browser.");
+      showMessage("Your passwords are locked. Unlock pm and turn the connector on again.");
       return;
     }
     renderLogins(tabId, host, result.logins || []);
@@ -170,7 +170,7 @@ async function main() {
     if (String(e.message) === "unauthorized") {
       showMessage("The token wasn't accepted. Check it in Settings against the one the app shows.");
     } else {
-      showMessage("Couldn't get your logins. Is `pm connect` still running?");
+      showMessage("Couldn't get your logins. Is the connector still on in pm?");
     }
   }
 }

@@ -44,7 +44,7 @@ Full, step-by-step instructions are in the project's
 | File | What it does |
 |---|---|
 | `manifest.json` | Extension manifest for Chrome and Edge (Manifest V3) |
-| `manifest.firefox.json` | Same manifest with the add-on id Firefox needs; the release uses it as the Firefox build's `manifest.json` |
+| `manifest.firefox.json` | Same manifest with the add-on id Firefox needs; **Save for Firefox** writes it out as `manifest.json` |
 | `popup.html` / `popup.js` | The toolbar popup: lists matching logins and fills one on click |
 | `options.html` / `options.js` | Settings: the connector's address and token |
 | `connector.js` | Shared code that calls the local connector |

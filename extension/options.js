@@ -32,11 +32,11 @@ document.getElementById("test").addEventListener("click", async () => {
   try {
     status = await pmStatus(cfg);
   } catch (e) {
-    setResult("Couldn't reach the app. Is `pm connect` running?", false);
+    setResult("Couldn't reach the app. Is the connector turned on in pm?", false);
     return;
   }
   if (!cfg.token) {
-    setResult("Reached the app, but no token is set. Paste the token the app printed.", false);
+    setResult("Reached the app, but no token is set. Paste the token from the app.", false);
     return;
   }
   // Confirm the token is accepted by asking for a throwaway host.
@@ -45,7 +45,7 @@ document.getElementById("test").addEventListener("click", async () => {
     setResult(
       status.unlocked
         ? "Connected. The app is running and unlocked."
-        : "Connected, but the vault is locked. Run `pm connect` to unlock it.",
+        : "Connected, but your passwords are locked. Unlock pm and turn the connector on again.",
       true
     );
   } catch (e) {

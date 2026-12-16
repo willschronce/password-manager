@@ -7,6 +7,13 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [Unreleased]
+
+### Fixed
+- The browser extension's messages no longer tell you to run `pm connect`,
+  which is now the desktop app. They point to **Browser extension** then
+  **Turn on** in pm, with `pm-cli connect` as the terminal option.
+
 ## [0.10.0] - 2026-12-16
 
 ### Added
