@@ -1,3 +1,6 @@
 /target
 *.vault
 *.vault.tmp
+*.pmv
+*.pmv.tmp
+*.conflict-*
