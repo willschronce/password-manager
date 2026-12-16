@@ -312,6 +312,49 @@ struct MainScreen {
     health: Option<HealthView>,
     /// `true` while the browser-extension pop-up is open.
     connector_panel: bool,
+    /// `true` while the sync pop-up is open.
+    sync_panel: bool,
+    /// The sync pop-up's state (server address and where the last sync stands).
+    sync: SyncView,
+}
+
+/// The sync pop-up's state: the server address being edited, and how the last
+/// sync went.
+#[derive(Default)]
+struct SyncView {
+    /// The server address, prefilled from what we last synced with.
+    server: String,
+    /// Where the sync stands.
+    status: SyncStatus,
+}
+
+/// How a sync is going. Syncing talks to the network, so it runs on a helper
+/// thread and the result comes back through the channel.
+#[derive(Default)]
+enum SyncStatus {
+    /// Nothing happening.
+    #[default]
+    Idle,
+    /// Running on a helper thread; the result arrives through here.
+    Running(mpsc::Receiver<SyncReply>),
+    /// Finished with a plain one-line result to show.
+    Done(String),
+    /// Both sides changed since the last sync, so the user must pick which to
+    /// keep. Nothing was moved.
+    Conflict,
+    /// The sync failed; here's why, in plain words.
+    Failed(String),
+}
+
+/// What a background sync came back with.
+enum SyncReply {
+    /// A success line to show. `relock` is true when the local vault was
+    /// replaced by the server's copy, so the open session is now stale.
+    Done { line: String, relock: bool },
+    /// Both sides changed; the user must choose which copy to keep.
+    Conflict,
+    /// Something went wrong, described plainly.
+    Failed(String),
 }
 
 /// The password health dashboard's state: the checked results, and how the
@@ -415,6 +458,16 @@ enum Action {
     SaveExtensionChrome,
     /// Write the extension files out for Firefox.
     SaveExtensionFirefox,
+    /// Open the sync pop-up.
+    ShowSyncPanel,
+    /// Close the sync pop-up.
+    HideSyncPanel,
+    /// Sync now, deciding automatically and stopping on a conflict.
+    SyncNow,
+    /// Resolve a conflict by keeping the local copy (upload it).
+    SyncKeepMine,
+    /// Resolve a conflict by keeping the server's copy (download it).
+    SyncKeepServer,
 }
 
 /// The flyout's size, and the full app's size (both in points).
@@ -711,6 +764,32 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 hv.breach = BreachStatus::Failed("The breach check stopped unexpectedly.".into());
             }
+        }
+    }
+
+    /// Has the sync helper thread finished? If so, show the result. A pull
+    /// replaced the local file, so the open session is stale: lock it and tell
+    /// the user to unlock again.
+    fn check_sync_work(&mut self) {
+        let reply = match &self.main_screen.sync.status {
+            SyncStatus::Running(receiver) => match receiver.try_recv() {
+                Ok(reply) => reply,
+                Err(TryRecvError::Empty) => return, // still working
+                Err(TryRecvError::Disconnected) => {
+                    SyncReply::Failed("The sync stopped unexpectedly.".into())
+                }
+            },
+            _ => return,
+        };
+        match reply {
+            SyncReply::Done { line, relock: false } => {
+                self.main_screen.sync.status = SyncStatus::Done(line);
+            }
+            SyncReply::Done { line, relock: true } => {
+                self.lock(Some(format!("{line} Unlock again to see the latest.")));
+            }
+            SyncReply::Conflict => self.main_screen.sync.status = SyncStatus::Conflict,
+            SyncReply::Failed(err) => self.main_screen.sync.status = SyncStatus::Failed(err),
         }
     }
 
@@ -1015,6 +1094,13 @@ impl App {
                     {
                         actions.push(Action::ShowConnectorPanel);
                     }
+                    if ui
+                        .button("Sync")
+                        .on_hover_text("Sync your vault with a server you run")
+                        .clicked()
+                    {
+                        actions.push(Action::ShowSyncPanel);
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -1192,6 +1278,79 @@ impl App {
                 });
             if modal.should_close() {
                 screen.connector_panel = false;
+            }
+        }
+
+        // The sync pop-up.
+        if screen.sync_panel {
+            let modal = egui::Modal::new(egui::Id::unique("sync_panel")).show(ui.ctx(), |ui| {
+                ui.set_width(420.0);
+                ui.heading("Sync");
+                ui.add_space(4.0);
+                ui.label(
+                    "Sync your vault with a server you run yourself (pm-server). The file stays \
+                     encrypted, and this never needs your master password.",
+                );
+                ui.add_space(12.0);
+
+                ui.strong("Server address");
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut screen.sync.server)
+                        .hint_text("http://127.0.0.1:8080")
+                        .desired_width(320.0),
+                );
+                ui.add_space(10.0);
+
+                let running = matches!(screen.sync.status, SyncStatus::Running(_));
+                match &screen.sync.status {
+                    SyncStatus::Idle => {}
+                    SyncStatus::Running(_) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Syncing...");
+                        });
+                    }
+                    SyncStatus::Done(line) => {
+                        ui.label(line);
+                    }
+                    SyncStatus::Failed(err) => {
+                        ui.colored_label(ui.visuals().error_fg_color, err);
+                    }
+                    SyncStatus::Conflict => {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "Both your copy and the server's changed since the last sync. \
+                             Nothing was moved, so nothing is lost. Pick which copy to keep.",
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Keep mine").clicked() {
+                                actions.push(Action::SyncKeepMine);
+                            }
+                            if ui.button("Keep the server's").clicked() {
+                                actions.push(Action::SyncKeepServer);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("The copy you don't keep is backed up first.")
+                                .weak(),
+                        );
+                    }
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!running, egui::Button::new("Sync now")).clicked() {
+                        actions.push(Action::SyncNow);
+                    }
+                    if ui.button("Close").clicked() {
+                        actions.push(Action::HideSyncPanel);
+                    }
+                });
+            });
+            if modal.should_close() {
+                screen.sync_panel = false;
             }
         }
 
@@ -1432,6 +1591,31 @@ impl App {
                     }
                 }
             }
+            Action::ShowSyncPanel => {
+                // Prefill the address from what we last synced with, unless the
+                // user has already typed one.
+                if screen.sync.server.trim().is_empty()
+                    && let Ok(Some(state)) = password_manager::sync::SyncState::load(&path)
+                {
+                    screen.sync.server = state.url;
+                }
+                // Clear a stale result from a previous visit, but never a sync
+                // that's still running.
+                if !matches!(screen.sync.status, SyncStatus::Running(_)) {
+                    screen.sync.status = SyncStatus::Idle;
+                }
+                screen.sync_panel = true;
+            }
+            Action::HideSyncPanel => screen.sync_panel = false,
+            Action::SyncNow => {
+                start_sync_worker(screen, &path, password_manager::sync::Force::Auto)
+            }
+            Action::SyncKeepMine => {
+                start_sync_worker(screen, &path, password_manager::sync::Force::Push)
+            }
+            Action::SyncKeepServer => {
+                start_sync_worker(screen, &path, password_manager::sync::Force::Pull)
+            }
             Action::CheckBreaches => {
                 // Gather the passwords to check, then hand them to a helper
                 // thread so the network call doesn't freeze the window. The
@@ -1488,6 +1672,7 @@ impl eframe::App for App {
 
         self.check_background_work();
         self.check_breach_work();
+        self.check_sync_work();
 
         // Clear the clipboard once its 20 seconds are up.
         if self.copied.as_ref().is_some_and(|c| Instant::now() >= c.clear_at) {
@@ -1781,6 +1966,106 @@ fn save(vault: &Vault, path: &std::path::Path, screen: &mut MainScreen, done: &s
     }
 }
 
+/// Start a sync on a helper thread so the window doesn't freeze while it talks
+/// to the network. The result is picked up later in `check_sync_work`.
+fn start_sync_worker(
+    screen: &mut MainScreen,
+    path: &std::path::Path,
+    force: password_manager::sync::Force,
+) {
+    let path = path.to_path_buf();
+    let url = screen.sync.server.clone();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(run_sync_once(&path, &url, force));
+    });
+    screen.sync.status = SyncStatus::Running(receiver);
+}
+
+/// Run one sync against the server and turn the outcome into something the
+/// pop-up can show. Reads and writes only the encrypted file, so it never
+/// needs the master password. A token, if the server wants one, is read from
+/// the `PM_SYNC_TOKEN` variable, the same as the command-line tool, so it's
+/// never written to disk.
+fn run_sync_once(
+    path: &std::path::Path,
+    url: &str,
+    force: password_manager::sync::Force,
+) -> SyncReply {
+    use password_manager::sync::{self, HttpStore, SyncState};
+
+    let mut state = match SyncState::load(path) {
+        Ok(state) => state.unwrap_or_default(),
+        Err(e) => return SyncReply::Failed(friendly_sync_error(&e)),
+    };
+    let url = url.trim().trim_end_matches('/');
+    if !url.is_empty() {
+        state.url = url.to_string();
+    }
+    if state.url.is_empty() {
+        return SyncReply::Failed(
+            "Enter your server's address first, for example http://127.0.0.1:8080.".into(),
+        );
+    }
+
+    let token = std::env::var("PM_SYNC_TOKEN").ok().filter(|t| !t.is_empty());
+    let store = HttpStore::new(&state.url, token);
+
+    let outcome = match sync::sync(&store, path, &mut state, force) {
+        Ok(outcome) => outcome,
+        Err(sync::SyncError::Conflict { .. }) => return SyncReply::Conflict,
+        Err(e) => return SyncReply::Failed(friendly_sync_error(&e)),
+    };
+    if let Err(e) = state.save(path) {
+        return SyncReply::Failed(friendly_sync_error(&e));
+    }
+
+    sync_reply_for(outcome)
+}
+
+/// Turn a sync outcome into the pop-up's reply. Pure, so the wording and the
+/// "relock after a pull" rule can be tested without a server.
+fn sync_reply_for(outcome: password_manager::sync::SyncOutcome) -> SyncReply {
+    use password_manager::sync::SyncOutcome;
+    match outcome {
+        SyncOutcome::UpToDate => SyncReply::Done { line: "Already in sync.".into(), relock: false },
+        SyncOutcome::Pushed { .. } => {
+            SyncReply::Done { line: "Uploaded your vault to the server.".into(), relock: false }
+        }
+        SyncOutcome::Pulled { backed_up, .. } => {
+            let mut line = "Downloaded the server's vault.".to_string();
+            if backed_up.is_some() {
+                line.push_str(" Your previous copy was backed up first.");
+            }
+            SyncReply::Done { line, relock: true }
+        }
+        SyncOutcome::Conflict { .. } => SyncReply::Conflict,
+    }
+}
+
+/// Turn a sync error into a short, plain line for the pop-up, without the
+/// command-line hints the error carries by default.
+fn friendly_sync_error(error: &password_manager::sync::SyncError) -> String {
+    use password_manager::sync::SyncError;
+    match error {
+        SyncError::Network(_) => {
+            "Couldn't reach the sync server. Make sure it's running and the address is right."
+                .into()
+        }
+        SyncError::Server(m) => format!("The sync server returned an error: {m}"),
+        SyncError::Protocol(_) => {
+            "The server's answer wasn't what the app expected. Check that the address points to \
+             a pm-server."
+                .into()
+        }
+        SyncError::Io(m) => format!("Couldn't read or write a local file: {m}"),
+        // Conflicts are handled before this and shown as a choice, not an error.
+        SyncError::Conflict { .. } => {
+            "Both your copy and the server's changed since the last sync.".into()
+        }
+    }
+}
+
 /// A colour for a strength label: red for weak, amber for fair, green for
 /// strong. Uses the theme's own warning/error colours so it reads in light and
 /// dark mode alike.
@@ -2034,6 +2319,97 @@ mod tests {
         let line = breach_result_line(1, 0);
         assert!(!line.is_empty());
         assert!(line.contains("checked 1"), "got: {line}");
+    }
+
+    #[test]
+    fn up_to_date_reports_in_sync_without_relocking() {
+        use super::{SyncReply, sync_reply_for};
+        use password_manager::sync::SyncOutcome;
+        match sync_reply_for(SyncOutcome::UpToDate) {
+            SyncReply::Done { line, relock } => {
+                assert!(line.to_lowercase().contains("in sync"), "got: {line}");
+                assert!(!relock, "nothing changed, so no relock");
+            }
+            _ => panic!("up to date should be a plain done line"),
+        }
+    }
+
+    #[test]
+    fn a_push_does_not_relock() {
+        use super::{SyncReply, sync_reply_for};
+        use password_manager::sync::SyncOutcome;
+        match sync_reply_for(SyncOutcome::Pushed { version: 4 }) {
+            SyncReply::Done { line, relock } => {
+                assert!(line.to_lowercase().contains("uploaded"), "got: {line}");
+                assert!(!relock, "a push leaves the local file as it was");
+            }
+            _ => panic!("a push should be a plain done line"),
+        }
+    }
+
+    #[test]
+    fn a_pull_asks_to_unlock_again() {
+        use super::{SyncReply, sync_reply_for};
+        use password_manager::sync::SyncOutcome;
+        // A pull replaces the local file, so the open session is stale.
+        match sync_reply_for(SyncOutcome::Pulled { version: 4, backed_up: None }) {
+            SyncReply::Done { line, relock } => {
+                assert!(line.to_lowercase().contains("downloaded"), "got: {line}");
+                assert!(relock, "a pull replaces the local file, so relock");
+            }
+            _ => panic!("a pull should be a plain done line"),
+        }
+    }
+
+    #[test]
+    fn a_pull_mentions_the_backup_when_there_is_one() {
+        use super::{SyncReply, sync_reply_for};
+        use password_manager::sync::SyncOutcome;
+        let backed_up = Some(std::path::PathBuf::from("my-passwords.pmv.backup"));
+        match sync_reply_for(SyncOutcome::Pulled { version: 9, backed_up }) {
+            SyncReply::Done { line, .. } => {
+                assert!(line.to_lowercase().contains("backed up"), "got: {line}");
+            }
+            _ => panic!("a pull should be a plain done line"),
+        }
+    }
+
+    #[test]
+    fn a_conflict_becomes_a_choice() {
+        use super::{SyncReply, sync_reply_for};
+        use password_manager::sync::SyncOutcome;
+        assert!(
+            matches!(
+                sync_reply_for(SyncOutcome::Conflict { server_version: 2 }),
+                SyncReply::Conflict
+            ),
+            "a conflict should offer a choice, not a plain line"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_server_reads_plainly() {
+        use super::friendly_sync_error;
+        use password_manager::sync::SyncError;
+        let line = friendly_sync_error(&SyncError::Network("connection refused".into()));
+        assert!(line.to_lowercase().contains("reach"), "got: {line}");
+        // The pop-up should not point at the command-line tool.
+        assert!(!line.contains("pm-cli"), "no command-line hint in the app: {line}");
+    }
+
+    #[test]
+    fn a_missing_address_is_reported_without_touching_the_network() {
+        use super::{SyncReply, run_sync_once};
+        use password_manager::sync::Force;
+        // A path with no saved sync state, and no address typed: it should ask
+        // for the address and never try to connect.
+        let path = std::env::temp_dir().join(format!("pm-sync-test-{}.pmv", std::process::id()));
+        match run_sync_once(&path, "", Force::Auto) {
+            SyncReply::Failed(line) => {
+                assert!(line.to_lowercase().contains("address"), "got: {line}");
+            }
+            _ => panic!("with no address, syncing should ask for one"),
+        }
     }
 
     #[cfg(windows)]

@@ -7,6 +7,19 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [0.10.0] - 2026-12-16
+
+### Added
+- A Sync button in the desktop app. You can now sync your vault with a server
+  you run from inside the app, in one click, without the command line. Enter the
+  server's address once, then use Sync now. If both your copy and the server's
+  changed since the last sync, it asks which one to keep and backs up the other
+  first. A server token, if you use one, is read from the PM_SYNC_TOKEN
+  environment variable, the same as the command-line tool, so it is never
+  written to disk. After a download, the app relocks so you unlock the updated
+  vault. The desktop app and pm-cli share the same server address and sync
+  notes.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

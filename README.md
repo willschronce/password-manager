@@ -159,6 +159,12 @@ to the clipboard (cleared automatically after 20 seconds), and lock the vault.
 It auto-locks after five idle minutes. A login that has a two-factor secret
 shows its current 6-digit code with a countdown and a **Copy** button.
 
+The **Sync** button syncs your vault with a server you run, in one click,
+without the command line. Enter the server's address once, then **Sync now**.
+If both your copy and the server's changed since the last sync, it asks which
+one to keep and backs up the other first. See
+[Sync across devices](#sync-across-devices-optional) below for the server.
+
 On Windows the app starts in the system tray rather than opening a window right
 away. Left-click the tray icon to open the compact flyout above the tray: when
 locked it asks only for your master password, and once unlocked it shows a
@@ -279,6 +285,12 @@ Then, on each device, point `pm-cli sync` at it once; after that, just run
 pm-cli sync --url http://127.0.0.1:8080   # first time: remember this server
 pm-cli sync                                # upload your changes / download others'
 ```
+
+The desktop app does the same from the **Sync** button: enter the address once
+and click **Sync now**. It shares the server address and the sync notes with
+`pm-cli`, so you can set things up in either one. If the server needs a token,
+set `PM_SYNC_TOKEN` in the environment before launching the app, the same as for
+`pm-cli`.
 
 How it decides what to do:
 
