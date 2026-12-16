@@ -1,55 +1,34 @@
-# GitHub Actions: GitHub's own computers build and test the apps on Windows
-# every time code is pushed. You can watch it run on the "Actions" tab.
-#
-# Releases: when a push to main carries a version number (in Cargo.toml) that
-# has no release yet, GitHub publishes it on the repository's Releases page as
-# "v<version>". Each release has pm.exe (the whole desktop app, the main
-# download) and an optional pm-command-line-tools.zip (pm-cli.exe and
-# pm-server.exe for people who want the terminal tools). To ship a new version,
-# raise the
-# version in Cargo.toml and push to main. Nothing else to do by hand.
+# Builds and tests on Windows for every push and pull request. When a push to
+# main carries a Cargo.toml version with no release yet, it also publishes
+# v<version> with pm.exe and the optional pm-command-line-tools.zip.
 
 name: Build and test
 
-# When should this run? On every push to main, on pull requests, and on demand
-# from the Actions tab.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch: {}
 
-# Only read access by default; the release job below asks for more where it
-# actually needs it.
 permissions:
   contents: read
 
 jobs:
   windows:
     name: Build and test on Windows
-    runs-on: windows-latest # a real Windows machine, rented from GitHub
+    runs-on: windows-latest
 
     steps:
-      # 1. Get a copy of the code onto that machine.
       - name: Get the code
         uses: actions/checkout@v4
 
-      # 2. Run the automated tests. If any fail, the build stops here. The
-      #    `fido2` feature is included so its code is compiled and checked on
-      #    Windows too.
+      # fido2 is included so that code is compiled and tested on Windows too.
       - name: Run the tests
         run: cargo test --release --features fido2
 
-      # 3. Build all three programs in "release" mode (optimised, no console
-      #    window on the desktop app). pm (the desktop app) is the one people
-      #    download; pm-cli (command line) and pm-server (optional sync server)
-      #    are built here too so they stay compiling, and you can grab them from
-      #    the artifact below if you want them.
       - name: Build the apps
         run: cargo build --release --features fido2 --bin pm --bin pm-cli --bin pm-server
 
-      # 4. Save the .exe files so you can download them from the run's page
-      #    (under "Artifacts"). Rust puts release builds in target\release.
       - name: Save the .exe files
         uses: actions/upload-artifact@v4
         with:
@@ -61,19 +40,17 @@ jobs:
 
   release:
     name: Publish a release when the version changes
-    # Only for pushes to main, and only once the build and tests above pass.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [windows]
     runs-on: windows-latest
     permissions:
-      contents: write # needed to create the release and its tag
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Get the code
         uses: actions/checkout@v4
 
-      # Read the version from Cargo.toml and check whether it's already out.
       - name: Read the version
         id: version
         shell: bash
@@ -88,15 +65,11 @@ jobs:
             echo "v$version has no release yet; will publish one."
           fi
 
-      # The rest only runs when this version hasn't been released yet. Build
-      # all three programs: pm (the desktop app) is the main download, and pm-cli
-      # plus pm-server go into the optional tools zip.
+      # The remaining steps only run for a version that has no release yet.
       - name: Build the apps
         if: steps.version.outputs.new == 'true'
         run: cargo build --release --features fido2 --bin pm --bin pm-cli --bin pm-server
 
-      # Zip the two command-line tools with a short readme, so advanced users
-      # have them without cluttering the main download.
       - name: Build the optional tools zip
         if: steps.version.outputs.new == 'true'
         shell: pwsh

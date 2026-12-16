@@ -2,22 +2,16 @@
 //!
 //!     cargo run --release --example demo
 //!
-//! (`--release` builds with full speed optimizations. Leave it off and the
-//! demo still works, just more slowly.)
-//!
-//! It creates a vault with the real, heavy Argon2id settings, saves it to a
-//! temporary file, unlocks it again, and tells you how long unlocking took.
-//! That timing matters: the plan says to tune the settings until an unlock
-//! takes roughly half a second to one second on your PC.
+//! It creates a vault with the real Argon2id settings, saves it to a temporary
+//! file, unlocks it again and prints how long the unlock took, which should be
+//! around half a second to a second on a typical PC. Without `--release` it
+//! still works, just more slowly.
 
 use std::time::Instant;
 
 use password_manager::{Entry, KdfParams, Vault};
 
-// `main` is where a Rust program starts running.
-// Returning `Result<..., Box<dyn Error>>` lets us use `?` to stop on any error.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A demo password. Never put a real master password in code!
     let master = "demo master password, not a real one";
     let path = std::env::temp_dir().join("demo.vault");
 
@@ -37,12 +31,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         took.as_secs_f64(),
         unlocked.entries().len()
     );
-    // `{:?}` uses our custom Debug, which hides the password.
+    // Entry's Debug output hides the password.
     println!("First entry: {:?}", unlocked.entries()[0]);
 
     println!("Trying a wrong password...");
     match Vault::open_file(&path, "wrong password") {
-        Ok(_) => println!("Uh oh, that should not have worked!"),
+        Ok(_) => println!("Unexpected: the wrong password was accepted"),
         Err(e) => println!("Refused, as it should be: {e}"),
     }
 
