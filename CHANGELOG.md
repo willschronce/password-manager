@@ -9,6 +9,16 @@ fixes bump the last.
 
 ## [Unreleased]
 
+### Added
+- Import logins from another password manager. `pm-cli import FILE` and a new
+  **Import** button in the desktop app read the CSV export from Chrome or Edge,
+  Firefox or Bitwarden, picking the format from the header row. Before anything
+  is saved it asks, for example, "Import 42 logins, skip 3 duplicates?". Exact
+  duplicates (same site, username and password) are skipped, and a login that
+  shares a name with a different one is renamed rather than replacing it. The
+  export holds your passwords unencrypted, so after an import the app tells you
+  to delete it. The file is only read: nothing from it is copied or logged.
+
 ### Fixed
 - The browser extension's messages no longer tell you to run `pm connect`,
   which is now the desktop app. They point to **Browser extension** then
