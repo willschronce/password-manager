@@ -1,0 +1,5 @@
+name,url,username,password,note
+Example Shop,https://shop.example.com/login,ann@example.com,fake-chrome-pass-1,
+Example News,https://news.example.com,ann@example.com,"fake,""quoted"" pass","first line
+second line"
+,https://bank.example.org/signin,ann,fake-chrome-pass-3,

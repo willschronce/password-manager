@@ -20,6 +20,7 @@ mod format;
 mod generator;
 mod hardware;
 pub mod health;
+pub mod import;
 pub mod logo;
 mod session;
 pub mod sync;

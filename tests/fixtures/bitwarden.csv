@@ -1,0 +1,5 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+,0,login,Fake Forum,,,0,https://forum.example.net,carol,fake-bw-pass-1,otpauth://totp/Fake:carol?secret=JBSWY3DPEHPK3PXP&issuer=Fake
+Work,1,login,Fake Wiki,wiki notes,,0,https://wiki.example.net,carol,fake-bw-pass-2,krsxg5ct mvrxezlu
+,0,note,Fake Note,just a note,,0,,,,
+,0,login,Fake Empty,,,0,https://empty.example.net,carol,,
