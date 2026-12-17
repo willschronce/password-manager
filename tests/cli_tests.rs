@@ -159,3 +159,119 @@ fn hardware_key_option_explains_itself_without_the_feature() {
     assert!(!vault.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A new vault in its own folder, with a copy of a fixture beside it.
+fn vault_with_csv(name: &str, fixture_name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = temp_folder(name);
+    let vault = dir.join("test.vault");
+    assert!(pm(&vault, &["init"], &format!("{MASTER}\n")).status.success());
+    let csv = dir.join(fixture_name);
+    std::fs::copy(fixture(fixture_name), &csv).unwrap();
+    (dir, vault, csv)
+}
+
+#[test]
+fn import_reads_each_export_format_and_skips_what_is_already_there() {
+    let master = format!("{MASTER}\n");
+    for (file, label, names, secret) in [
+        (
+            "chrome.csv",
+            "Chrome/Edge",
+            ["Example Shop", "Example News", "bank.example.org"],
+            "fake-chrome-pass-1",
+        ),
+        (
+            "firefox.csv",
+            "Firefox",
+            ["mail.example.com", "chat.example.net", ""],
+            "fake-firefox-pass-1",
+        ),
+        ("bitwarden.csv", "Bitwarden", ["Fake Forum", "Fake Wiki", ""], "fake-bw-pass-1"),
+    ] {
+        let (dir, vault, csv) = vault_with_csv(&format!("import-{label:.3}"), file);
+        let out = pm(&vault, &["import", csv.to_str().unwrap(), "--yes"], &master);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{file}: {stderr}");
+        assert!(stdout.contains(&format!("Reading a {label} export.")), "{stdout}");
+        assert!(stdout.contains("Now delete") && stdout.contains("unencrypted"), "{stdout}");
+
+        let listed = text(&pm(&vault, &["list"], &master).stdout);
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            assert!(listed.contains(name), "{file}: {name} missing from {listed}");
+        }
+        let shown = pm(&vault, &["get", names[0], "--show"], &master);
+        assert!(text(&shown.stdout).contains(secret), "{file}");
+
+        // Passwords are never printed by the import or stored readably.
+        assert!(!stdout.contains("fake-") && !stderr.contains("fake-"));
+        assert!(!std::fs::read(&vault).unwrap().windows(5).any(|w| w == b"fake-"));
+
+        // Running it again finds nothing new.
+        let again = pm(&vault, &["import", csv.to_str().unwrap(), "--yes"], &master);
+        assert!(text(&again.stdout).contains("Nothing new to import"), "{file}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn import_shows_the_question_and_does_nothing_unless_told_yes() {
+    let (dir, vault, csv) = vault_with_csv("import-ask", "chrome.csv");
+    let csv = csv.to_str().unwrap();
+
+    let out = pm(&vault, &["import", csv], &format!("{MASTER}\nn\n"));
+    assert!(text(&out.stdout).contains("Import 3 logins?"), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains("Nothing was imported."));
+    let listed = text(&pm(&vault, &["list"], &format!("{MASTER}\n")).stdout);
+    assert!(listed.contains("No passwords saved yet"));
+
+    let out = pm(&vault, &["import", csv], &format!("{MASTER}\ny\n"));
+    assert!(out.status.success() && text(&out.stdout).contains("Imported 3 logins."));
+
+    // With two already saved the question says what it will skip.
+    assert!(pm(&vault, &["remove", "bank.example.org"], &format!("{MASTER}\n")).status.success());
+    let out = pm(&vault, &["import", csv], &format!("{MASTER}\nn\n"));
+    assert!(text(&out.stdout).contains("Import 1 login, skip 2 duplicates?"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_refuses_other_files_before_asking_for_the_master_password() {
+    let dir = temp_folder("import-bad");
+    let vault = dir.join("test.vault");
+    assert!(pm(&vault, &["init"], &format!("{MASTER}\n")).status.success());
+    let before = std::fs::read(&vault).unwrap();
+
+    let notes = dir.join("notes.csv");
+    std::fs::write(&notes, "colour,size\nsecret-word,large\n").unwrap();
+    // No master password is sent: it must fail on the file, not wait for one.
+    let out = pm(&vault, &["import", notes.to_str().unwrap()], "");
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("doesn't look like"), "{err}");
+    assert!(!err.contains("secret-word"));
+
+    let missing = pm(&vault, &["import", dir.join("nope.csv").to_str().unwrap()], "");
+    assert!(!missing.status.success() && text(&missing.stderr).contains("couldn't read"));
+    assert_eq!(std::fs::read(&vault).unwrap(), before, "the vault must be untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_leaves_no_copy_of_the_csv_and_keeps_it_for_the_user_to_delete() {
+    let (dir, vault, csv) = vault_with_csv("import-files", "bitwarden.csv");
+    let before = std::fs::read(&csv).unwrap();
+    let out = pm(&vault, &["import", csv.to_str().unwrap(), "--yes"], &format!("{MASTER}\n"));
+    assert!(out.status.success());
+    assert_eq!(std::fs::read(&csv).unwrap(), before);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["bitwarden.csv", "test.vault"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

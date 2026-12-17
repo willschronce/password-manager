@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use password_manager::{
     DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault, browser,
     clipboard, connect_hardware_key, default_hardware_method, generate_password,
-    generate_password_with, health,
+    generate_password_with, health, import,
 };
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -95,6 +95,18 @@ enum Command {
         /// Print the password on screen instead of copying it.
         #[arg(long)]
         show: bool,
+    },
+    /// Bring in logins from a Chrome, Edge, Firefox or Bitwarden CSV export.
+    ///
+    /// The format is picked from the file's header row. Exact duplicates (same
+    /// site, username and password) are skipped. The CSV holds your passwords
+    /// unencrypted, so delete it once the import is done.
+    Import {
+        /// The exported CSV file.
+        csv: PathBuf,
+        /// Don't ask before importing.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Delete a saved login.
     Remove {
@@ -199,6 +211,7 @@ fn main() -> ExitCode {
         }
         Command::List => run_list(&cli.file, &mut input),
         Command::Get { name, show } => run_get(&cli.file, &mut input, name, *show),
+        Command::Import { csv, yes } => run_import(&cli.file, &mut input, csv, *yes),
         Command::Remove { name } => run_remove(&cli.file, &mut input, name),
         Command::Totp { name, set, remove } => run_totp(&cli.file, &mut input, name, *set, *remove),
         Command::Generate { length, no_digits, no_symbols } => {
@@ -418,6 +431,41 @@ fn run_list(path: &Path, input: &mut Input) -> AppResult<()> {
         }
     }
     vault.lock();
+    Ok(())
+}
+
+/// `pm-cli import`: add the logins from another manager's CSV export.
+fn run_import(path: &Path, input: &mut Input, csv: &Path, yes: bool) -> AppResult<()> {
+    // Read the export first, so a wrong file fails before the master password prompt.
+    let parsed = import::parse_file(csv)?;
+    println!("Reading a {} export.", parsed.format.label());
+    let mut vault = unlock(path, input)?;
+    let plan = import::plan(&vault, parsed);
+
+    if plan.new_logins() == 0 {
+        println!(
+            "Nothing new to import ({} duplicates, {} unusable rows).",
+            plan.duplicates, plan.unusable
+        );
+        vault.lock();
+        return Ok(());
+    }
+    if yes {
+        println!("{}", plan.question());
+    } else if !input.confirm(&format!("{} [y/N] ", plan.question()))? {
+        println!("Nothing was imported.");
+        vault.lock();
+        return Ok(());
+    }
+
+    let added = plan.apply(&mut vault);
+    vault.save_to_file(path)?;
+    vault.lock();
+    println!("Imported {added} login{}.", if added == 1 { "" } else { "s" });
+    println!(
+        "Now delete {}. It holds your passwords unencrypted, and anyone who finds it can read them.",
+        csv.display()
+    );
     Ok(())
 }
 
@@ -870,6 +918,15 @@ impl Input {
             return Ok(Zeroizing::new(trimmed.to_string()));
         }
         Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
+    }
+
+    /// Ask a yes or no question. Anything but "y" or "yes" means no.
+    fn confirm(&mut self, prompt: &str) -> AppResult<bool> {
+        print!("{prompt}");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line)?;
+        Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
     }
 
     /// Ask for a NEW password: check it's long enough, and (when a person is
