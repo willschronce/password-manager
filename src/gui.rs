@@ -316,6 +316,14 @@ struct MainScreen {
     sync_panel: bool,
     /// The sync pop-up's state (server address and where the last sync stands).
     sync: SyncView,
+    /// `Some` while the import pop-up is open.
+    import: Option<ImportView>,
+}
+
+/// The import pop-up: the question before importing, then a reminder after.
+enum ImportView {
+    Preview { file: String, plan: password_manager::import::ImportPlan },
+    Done { file: String, added: usize },
 }
 
 /// The sync pop-up's state: the server address being edited, and how the last
@@ -458,6 +466,12 @@ enum Action {
     SaveExtensionChrome,
     /// Write the extension files out for Firefox.
     SaveExtensionFirefox,
+    /// Pick a CSV export and show what importing it would do.
+    Import,
+    /// Add the previewed logins to the vault.
+    ConfirmImport,
+    /// Close the import pop-up.
+    CloseImport,
     /// Open the sync pop-up.
     ShowSyncPanel,
     /// Close the sync pop-up.
@@ -1101,6 +1115,15 @@ impl App {
                     {
                         actions.push(Action::ShowSyncPanel);
                     }
+                    if ui
+                        .button("Import")
+                        .on_hover_text(
+                            "Bring in logins from a Chrome, Edge, Firefox or Bitwarden CSV",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::Import);
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -1198,6 +1221,52 @@ impl App {
             });
             if modal.should_close() {
                 screen.confirm_delete = None;
+            }
+        }
+
+        // The import pop-up.
+        if let Some(view) = &screen.import {
+            let modal = egui::Modal::new(egui::Id::unique("import")).show(ui.ctx(), |ui| {
+                ui.set_width(380.0);
+                ui.heading("Import logins");
+                ui.add_space(6.0);
+                match view {
+                    ImportView::Preview { file, plan } => {
+                        ui.label(format!("{file}: a {} export.", plan.format.label()));
+                        ui.add_space(6.0);
+                        ui.strong(plan.question());
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Import").clicked() {
+                                actions.push(Action::ConfirmImport);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                actions.push(Action::CloseImport);
+                            }
+                        });
+                    }
+                    ImportView::Done { file, added } => {
+                        ui.label(format!(
+                            "Imported {added} login{}.",
+                            if *added == 1 { "" } else { "s" }
+                        ));
+                        ui.add_space(6.0);
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!(
+                                "Delete {file} now. It holds your passwords unencrypted, and \
+                                 anyone who finds it can read them."
+                            ),
+                        );
+                        ui.add_space(10.0);
+                        if ui.button("Close").clicked() {
+                            actions.push(Action::CloseImport);
+                        }
+                    }
+                }
+            });
+            if modal.should_close() {
+                actions.push(Action::CloseImport);
             }
         }
 
@@ -1591,6 +1660,46 @@ impl App {
                     }
                 }
             }
+            Action::Import => {
+                let Some(picked) = rfd::FileDialog::new()
+                    .set_title("Choose a password export")
+                    .add_filter("CSV", &["csv"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                let file =
+                    picked.file_name().map_or_else(String::new, |n| n.to_string_lossy().into());
+                match password_manager::import::parse_file(&picked) {
+                    Err(e) => screen.message = Some((format!("Couldn't import: {e}."), true)),
+                    Ok(parsed) => {
+                        let plan = password_manager::import::plan(vault, parsed);
+                        if plan.new_logins() == 0 {
+                            screen.message = Some((
+                                format!(
+                                    "Nothing new to import ({} duplicates, {} unusable rows).",
+                                    plan.duplicates, plan.unusable
+                                ),
+                                false,
+                            ));
+                        } else {
+                            screen.import = Some(ImportView::Preview { file, plan });
+                        }
+                    }
+                }
+            }
+            Action::ConfirmImport => {
+                if let Some(ImportView::Preview { file, plan }) = screen.import.take() {
+                    let added = plan.apply(vault);
+                    screen.selected = None;
+                    save(vault, &path, screen, &format!("Imported {added} logins."));
+                    if let Some(server) = self.connector.as_ref() {
+                        server.update_logins(Self::connector_records(vault));
+                    }
+                    screen.import = Some(ImportView::Done { file, added });
+                }
+            }
+            Action::CloseImport => screen.import = None,
             Action::ShowSyncPanel => {
                 // Prefill the address from what we last synced with, unless the
                 // user has already typed one.
