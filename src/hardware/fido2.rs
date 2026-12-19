@@ -1,30 +1,3 @@
-//! The FIDO2 hardware-key method (the key's "hmac-secret" feature).
-//!
-//! ## Why FIDO2
-//!
-//! This talks to a security key over USB using FIDO2, the modern standard that
-//! replaced the YubiKey's older challenge-response method. Unlike that older
-//! method, it needs no USB driver change (no Zadig) on Windows.
-//!
-//! ## How it protects the vault
-//!
-//! When you create a vault we ask the key to make a new credential with the
-//! "hmac-secret" extension turned on. The key keeps a secret for that
-//! credential that never leaves it, and hands us back a `credential_id`. That
-//! id is not secret; we store it in the vault file as the "handle".
-//!
-//! To unlock, we send the key the handle and a 32-byte salt (derived from the
-//! vault's own salt). The key computes `HMAC(its hidden secret, salt)` and
-//! returns 32 bytes. We feed those bytes into Argon2id alongside your master
-//! password. So opening the vault needs the file AND your password AND the
-//! physical key.
-//!
-//! ## Consistency
-//!
-//! We always talk to the key without a PIN or user verification (a touch is
-//! enough), both when enrolling and when unlocking. That matters because a key
-//! derives a different hmac-secret answer depending on whether it verified the
-//! user, so asking the same way every time keeps the answer stable.
 
 use ctap_hid_fido2::fidokey::get_assertion::get_assertion_params::{
     Extension as GetExtension, GetAssertionArgsBuilder,
@@ -39,27 +12,18 @@ use zeroize::Zeroizing;
 use super::{HardwareKey, HardwareMethod};
 use crate::error::VaultError;
 
-/// A made-up "relying party" id. FIDO2 credentials are scoped to one of these,
-/// so it must be the same every time or the key won't recognise its own
-/// credential. It never leaves this machine.
 const RP_ID: &str = "password-manager.local";
 
-/// The challenge sent with each request. The hmac-secret answer depends on the
-/// salt, not on this, so a fixed value is fine and keeps things deterministic.
 const CLIENT_CHALLENGE: [u8; 32] = [0u8; 32];
 
-/// A FIDO2 security key reached over USB.
 pub struct Fido2Key {}
 
 impl Fido2Key {
-    /// Prepare to use a FIDO2 key. The key is opened per operation, so there's
-    /// nothing to do here.
     pub fn find() -> Result<Fido2Key, VaultError> {
         Ok(Fido2Key {})
     }
 }
 
-/// Open the one plugged-in FIDO2 key, turning its errors into our own.
 fn open_device() -> Result<FidoKeyHid, VaultError> {
     let cfg = LibCfg::init();
     FidoKeyHidFactory::create(&cfg).map_err(|e| {
@@ -75,8 +39,6 @@ impl HardwareKey for Fido2Key {
         HardwareMethod::Fido2
     }
 
-    /// Make a new credential with hmac-secret enabled and return its
-    /// `credential_id` as the handle to store in the vault file.
     fn enroll(&self) -> Result<Vec<u8>, VaultError> {
         let device = open_device()?;
 
@@ -102,8 +64,6 @@ impl HardwareKey for Fido2Key {
         Ok(credential_id)
     }
 
-    /// Ask the key for `HMAC(secret, salt)`, where `salt` is derived from
-    /// `challenge` and `handle` is the credential id from `enroll`.
     fn respond(&self, handle: &[u8], challenge: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         if handle.is_empty() {
             return Err(VaultError::HardwareKey(

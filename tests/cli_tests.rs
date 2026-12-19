@@ -1,11 +1,3 @@
-//! Tests that run the real `pm` program, the same way you would by hand.
-//!
-//! Cargo builds `pm` before running these and tells us where it is through
-//! `CARGO_BIN_EXE_pm-cli`. Instead of typing passwords at a hidden prompt, the
-//! tests use the hidden `--password-stdin` option and send them in as lines.
-//!
-//! These use the real, heavy Argon2id settings, so each unlock takes about a
-//! second. That's why these tests are a little slower than the others.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,7 +6,6 @@ use std::time::{Duration, Instant};
 
 const MASTER: &str = "my test master password";
 
-/// A fresh, empty folder for one test, so tests don't trip over each other.
 fn temp_folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pm-cli-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -22,7 +13,6 @@ fn temp_folder(name: &str) -> PathBuf {
     dir
 }
 
-/// Run `pm` with these arguments, feed it `stdin_text`, and wait for it.
 fn pm(vault: &Path, args: &[&str], stdin_text: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pm-cli"))
         .arg("--vault")

@@ -1,38 +1,3 @@
-//! The local connector: how the browser extension asks the app for a login.
-//!
-//! The browser extension can't read your vault directly - it's just some
-//! JavaScript running in a web page. So the running app opens a tiny door for
-//! it: a small web server that listens **only on your own computer**
-//! (`127.0.0.1`, which never leaves the machine) and hands back the one login
-//! that matches the site you're on.
-//!
-//! Three things keep that door safe:
-//!
-//! 1. **It only listens on `127.0.0.1`.** Nothing on your network, and nobody
-//!    on the internet, can reach it - only programs on your own computer.
-//! 2. **A secret token.** The extension has to send a token that the app
-//!    generated. A random web page can't guess it, so it can't ask for your
-//!    logins even though it, too, runs on your computer. The token is checked
-//!    in constant time so timing can't leak it.
-//! 3. **Only the browser extension may ask.** Every request has to come from a
-//!    `chrome-extension://` (or `moz-extension://`) origin. A normal web page's
-//!    request carries its own web address as the origin, so it's turned away.
-//!
-//! On top of that, a login is only ever returned for an **exact** host match
-//! (so a look-alike domain like `github.com.evil.example` gets nothing), and
-//! the extension only asks when you click - it never fills silently.
-//!
-//! The master password never comes near this: the app unlocks the vault, copies
-//! the plain logins into a snapshot held here, and that snapshot is wiped the
-//! moment the vault locks. The extension only ever sees the single login it
-//! asked for.
-//!
-//! ## Shape of the code
-//!
-//! [`handle_request`] is a plain function: headers and a path in, a response
-//! out. It touches no network and no clock, so every rule above is checked by
-//! the unit tests at the bottom of this file. [`serve`] is the thin HTTP
-//! plumbing that feeds real requests into it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,21 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroize;
 
-/// The address the connector listens on. Loopback only, and a fixed port so the
-/// extension always knows where to find it.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8765";
-/// The base URL the extension talks to.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8765";
 
 // Host of a URL, and matching two hosts
 
-/// Pull the bare host out of whatever is in an entry's `url` field.
-///
-/// Copes with a full address (`https://user@github.com:443/login?x=1`), a bare
-/// host (`github.com`), a trailing dot, and an IPv6 address in brackets.
-/// Returns `None` when there's nothing usable (an empty `url`, say), which is
-/// what we want: an entry with no site never matches anything, so it's never
-/// offered to the browser.
 pub fn host_from_url(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -89,19 +44,11 @@ pub fn host_from_url(raw: &str) -> Option<String> {
     if host.is_empty() { None } else { Some(host) }
 }
 
-/// Normalise a host for comparison: lower-case, no trailing dot, and a leading
-/// `www.` dropped so `www.github.com` and `github.com` count as the same site.
 pub fn normalize_host(host: &str) -> String {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     h.strip_prefix("www.").unwrap_or(&h).to_string()
 }
 
-/// Does the site in an entry's `url` match the host the browser is on?
-///
-/// This is deliberately strict - an **exact** host match (give or take a
-/// leading `www.`). We do not match sub-domains or anything that merely
-/// contains the name, because that's exactly how look-alike phishing domains
-/// try to steal a fill.
 pub fn hosts_match(entry_url: &str, request_host: &str) -> bool {
     match (host_from_url(entry_url), host_from_url(request_host)) {
         (Some(a), Some(b)) => normalize_host(&a) == normalize_host(&b),
@@ -111,9 +58,6 @@ pub fn hosts_match(entry_url: &str, request_host: &str) -> bool {
 
 // The token
 
-/// Make a fresh random token (128 bits, as hex). The extension sends it back on
-/// every request so the app knows the request really came from the browser the
-/// user paired, not from a stray web page.
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
@@ -122,9 +66,6 @@ pub fn generate_token() -> String {
     token
 }
 
-/// Compare two byte strings without giving away, through how long the compare
-/// takes, how much of them matched. Length isn't secret (a random token has a
-/// known length), so a length mismatch returns early.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -136,8 +77,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Check the token the extension presented (the part after `Bearer `) against
-/// the one the app expects.
 pub fn token_matches(expected: &str, presented: Option<&str>) -> bool {
     match presented {
         Some(p) => constant_time_eq(expected.as_bytes(), p.as_bytes()),
@@ -145,28 +84,18 @@ pub fn token_matches(expected: &str, presented: Option<&str>) -> bool {
     }
 }
 
-/// The token kept next to the vault, in `<vault>.browser.json`.
-///
-/// It lives in a plain file on your own computer, like the sync notes next to
-/// it. That's fine: anyone who could read this file could already read the
-/// encrypted vault, and the token is only useful while the app is running and
-/// unlocked. The point of the token is to keep *other programs on the same
-/// computer* (a stray web page, say) from asking for your logins.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserConfig {
     pub token: String,
 }
 
 impl BrowserConfig {
-    /// Where the token file sits: the vault's path with `.browser.json` added.
     pub fn sidecar_path(vault_path: &Path) -> PathBuf {
         let mut name = vault_path.as_os_str().to_os_string();
         name.push(".browser.json");
         PathBuf::from(name)
     }
 
-    /// Load the token for this vault, making and saving a fresh one the first
-    /// time. A token file that's empty or unreadable is replaced.
     pub fn load_or_create(vault_path: &Path) -> std::io::Result<BrowserConfig> {
         let path = Self::sidecar_path(vault_path);
         if let Ok(bytes) = fs::read(&path)
@@ -180,7 +109,6 @@ impl BrowserConfig {
         Ok(config)
     }
 
-    /// Write the token back next to the vault.
     pub fn save(&self, vault_path: &Path) -> std::io::Result<()> {
         let path = Self::sidecar_path(vault_path);
         let text = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
@@ -188,16 +116,12 @@ impl BrowserConfig {
     }
 }
 
-/// Milliseconds since 1970, for the idle clock. Returns 0 if the clock is odd.
 pub fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 // Which callers are allowed
 
-/// Only the browser extension may call. Its requests carry a `chrome-extension://`
-/// or `moz-extension://` origin; a web page carries its own web address, so it's
-/// turned away even though it runs on the same computer.
 pub fn origin_allowed(origin: Option<&str>) -> bool {
     match origin {
         Some(o) => o.starts_with("chrome-extension://") || o.starts_with("moz-extension://"),
@@ -205,9 +129,6 @@ pub fn origin_allowed(origin: Option<&str>) -> bool {
     }
 }
 
-/// The `Host` header has to name this computer (`localhost`, `127.0.0.1` or
-/// `::1`). We only listen on loopback, so a request whose `Host` is some real
-/// domain is a sign of a DNS-rebinding trick and is refused.
 pub fn host_is_local(host_header: &str) -> bool {
     let h = host_header.trim();
     let host = if let Some(rest) = h.strip_prefix('[') {
@@ -224,8 +145,6 @@ pub fn host_is_local(host_header: &str) -> bool {
 
 // The logins the connector is willing to hand out
 
-/// One login the extension can ask for. Holds plain text while the vault is
-/// unlocked, exactly as the app itself does; it's wiped when the vault locks.
 #[derive(Clone)]
 pub struct LoginRecord {
     pub name: String,
@@ -243,8 +162,6 @@ impl Drop for LoginRecord {
     }
 }
 
-/// A snapshot of the logins to serve, plus whether the vault is unlocked. When
-/// the vault locks, [`LoginSnapshot::clear`] wipes it.
 #[derive(Default)]
 pub struct LoginSnapshot {
     pub unlocked: bool,
@@ -252,12 +169,10 @@ pub struct LoginSnapshot {
 }
 
 impl LoginSnapshot {
-    /// A locked snapshot: nothing to serve.
     pub fn locked() -> LoginSnapshot {
         LoginSnapshot { unlocked: false, records: Vec::new() }
     }
 
-    /// The logins whose site exactly matches `host`. Empty while locked.
     pub fn matches(&self, host: &str) -> Vec<&LoginRecord> {
         if !self.unlocked {
             return Vec::new();
@@ -265,20 +180,15 @@ impl LoginSnapshot {
         self.records.iter().filter(|r| hosts_match(&r.url, host)).collect()
     }
 
-    /// Wipe every stored login and mark the snapshot locked.
     pub fn clear(&mut self) {
         self.records.clear(); // each LoginRecord zeroes itself as it's dropped
         self.unlocked = false;
     }
 }
 
-/// Everything [`handle_request`] needs to answer one request.
 pub struct ConnectorState {
-    /// The secret the extension must send.
     pub token: String,
-    /// The logins to serve, and whether the vault is unlocked.
     pub logins: LoginSnapshot,
-    /// Reported in `/status` so the extension can show which app it reached.
     pub app_version: &'static str,
 }
 
@@ -294,19 +204,14 @@ impl ConnectorState {
 
 // The request and the response
 
-/// The parts of an incoming request the handler looks at.
 pub struct ConnectorRequest<'a> {
     pub method: &'a str,
-    /// The path and query, for example `/logins?host=github.com`.
     pub target: &'a str,
     pub host_header: Option<&'a str>,
     pub origin_header: Option<&'a str>,
     pub auth_header: Option<&'a str>,
 }
 
-/// What to send back. `allow_origin`, when set, is echoed in the
-/// `Access-Control-Allow-Origin` header so the extension is allowed to read the
-/// reply.
 pub struct ConnectorResponse {
     pub status: u16,
     pub content_type: &'static str,
@@ -323,7 +228,6 @@ fn json_response(
     ConnectorResponse { status, content_type: "application/json", body, allow_origin }
 }
 
-/// Split `/logins?host=x` into (`"/logins"`, `Some("host=x")`).
 fn split_target(target: &str) -> (&str, Option<&str>) {
     match target.split_once('?') {
         Some((path, query)) => (path, Some(query)),
@@ -331,7 +235,6 @@ fn split_target(target: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Find `name=value` in a query string and percent-decode the value.
 fn query_param(query: Option<&str>, name: &str) -> Option<String> {
     let query = query?;
     for pair in query.split('&') {
@@ -343,7 +246,6 @@ fn query_param(query: Option<&str>, name: &str) -> Option<String> {
     None
 }
 
-/// Turn `%2E` into `.` and `+` into a space. Enough for a host parameter.
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -374,13 +276,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Answer one request against the connector state. Pure: no network, no clock.
-///
-/// The checks run in order, cheapest and broadest first:
-/// 1. the `Host` header must be this computer (loopback),
-/// 2. the `Origin` must be the browser extension,
-/// 3. a `OPTIONS` pre-flight is answered on its own,
-/// 4. then the route decides what to return.
 pub fn handle_request(state: &ConnectorState, req: &ConnectorRequest) -> ConnectorResponse {
     // 1. Must be a loopback Host (guards against DNS-rebinding).
     if !req.host_header.map(host_is_local).unwrap_or(false) {
@@ -443,7 +338,6 @@ pub fn handle_request(state: &ConnectorState, req: &ConnectorRequest) -> Connect
 
 // The HTTP plumbing (thin; the logic above is what's tested)
 
-/// Read one header's value off a request, case-insensitively.
 fn header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
     request
         .headers()
@@ -452,10 +346,6 @@ fn header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().to_string())
 }
 
-/// Serve requests forever, feeding each into [`handle_request`]. The shared
-/// state lets the app update the logins (on unlock) and wipe them (on lock)
-/// while this loop runs. Each request stamps `activity` with the current time,
-/// so a caller can lock the vault after a quiet spell.
 pub fn serve(
     server: tiny_http::Server,
     state: Arc<Mutex<ConnectorState>>,
@@ -466,10 +356,6 @@ pub fn serve(
     }
 }
 
-/// Answer one real HTTP request: stamp the activity clock, run it through
-/// [`handle_request`], and write the reply with its headers. Shared by [`serve`]
-/// (the command-line `pm-cli connect`) and [`ConnectorServer`] (the desktop app), so
-/// both answer requests exactly the same way.
 fn respond_to(
     request: tiny_http::Request,
     state: &Arc<Mutex<ConnectorState>>,
@@ -510,13 +396,6 @@ fn respond_to(
     let _ = request.respond(response);
 }
 
-/// A running connector the desktop app can start and stop on its own, with no
-/// terminal. It owns a background thread that serves requests until [`stop`]
-/// (or until it's dropped), exactly like the command-line `pm-cli connect`, and
-/// with the same checks in [`handle_request`]. When it stops, the plain-text
-/// login snapshot is wiped at once.
-///
-/// [`stop`]: ConnectorServer::stop
 pub struct ConnectorServer {
     state: Arc<Mutex<ConnectorState>>,
     stop: Arc<AtomicBool>,
@@ -526,10 +405,6 @@ pub struct ConnectorServer {
 }
 
 impl ConnectorServer {
-    /// Start listening on `addr` (use [`DEFAULT_ADDR`]) with the given token,
-    /// serving the given logins as an unlocked snapshot. Returns an error if the
-    /// address can't be bound, for example because something is already on the
-    /// port (the command-line `pm-cli connect`, or another copy of the app).
     pub fn start(
         addr: &str,
         token: String,
@@ -572,25 +447,20 @@ impl ConnectorServer {
         Ok(ConnectorServer { state, stop, thread: Some(thread), url, token })
     }
 
-    /// The base URL the extension should talk to.
     pub fn url(&self) -> &str {
         &self.url
     }
 
-    /// The token the extension must present.
     pub fn token(&self) -> &str {
         &self.token
     }
 
-    /// Replace the served logins (call this after the vault changes, so the
-    /// extension always sees the current logins).
     pub fn update_logins(&self, records: Vec<LoginRecord>) {
         if let Ok(mut s) = self.state.lock() {
             s.logins = LoginSnapshot { unlocked: true, records };
         }
     }
 
-    /// Stop serving and wipe the login snapshot. Called automatically on drop.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {

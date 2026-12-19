@@ -1,11 +1,3 @@
-//! A tiny demo you can run to watch the vault work, start to finish.
-//!
-//!     cargo run --release --example demo
-//!
-//! It creates a vault with the real Argon2id settings, saves it to a temporary
-//! file, unlocks it again and prints how long the unlock took, which should be
-//! around half a second to a second on a typical PC. Without `--release` it
-//! still works, just more slowly.
 
 use std::time::Instant;
 

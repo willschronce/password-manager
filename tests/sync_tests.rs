@@ -1,8 +1,3 @@
-//! End-to-end sync tests: a real HTTP server (the same request handler the
-//! `pm-server` binary uses) with the real HTTP client talking to it.
-//!
-//! These prove the wire protocol actually works - the version header, the 409
-//! conflict, the token check - not just the logic in isolation.
 
 use std::path::PathBuf;
 use std::thread;
@@ -13,9 +8,6 @@ use password_manager::sync::{
 };
 use tiny_http::{Header, Response, Server};
 
-/// Start a real server in a background thread and return its base URL.
-///
-/// The thread serves forever; the test process tears it down when it exits.
 fn start_server(token: Option<String>) -> (String, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "pm-sync-it-{}-{:?}",

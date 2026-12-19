@@ -1,8 +1,3 @@
-//! Writes the app logo to `docs/logo.png`.
-//!
-//! Run it with `cargo run --example gen-logo`. The logo itself is drawn by
-//! `password_manager::logo`, the same code the app uses for its window and
-//! tray icons, so the PNG in the README always matches the real icon.
 
 fn main() {
     let size = 256;

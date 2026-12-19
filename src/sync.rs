@@ -1,29 +1,3 @@
-//! Sync: moving the encrypted vault file between your devices through a small
-//! server you run yourself.
-//!
-//! The one promise that makes this safe: **only the already-encrypted vault
-//! file ever travels or gets stored on the server.** The server never sees your
-//! master password, the vault key, or any entry. It is a dumb, locked box that
-//! holds some bytes and a version number. All the encryption happens on your
-//! own computer, in the rest of this library.
-//!
-//! ## How a sync decides what to do
-//!
-//! Each side keeps a version number. The server's version goes up by one every
-//! time a new file is accepted. Your computer remembers the version it last
-//! agreed on, and a fingerprint (a SHA-256 hash) of the file at that moment, so
-//! it can tell whether you've changed anything since.
-//!
-//! From those three facts - did the local file change, what version did we last
-//! agree on, and what version does the server have now - [`decide`] works out
-//! whether to do nothing, pull the server's copy down, push yours up, or stop
-//! because both sides changed (a conflict).
-//!
-//! ## Why whole-file, not merge
-//!
-//! The server can't read your entries, so it can't merge two edited copies. If
-//! both sides changed, sync refuses to guess: it backs up the copy that would
-//! be overwritten and asks you to choose which one wins.
 
 use std::fs;
 use std::io::Read;
@@ -33,26 +7,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The header the server uses to report the current version of the stored file.
 pub const VERSION_HEADER: &str = "X-Vault-Version";
-/// The header the client sends on a push: the version it started from.
 pub const BASE_VERSION_HEADER: &str = "X-Vault-Base-Version";
 
 // Errors
 
-/// Something that can go wrong while syncing.
 #[derive(Debug)]
 pub enum SyncError {
-    /// Couldn't reach the server at all (wrong address, server not running).
     Network(String),
-    /// The server answered, but with an error.
     Server(String),
-    /// A push was refused because the server moved on since our last sync.
-    /// Carries the version the server is now at.
     Conflict { server_version: u64 },
-    /// The server's answer wasn't shaped the way the protocol expects.
     Protocol(String),
-    /// Reading or writing a local file failed.
     Io(String),
 }
 
@@ -77,8 +42,6 @@ impl std::error::Error for SyncError {}
 
 // Fingerprinting the file
 
-/// A short, stable fingerprint (SHA-256, as lower-case hex) of some bytes.
-/// We use it to tell whether the local file changed since the last sync.
 pub fn fingerprint(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -87,34 +50,22 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 
 // The little file that remembers where we sync and what we last agreed on
 
-/// Notes kept next to the vault, in `<vault>.sync.json`.
-///
-/// None of this is secret: the server address, the last version we agreed on,
-/// and the fingerprint of the file at that moment. The access token is never
-/// stored here - it comes from the `PM_SYNC_TOKEN` environment variable or is
-/// typed in when needed.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncState {
-    /// Where the server lives, for example `http://127.0.0.1:8080`.
     pub url: String,
-    /// The version we and the server last agreed on (0 means "never synced").
     #[serde(default)]
     pub last_synced_version: u64,
-    /// The fingerprint of the vault file at that last sync (empty if never).
     #[serde(default)]
     pub last_synced_fingerprint: String,
 }
 
 impl SyncState {
-    /// Where the notes file sits for a given vault: the vault's path with
-    /// `.sync.json` added, for example `my-passwords.pmv.sync.json`.
     pub fn sidecar_path(vault_path: &Path) -> PathBuf {
         let mut name = vault_path.as_os_str().to_os_string();
         name.push(".sync.json");
         PathBuf::from(name)
     }
 
-    /// Load the notes for this vault, or `None` if we've never synced it.
     pub fn load(vault_path: &Path) -> Result<Option<SyncState>, SyncError> {
         let path = Self::sidecar_path(vault_path);
         match fs::read(&path) {
@@ -128,7 +79,6 @@ impl SyncState {
         }
     }
 
-    /// Write the notes back next to the vault.
     pub fn save(&self, vault_path: &Path) -> Result<(), SyncError> {
         let path = Self::sidecar_path(vault_path);
         let text = serde_json::to_vec_pretty(self)
@@ -139,24 +89,14 @@ impl SyncState {
 
 // Deciding what to do
 
-/// What a sync should do, worked out from what both sides know.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// Both sides already match; nothing to do.
     UpToDate,
-    /// The server has a newer copy and we haven't changed ours: take theirs.
     Pull { server_version: u64 },
-    /// We changed ours and the server hasn't moved: send ours up.
     Push,
-    /// Both sides changed since the last sync: the user has to choose.
     Conflict { server_version: u64 },
 }
 
-/// Work out what to do from the three facts a sync has to hand.
-///
-/// - `local_changed`: does the local file differ from the last sync?
-/// - `last_synced_version`: the version we last agreed on (0 if never).
-/// - `server_version`: `None` if the server holds nothing yet, else its version.
 pub fn decide(
     local_changed: bool,
     last_synced_version: u64,
@@ -179,25 +119,17 @@ pub fn decide(
 
 // Talking to the server
 
-/// Anything that can fetch and store the encrypted vault blob for us. The real
-/// one talks HTTP; tests use a fake in-memory one, so the sync logic can be
-/// checked without a network.
 pub trait VaultStore {
-    /// Fetch the current blob and version, or `None` if the server is empty.
     fn get(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError>;
-    /// Store `blob` if the server is still at `base_version`; return the new
-    /// version. If it has moved on, return [`SyncError::Conflict`].
     fn put(&self, base_version: u64, blob: &[u8]) -> Result<u64, SyncError>;
 }
 
-/// The real client: talks to a `pm-server` over HTTP.
 pub struct HttpStore {
     base_url: String,
     token: Option<String>,
 }
 
 impl HttpStore {
-    /// `url` is the server's address; `token` is the optional access token.
     pub fn new(url: &str, token: Option<String>) -> HttpStore {
         HttpStore { base_url: url.trim_end_matches('/').to_string(), token }
     }
@@ -206,7 +138,6 @@ impl HttpStore {
         format!("{}/vault", self.base_url)
     }
 
-    /// Add the `Authorization` header if we have a token.
     fn auth(&self, req: ureq::Request) -> ureq::Request {
         match &self.token {
             Some(t) => req.set("Authorization", &format!("Bearer {t}")),
@@ -215,7 +146,6 @@ impl HttpStore {
     }
 }
 
-/// Read the version header off a response, or complain if it's missing/bad.
 fn parse_version(header: Option<&str>) -> Result<u64, SyncError> {
     header
         .ok_or_else(|| SyncError::Protocol(format!("no {VERSION_HEADER} header")))?
@@ -262,7 +192,6 @@ impl VaultStore for HttpStore {
 
 // The server's side: storing the blob and its version on disk
 
-/// Where `pm-server` keeps the encrypted blob and its version, in a folder.
 pub struct ServerStorage {
     dir: PathBuf,
 }
@@ -280,7 +209,6 @@ impl ServerStorage {
         self.dir.join("vault.version")
     }
 
-    /// The current blob and version, or `None` if nothing's stored yet.
     pub fn read(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError> {
         let blob = match fs::read(self.blob_path()) {
             Ok(b) => b,
@@ -302,9 +230,6 @@ impl ServerStorage {
         }
     }
 
-    /// Store `blob` only if the server is still at `base_version`, then bump the
-    /// version by one and return it. If the stored version has moved past
-    /// `base_version`, refuse with [`SyncError::Conflict`] and change nothing.
     pub fn write(&self, base_version: u64, blob: &[u8]) -> Result<u64, SyncError> {
         fs::create_dir_all(&self.dir).map_err(|e| SyncError::Io(e.to_string()))?;
         let current = self.current_version()?;
@@ -321,11 +246,8 @@ impl ServerStorage {
 
 // The request handler, shared by the server binary and the tests
 
-/// A plain description of what to send back, so the HTTP plumbing in the
-/// server binary stays thin and this part can be tested on its own.
 pub struct ServerResponse {
     pub status: u16,
-    /// Goes into the `X-Vault-Version` header when present.
     pub version: Option<u64>,
     pub body: Vec<u8>,
 }
@@ -336,8 +258,6 @@ impl ServerResponse {
     }
 }
 
-/// Handle one request against the storage. `expected_token` is `None` when the
-/// server runs without a token (fine on your own machine).
 pub fn handle(
     storage: &ServerStorage,
     expected_token: Option<&str>,
@@ -390,34 +310,21 @@ pub fn handle(
 
 // Putting it together: one sync
 
-/// How to resolve things when both sides changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Force {
-    /// Decide automatically; stop on a conflict.
     Auto,
-    /// Our local copy wins (upload it, overwriting the server's).
     Push,
-    /// The server's copy wins (download it, overwriting ours).
     Pull,
 }
 
-/// What a sync actually did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncOutcome {
-    /// Already in step; nothing moved.
     UpToDate,
-    /// Took the server's copy. `backed_up` is the saved old local file, if any.
     Pulled { version: u64, backed_up: Option<PathBuf> },
-    /// Sent our copy up.
     Pushed { version: u64 },
-    /// Both sides changed and `Force::Auto` was used: nothing moved, the user
-    /// must choose `--push` or `--pull`.
     Conflict { server_version: u64 },
 }
 
-/// Run one sync for the vault at `vault_path`, updating `state` in place.
-///
-/// Reads and writes only the encrypted file; never needs the master password.
 pub fn sync(
     store: &dyn VaultStore,
     vault_path: &Path,
@@ -495,13 +402,10 @@ pub fn sync(
     }
 }
 
-/// Overwrite the vault file with new bytes.
 fn write_local(vault_path: &Path, blob: &[u8]) -> Result<(), SyncError> {
     fs::write(vault_path, blob).map_err(|e| SyncError::Io(e.to_string()))
 }
 
-/// Save a copy of `bytes` next to the vault, named with the time, and return
-/// where it went. Used so a conflict never throws anything away.
 fn backup_local(vault_path: &Path, bytes: &[u8]) -> Result<PathBuf, SyncError> {
     let stamp =
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
@@ -583,8 +487,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// A pretend server that keeps the blob in memory, so the sync logic can be
-    /// tested without a network.
     struct FakeStore {
         inner: RefCell<Option<(Vec<u8>, u64)>>,
     }

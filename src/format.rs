@@ -1,60 +1,18 @@
-//! The vault file format: exactly which bytes go where.
-//!
-//! A file is just a long row of bytes (numbers from 0 to 255). To read it back
-//! correctly, we have to agree on a fixed layout. Ours looks like this:
-//!
-//! ```text
-//!  byte   size  what it is
-//!  ----   ----  -------------------------------------------------------
-//!    0      4   magic bytes "PWVT"  (says "this is a vault file")
-//!    4      2   format version      (so future versions can upgrade it)
-//!    6      2   flags               (on/off switches, e.g. "needs a hardware key")
-//!    8     12   Argon2id settings   (algorithm, memory, iterations, lanes)
-//!   20     16   salt                (random; makes each vault's key unique)
-//!   36     24   wrap nonce          (random number used once, for the key wrap)
-//!   60     48   wrapped vault key   (32-byte key + 16-byte tag, encrypted)
-//!  108     24   data nonce          (fresh random number on every save)
-//!  132      2   handle length       (how many handle bytes follow; 0 if none)
-//!  134    ...   hardware-key handle  (a FIDO2 credential id, or nothing)
-//!   ...    ...   encrypted entries   (the rest of the file, ending in a 16-byte tag)
-//! ```
-//!
-//! Everything before the encrypted entries is the "header". None of it is
-//! secret: the salt, nonces and handle are all allowed to be public. What
-//! matters is that nobody can *change* them without being caught, and the
-//! encryption takes care of that (see vault.rs).
-//!
-//! Numbers are stored "little-endian", meaning the smallest byte comes first.
-//! It doesn't matter which order we pick, as long as reading and writing agree.
-//!
-//! Version 2 files (made before the handle field existed) are still read: they
-//! simply have no handle. New files are always written as version 3.
 
 use crate::error::VaultError;
 
-/// The four letters every vault file starts with.
 pub const MAGIC: &[u8; 4] = b"PWVT";
 
-/// The current format version. Version 3 added the hardware-key handle, so a
-/// vault can record a FIDO2 credential id. Version 2 (no handle) is still read.
 pub const FORMAT_VERSION: u16 = 3;
 const VERSION_2: u16 = 2;
 
-/// Flag bit: this vault needs a hardware key (like a YubiKey) as well as the
-/// master password. Flags are single bits, so up to 16 can share the field.
 pub const FLAG_HARDWARE_KEY: u16 = 0b0000_0000_0000_0001;
 
-/// Flag bit: the hardware key uses the FIDO2 method. When this is off but
-/// `FLAG_HARDWARE_KEY` is on, the older challenge-response method is used.
 pub const FLAG_FIDO2: u16 = 0b0000_0000_0000_0010;
 
-/// All the flag bits a version 3 file may use.
 const KNOWN_FLAGS_V3: u16 = FLAG_HARDWARE_KEY | FLAG_FIDO2;
-/// Version 2 never knew about FIDO2, so only the hardware-key bit is allowed.
 const KNOWN_FLAGS_V2: u16 = FLAG_HARDWARE_KEY;
 
-/// A code for "the key derivation is Argon2id". Storing it leaves room to
-/// switch algorithms in a future version.
 const ALGORITHM_ARGON2ID: u16 = 1;
 
 // Sizes of each field, in bytes. Giving them names avoids "magic numbers"
@@ -76,18 +34,11 @@ const WRAPPED_KEY_AT: usize = WRAP_NONCE_AT + NONCE_LEN; // 60
 const DATA_NONCE_AT: usize = WRAPPED_KEY_AT + WRAPPED_KEY_LEN; // 108
 const HANDLE_LEN_AT: usize = DATA_NONCE_AT + NONCE_LEN; // 132
 
-/// Length of a version 2 header (no handle field): bytes 0 to 131.
 const V2_HEADER_LEN: usize = HANDLE_LEN_AT; // 132
-/// Length of a version 3 header up to and including the handle-length field,
-/// before the handle bytes themselves: bytes 0 to 133.
 const V3_FIXED_LEN: usize = HANDLE_LEN_AT + 2; // 134
 
-/// A handle is a FIDO2 credential id, which the spec caps well under this. The
-/// limit stops a corrupt file from asking us to read a huge amount.
 const MAX_HANDLE_LEN: usize = 1024;
 
-/// The part of the header that the key wrap is tied to: magic, version, flags,
-/// settings and salt (bytes 0 to 35). See `Vault::create` for why.
 pub const KEY_WRAP_AAD_LEN: usize = WRAP_NONCE_AT; // 36
 
 // Safety limits for settings read from a file. A file is untrusted input: if
@@ -97,46 +48,22 @@ const MAX_MEMORY_KIB: u32 = 2 * 1024 * 1024; // 2 GiB
 const MAX_ITERATIONS: u32 = 20;
 const MAX_PARALLELISM: u32 = 16;
 
-/// Settings for Argon2id, the function that turns a master password into a key.
-///
-/// Bigger numbers make each password guess slower and more memory-hungry,
-/// which is exactly what we want against someone trying millions of guesses.
-/// They're stored in the file header so you can raise them later.
-///
-/// `#[derive(...)]` asks Rust to write some standard code for us:
-/// `Debug` (print it), `Clone`/`Copy` (duplicate it freely, it's tiny),
-/// and `PartialEq`/`Eq` (compare two of them with `==`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
-    /// How much memory each unlock uses, in KiB (1024 KiB = 1 MiB).
     pub memory_kib: u32,
-    /// How many passes Argon2id makes over that memory.
     pub iterations: u32,
-    /// How many lanes it can run in parallel (roughly, CPU cores used).
     pub parallelism: u32,
 }
 
 impl KdfParams {
-    /// Settings for real vaults: 256 MiB of memory, 3 passes, 4 lanes.
-    ///
-    /// OWASP's published minimum is 19 MiB / 2 passes / 1 lane, but that is
-    /// sized for servers checking thousands of logins. A vault unlocks once
-    /// per session, so it can afford far more. This is a suggested starting
-    /// point: later we'll time it and tune it to take about half a second to
-    /// one second on your PC.
     pub fn recommended() -> Self {
         KdfParams { memory_kib: 256 * 1024, iterations: 3, parallelism: 4 }
     }
 
-    /// Light settings (8 MiB, 1 pass, 1 lane) so the tests run quickly.
-    ///
-    /// NEVER use these for a real vault: they make password guessing far too
-    /// cheap. They exist only so `cargo test` finishes in a moment.
     pub fn fast_for_tests() -> Self {
         KdfParams { memory_kib: 8 * 1024, iterations: 1, parallelism: 1 }
     }
 
-    /// Check the settings are within our safety limits.
     pub fn validate(&self) -> Result<(), VaultError> {
         let ok = self.memory_kib >= 8 * self.parallelism // Argon2's own minimum
             && self.memory_kib <= MAX_MEMORY_KIB
@@ -146,27 +73,18 @@ impl KdfParams {
     }
 }
 
-/// The header of a vault file, split into its named parts.
-///
-/// Fixed-size arrays like `[u8; 16]` mean "exactly 16 bytes", so the type
-/// itself guarantees each field is the right length.
 #[derive(Debug, Clone)]
 pub struct Header {
-    /// On/off switches. See `FLAG_HARDWARE_KEY` and `FLAG_FIDO2`.
     pub flags: u16,
     pub kdf: KdfParams,
     pub salt: [u8; SALT_LEN],
     pub wrap_nonce: [u8; NONCE_LEN],
     pub wrapped_key: [u8; WRAPPED_KEY_LEN],
     pub data_nonce: [u8; NONCE_LEN],
-    /// The hardware-key handle (a FIDO2 credential id), or empty if the vault
-    /// uses no hardware key or the older challenge-response method.
     pub handle: Vec<u8>,
 }
 
 impl Header {
-    /// Lay the header out as bytes, in exactly the order shown at the top of
-    /// this file. Always written as the current version (3).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![0u8; V3_FIXED_LEN + self.handle.len()];
         out[..VERSION_AT].copy_from_slice(MAGIC);
@@ -192,15 +110,6 @@ impl Header {
         out
     }
 
-    /// Read a whole vault file and split it into the header and the encrypted
-    /// entries that follow it.
-    ///
-    /// This only checks the *shape* of the file. Whether the password is right
-    /// and whether anything was edited is checked later, during decryption.
-    ///
-    /// The `&[u8]` we hand back isn't a copy: it's a view into the same `file`
-    /// we were given, starting where the header ends. Rust checks for us that
-    /// the view can't outlive the file it points into.
     pub fn parse(file: &[u8]) -> Result<(Header, &[u8]), VaultError> {
         // Too short to even hold the magic bytes, version and flags?
         if file.len() < KDF_AT {
@@ -283,8 +192,6 @@ impl Header {
 mod tests {
     use super::*;
 
-    /// Build a header with fixed, recognisable bytes, so we can check each
-    /// field survives a round trip.
     fn sample_header(flags: u16, handle: Vec<u8>) -> Header {
         Header {
             flags,
@@ -297,8 +204,6 @@ mod tests {
         }
     }
 
-    /// A header followed by some bytes standing in for the encrypted entries
-    /// (parse only checks there are at least a tag's worth).
     fn file_with_entries(header: &Header, entries: &[u8]) -> Vec<u8> {
         let mut file = header.to_bytes();
         file.extend_from_slice(entries);
@@ -329,8 +234,6 @@ mod tests {
         assert_eq!(parsed.flags, 0);
     }
 
-    /// An old version 2 file (no handle field) must still open. We hand-build
-    /// one, since this version of the code only ever writes version 3.
     #[test]
     fn version_2_files_still_parse() {
         // Start from a version 3 layout with no handle, then rewrite it as a

@@ -1,14 +1,3 @@
-//! Two-factor codes (TOTP): the 6-digit numbers that apps like Google
-//! Authenticator show and that rotate every 30 seconds.
-//!
-//! This follows the published standards so the codes match what websites
-//! expect: RFC 4226 for the one-time-password maths and RFC 6238 for making it
-//! time-based. The algorithm is HMAC-SHA1 over a counter, with "dynamic
-//! truncation" picking 6 digits out of the result.
-//!
-//! A website gives you the shared secret either as a short block of letters and
-//! numbers (base32) or inside an `otpauth://` link (for example, behind a QR
-//! code). [`decode_secret`] accepts either and hands back the raw key bytes.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,17 +6,13 @@ use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use zeroize::Zeroizing;
 
-/// How long each code is valid, in seconds (the standard value every site uses).
 const STEP_SECONDS: u64 = 30;
-/// How many digits each code has (also the standard).
 const DIGITS: u32 = 6;
 
 type HmacSha1 = Hmac<Sha1>;
 
-/// Something went wrong reading the two-factor secret.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TotpError {
-    /// The text wasn't a valid base32 secret or `otpauth://` link.
     BadSecret,
 }
 
@@ -45,11 +30,6 @@ impl fmt::Display for TotpError {
 
 impl std::error::Error for TotpError {}
 
-/// Turn whatever the user pasted into the raw secret key.
-///
-/// Accepts a plain base32 key (with or without spaces and padding) or a full
-/// `otpauth://totp/...?secret=...` link. The bytes are wrapped in `Zeroizing`
-/// so they're wiped from memory when dropped.
 pub fn decode_secret(input: &str) -> Result<Zeroizing<Vec<u8>>, TotpError> {
     let raw = secret_field(input);
     // Websites often print the key in spaced groups ("abcd efgh ..."); strip
@@ -71,8 +51,6 @@ pub fn decode_secret(input: &str) -> Result<Zeroizing<Vec<u8>>, TotpError> {
     Ok(Zeroizing::new(bytes))
 }
 
-/// If the input is an `otpauth://` link, pull out its `secret=` value;
-/// otherwise return the input unchanged.
 fn secret_field(input: &str) -> &str {
     let trimmed = input.trim();
     if !trimmed.to_ascii_lowercase().starts_with("otpauth://") {
@@ -89,28 +67,19 @@ fn secret_field(input: &str) -> &str {
     trimmed
 }
 
-/// The current 6-digit code for a secret, right now.
-///
-/// Returns the code and how many seconds until it changes, so the app can show
-/// a countdown.
 pub fn current_code(secret: &[u8]) -> (String, u64) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     (code_at(secret, now), seconds_remaining(now))
 }
 
-/// The 6-digit code for a secret at a specific Unix time (seconds since 1970).
-/// Splitting the time out like this is what lets the tests check known values.
 pub fn code_at(secret: &[u8], unix_time: u64) -> String {
     hotp(secret, unix_time / STEP_SECONDS)
 }
 
-/// How many seconds are left before the current code rolls over.
 pub fn seconds_remaining(unix_time: u64) -> u64 {
     STEP_SECONDS - (unix_time % STEP_SECONDS)
 }
 
-/// The core HOTP calculation (RFC 4226): HMAC-SHA1 of the counter, then pick
-/// 6 digits out of the result using dynamic truncation.
 fn hotp(secret: &[u8], counter: u64) -> String {
     let mut mac = HmacSha1::new_from_slice(secret).expect("HMAC-SHA1 accepts any key length");
     mac.update(&counter.to_be_bytes());

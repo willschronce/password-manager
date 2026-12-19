@@ -1,8 +1,3 @@
-//! `pm`: the desktop app. It shares the library in `lib.rs` with the command
-//! line, so encryption, the vault file and auto-lock are identical; this file
-//! only draws the window and handles input. The UI is built with egui in
-//! immediate mode: the `ui` method re-describes the whole window each frame and
-//! reports clicks inline.
 
 // Release builds on Windows hide the console window; debug builds keep it so
 // errors are visible.
@@ -23,31 +18,21 @@ use password_manager::{
     default_hardware_method, generate_password_with, health,
 };
 
-/// The shortest master password we accept (same rule as the command line).
 const MIN_MASTER_LENGTH: usize = 12;
 
-/// What a hidden password looks like on screen.
 const HIDDEN: &str = "••••••••••••";
 
-/// How wide the username and password values are on the details page.
 const VALUE_WIDTH: f32 = 240.0;
 
-/// The browser extension, embedded at build time so the app ships as a single
-/// exe. The "Browser extension" pop-up writes these files back out as a
-/// ready-to-load folder.
 static EXTENSION_FILES: Dir = include_dir!("$CARGO_MANIFEST_DIR/extension");
 
-/// Which browser a saved extension folder is for.
 #[derive(Clone, Copy)]
 enum ExtensionFlavor {
-    /// Chrome, Edge and other Chromium browsers.
     Chromium,
-    /// Firefox.
     Firefox,
 }
 
 impl ExtensionFlavor {
-    /// The folder name written to disk.
     fn folder(self) -> &'static str {
         match self {
             ExtensionFlavor::Chromium => "pm-extension-chrome",
@@ -56,10 +41,6 @@ impl ExtensionFlavor {
     }
 }
 
-/// Write the embedded extension into `<parent>/<folder>` as a fresh,
-/// ready-to-load folder, and return its full path. For Firefox the Firefox
-/// manifest is written as `manifest.json`; for Chromium the Firefox manifest is
-/// left out. The source README is skipped, so the loaded folder stays clean.
 fn save_extension(parent: &std::path::Path, flavor: ExtensionFlavor) -> std::io::Result<PathBuf> {
     let dest = parent.join(flavor.folder());
     if dest.exists() {
@@ -89,7 +70,6 @@ fn save_extension(parent: &std::path::Path, flavor: ExtensionFlavor) -> std::io:
     Ok(dest)
 }
 
-/// Every embedded file, walking subfolders (like `icons/`).
 fn embedded_files<'a>(dir: &'a Dir<'a>) -> Vec<&'a include_dir::File<'a>> {
     let mut files: Vec<&include_dir::File> = dir.files().collect();
     for sub in dir.dirs() {
@@ -98,8 +78,6 @@ fn embedded_files<'a>(dir: &'a Dir<'a>) -> Vec<&'a include_dir::File<'a>> {
     files
 }
 
-/// Where to write the extension: next to pm.exe, falling back to the
-/// current folder.
 fn extension_save_parent() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -125,18 +103,12 @@ mod tray {
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
 
-    /// What the tray is telling us to do this frame.
     pub enum Action {
-        /// Nothing happened.
         None,
-        /// Open the window (tray icon clicked, or "Show" in the menu).
         Show,
-        /// Quit the whole app ("Quit" in the menu).
         Quit,
     }
 
-    /// Holds the live tray icon and the ids of its two menu entries, so we can
-    /// tell which one was clicked. Dropping this removes the icon from the tray.
     pub struct Tray {
         _icon: TrayIcon,
         show_id: MenuId,
@@ -144,13 +116,6 @@ mod tray {
     }
 
     impl Tray {
-        /// Create the tray icon and its menu. Returns `None` if the system
-        /// won't give us a tray icon, in which case the app just shows its
-        /// window normally.
-        ///
-        /// Must be called on the thread that runs the window's event loop
-        /// (which is where eframe calls us from), because Windows delivers
-        /// tray messages to that thread.
         pub fn new() -> Option<Tray> {
             let show = MenuItem::new("Show Password Manager", true, None);
             let quit = MenuItem::new("Quit", true, None);
@@ -174,7 +139,6 @@ mod tray {
             Some(Tray { _icon: icon, show_id, quit_id })
         }
 
-        /// Check for a tray click or menu choice since last frame.
         pub fn poll(&self) -> Action {
             // Menu choices first (Show / Quit).
             while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -200,8 +164,6 @@ mod tray {
         }
     }
 
-    /// The tray icon: the app's logo (a green circle with a white "pm"),
-    /// drawn in code so the app stays a single .exe with no image file.
     fn logo_icon() -> Icon {
         const SIZE: u32 = 32;
         // from_rgba only fails if the pixel count doesn't match the size,
@@ -244,187 +206,113 @@ fn main() -> eframe::Result {
 // The app's state: everything the window needs to remember between redraws.
 
 struct App {
-    /// The vault file's path, as typed in the box on the lock screen.
     vault_path: String,
-    /// `Some` while unlocked. The session locks itself after 5 idle minutes.
     session: Option<Session>,
-    /// What the lock screen remembers (the password boxes and any error).
     lock_screen: LockScreen,
-    /// What the main screen remembers (search box, selection, editor...).
     main_screen: MainScreen,
-    /// Unlocking takes about half a second on purpose (that's Argon2 making
-    /// guesses expensive). It runs on a helper thread so the window doesn't
-    /// freeze, and the result comes back through this.
     working: Option<Working>,
-    /// A password we copied, waiting to be cleared off the clipboard.
     copied: Option<Copied>,
-    /// The browser-extension connector, while it's running. It serves the
-    /// current logins to the local extension over `127.0.0.1` and is wiped and
-    /// stopped the moment the vault locks or the app closes.
     connector: Option<browser::ConnectorServer>,
-    /// The system-tray icon (Windows only). `None` if the tray wasn't
-    /// available, in which case we just show the window.
     #[cfg(windows)]
     tray: Option<tray::Tray>,
-    /// Whether the window is currently shown (Windows only). It starts hidden
-    /// in the tray.
     #[cfg(windows)]
     visible: bool,
-    /// Set when the user chose Quit, so the next close actually exits instead
-    /// of hiding back to the tray (Windows only).
     #[cfg(windows)]
     quitting: bool,
-    /// `true` while the window is the compact flyout above the tray rather than
-    /// the full app (Windows only).
     #[cfg(windows)]
     compact: bool,
 }
 
 #[derive(Default)]
 struct LockScreen {
-    /// `Zeroizing` wipes these from memory when they're replaced or dropped.
     master: Zeroizing<String>,
     confirm: Zeroizing<String>,
     use_hardware_key: bool,
     error: Option<String>,
-    /// A calm note such as "Locked after 5 minutes idle."
     notice: Option<String>,
-    /// Put the typing cursor in the password box on the next redraw (when
-    /// the screen first shows, and after a wrong password).
     focus_password: bool,
 }
 
 #[derive(Default)]
 struct MainScreen {
     search: String,
-    /// The name of the login shown on the right.
     selected: Option<String>,
     show_password: bool,
-    /// `Some` while adding or editing a login.
     editor: Option<Editor>,
-    /// `Some(name)` while asking "Delete this login?".
     confirm_delete: Option<String>,
-    /// A one-line message at the bottom, like "Saved." `true` = it's an error.
     message: Option<(String, bool)>,
-    /// The last save failed, so the file on disk is behind what you see.
     unsaved: bool,
-    /// `Some` while the password health dashboard is showing.
     health: Option<HealthView>,
-    /// `true` while the browser-extension pop-up is open.
     connector_panel: bool,
-    /// `true` while the sync pop-up is open.
     sync_panel: bool,
-    /// The sync pop-up's state (server address and where the last sync stands).
     sync: SyncView,
 }
 
-/// The sync pop-up's state: the server address being edited, and how the last
-/// sync went.
 #[derive(Default)]
 struct SyncView {
-    /// The server address, prefilled from what we last synced with.
     server: String,
-    /// Where the sync stands.
     status: SyncStatus,
 }
 
-/// How a sync is going. Syncing talks to the network, so it runs on a helper
-/// thread and the result comes back through the channel.
 #[derive(Default)]
 enum SyncStatus {
-    /// Nothing happening.
     #[default]
     Idle,
-    /// Running on a helper thread; the result arrives through here.
     Running(mpsc::Receiver<SyncReply>),
-    /// Finished with a plain one-line result to show.
     Done(String),
-    /// Both sides changed since the last sync, so the user must pick which to
-    /// keep. Nothing was moved.
     Conflict,
-    /// The sync failed; here's why, in plain words.
     Failed(String),
 }
 
-/// What a background sync came back with.
 enum SyncReply {
-    /// A success line to show. `relock` is true when the local vault was
-    /// replaced by the server's copy, so the open session is now stale.
     Done { line: String, relock: bool },
-    /// Both sides changed; the user must choose which copy to keep.
     Conflict,
-    /// Something went wrong, described plainly.
     Failed(String),
 }
 
-/// The password health dashboard's state: the checked results, and how the
-/// optional breach check is going.
 #[derive(Default)]
 struct HealthView {
-    /// One row per login, with its strength and whether it's reused or old.
     report: Vec<health::EntryHealth>,
-    /// Where the (optional) breach check stands.
     breach: BreachStatus,
 }
 
-/// How the breach check is going. It's off until the user asks, and runs on a
-/// helper thread so the window doesn't freeze while it talks to the network.
 #[derive(Default)]
 enum BreachStatus {
-    /// Not started.
     #[default]
     Idle,
-    /// Running on a helper thread; the result comes back through here as a list
-    /// of (login name, times seen in breaches).
     Running(mpsc::Receiver<Result<Vec<(String, u64)>, String>>),
-    /// Finished. `checked` is how many logins got an answer, `breached` how many
-    /// of those turned up in a breach, and `unchecked` how many couldn't be
-    /// reached.
     Done { checked: usize, breached: usize, unchecked: usize },
-    /// The whole check failed (offline, service down); here's why.
     Failed(String),
 }
 
-/// The add/edit form.
 struct Editor {
-    /// `None` when adding a new login, `Some(old name)` when editing one.
     original_name: Option<String>,
-    /// The fields being typed. `Entry` wipes itself from memory when dropped.
     entry: Entry,
     show_password: bool,
     generate_length: usize,
-    /// Generator options: whether to include digits and symbols.
     gen_digits: bool,
     gen_symbols: bool,
     error: Option<String>,
-    /// Put the typing cursor in the Name box when the form first opens.
     focus_name: bool,
 }
 
-/// Unlocking or creating, running on a helper thread.
 struct Working {
     result: mpsc::Receiver<Result<Vault, String>>,
     message: &'static str,
 }
 
-/// A password on the clipboard, and when to clear it.
 struct Copied {
     clipboard: arboard::Clipboard,
     secret: Zeroizing<String>,
     clear_at: Instant,
 }
 
-/// Whenever a `Copied` is thrown away (time's up, you locked the vault, or
-/// you closed the app), clear the clipboard if it still holds our password.
 impl Drop for Copied {
     fn drop(&mut self) {
         clipboard::clear_if_still(&mut self.clipboard, &self.secret);
     }
 }
 
-/// Things you can do on the main screen. The drawing code only records what
-/// was clicked; the changes happen afterwards, in `apply`. That keeps the
-/// drawing code simple and avoids changing the list while we're drawing it.
 enum Action {
     Lock,
     Select(String),
@@ -438,46 +326,28 @@ enum Action {
     SaveEditor,
     CancelEditor,
     SaveAgain,
-    /// Open (or rebuild) the password health dashboard.
     ShowHealth,
-    /// Close the dashboard and go back to the normal view.
     HideHealth,
-    /// Start the opt-in breach check on the dashboard.
     CheckBreaches,
-    /// Open the browser-extension pop-up.
     ShowConnectorPanel,
-    /// Close the browser-extension pop-up.
     HideConnectorPanel,
-    /// Start the local connector so the extension can fill logins.
     StartConnector,
-    /// Stop the local connector.
     StopConnector,
-    /// Copy the browser-extension token.
     CopyConnectorToken,
-    /// Write the extension files out for Chrome or Edge.
     SaveExtensionChrome,
-    /// Write the extension files out for Firefox.
     SaveExtensionFirefox,
-    /// Open the sync pop-up.
     ShowSyncPanel,
-    /// Close the sync pop-up.
     HideSyncPanel,
-    /// Sync now, deciding automatically and stopping on a conflict.
     SyncNow,
-    /// Resolve a conflict by keeping the local copy (upload it).
     SyncKeepMine,
-    /// Resolve a conflict by keeping the server's copy (download it).
     SyncKeepServer,
 }
 
-/// The flyout's size, and the full app's size (both in points).
 #[cfg(windows)]
 const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
 #[cfg(windows)]
 const FULL_SIZE: [f32; 2] = [860.0, 560.0];
 
-/// Where the flyout sits: bottom-right of the monitor, clear of the taskbar,
-/// with a small margin. Pure, so it can be tested without a window.
 #[cfg(windows)]
 fn flyout_position(monitor: egui::Vec2, window: egui::Vec2) -> egui::Pos2 {
     const EDGE: f32 = 12.0; // gap from the screen edge
@@ -512,8 +382,6 @@ impl App {
         PathBuf::from(self.vault_path.trim())
     }
 
-    /// Lock now: wipe the vault from memory, close the editor (which wipes
-    /// what was typed in it) and clear the clipboard.
     fn lock(&mut self, notice: Option<String>) {
         if let Some(mut session) = self.session.take() {
             session.lock();
@@ -529,7 +397,6 @@ impl App {
 
     // The system tray (Windows only)
 
-    /// Act on tray clicks and the window's close button once per frame.
     #[cfg(windows)]
     fn handle_tray(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
@@ -564,8 +431,6 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
-    /// Show the window. A tray click opens the compact flyout above the tray;
-    /// the full app is one click away from there.
     #[cfg(windows)]
     fn show_window(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
@@ -574,8 +439,6 @@ impl App {
         self.enter_compact(ctx);
     }
 
-    /// Shrink to the compact flyout: a small window anchored above the tray,
-    /// kept on top, where you can unlock and copy without the full app.
     #[cfg(windows)]
     fn enter_compact(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
@@ -594,7 +457,6 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
-    /// Grow to the full app window: normal size, centered, no longer on top.
     #[cfg(windows)]
     fn enter_full(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
@@ -611,8 +473,6 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
-    /// Hide the window back to the tray and lock the vault, so opening it
-    /// again asks for the master password.
     #[cfg(windows)]
     fn hide_window(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
@@ -692,7 +552,6 @@ impl App {
         });
     }
 
-    /// Run slow work on a helper thread and collect the result later.
     fn run_in_background(
         &mut self,
         ctx: &egui::Context,
@@ -711,7 +570,6 @@ impl App {
         self.working = Some(Working { result: receiver, message });
     }
 
-    /// Has the helper thread finished?
     fn check_background_work(&mut self) {
         let Some(working) = &self.working else { return };
         let result = match working.result.try_recv() {
@@ -734,8 +592,6 @@ impl App {
         }
     }
 
-    /// Has the breach-check helper thread finished? If so, fold its results
-    /// into the dashboard.
     fn check_breach_work(&mut self) {
         let Some(hv) = self.main_screen.health.as_mut() else {
             return;
@@ -767,9 +623,6 @@ impl App {
         }
     }
 
-    /// Has the sync helper thread finished? If so, show the result. A pull
-    /// replaced the local file, so the open session is stale: lock it and tell
-    /// the user to unlock again.
     fn check_sync_work(&mut self) {
         let reply = match &self.main_screen.sync.status {
             SyncStatus::Running(receiver) => match receiver.try_recv() {
@@ -915,8 +768,6 @@ impl App {
 
     // The compact flyout (Windows only)
 
-    /// The small window that pops up above the tray: a quick unlock, then search
-    /// and copy, without opening the full app.
     #[cfg(windows)]
     fn compact_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -1359,8 +1210,6 @@ impl App {
         }
     }
 
-    /// The current logins, as the connector serves them. Called whenever the
-    /// vault changes so the running extension sees an up-to-date list.
     fn connector_records(vault: &Vault) -> Vec<browser::LoginRecord> {
         vault
             .entries()
@@ -1374,7 +1223,6 @@ impl App {
             .collect()
     }
 
-    /// Carry out a click from the main screen.
     fn apply(&mut self, action: Action) {
         if let Action::Lock = action {
             self.lock(None);
@@ -1664,8 +1512,6 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// Runs before every redraw, and also every so often while the window is
-    /// minimised. This is where the timers live.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.handle_tray(ctx);
@@ -1731,7 +1577,6 @@ impl Editor {
     }
 }
 
-/// The add/edit form.
 fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) {
     ui.heading(if editor.original_name.is_some() { "Edit login" } else { "New login" });
     ui.add_space(8.0);
@@ -1848,7 +1693,6 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
     }
 }
 
-/// One login's details, with copy buttons.
 fn details_ui(
     ui: &mut egui::Ui,
     entry: &Entry,
@@ -1939,7 +1783,6 @@ fn details_ui(
 
 // Small helpers
 
-/// A wide, highlighted button for the lock screen. Returns `true` if clicked.
 fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     let fill = ui.visuals().selection.bg_fill;
     let button = egui::Button::new(egui::RichText::new(text).strong().size(15.0))
@@ -1949,7 +1792,6 @@ fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     ui.vertical_centered_justified(|ui| ui.add_enabled(enabled, button).clicked()).inner
 }
 
-/// Write the vault to disk and say how it went at the bottom of the window.
 fn save(vault: &Vault, path: &std::path::Path, screen: &mut MainScreen, done: &str) {
     // Any change makes an open health dashboard out of date, so close it; the
     // user can re-scan to see fresh results.
@@ -1966,8 +1808,6 @@ fn save(vault: &Vault, path: &std::path::Path, screen: &mut MainScreen, done: &s
     }
 }
 
-/// Start a sync on a helper thread so the window doesn't freeze while it talks
-/// to the network. The result is picked up later in `check_sync_work`.
 fn start_sync_worker(
     screen: &mut MainScreen,
     path: &std::path::Path,
@@ -1982,11 +1822,6 @@ fn start_sync_worker(
     screen.sync.status = SyncStatus::Running(receiver);
 }
 
-/// Run one sync against the server and turn the outcome into something the
-/// pop-up can show. Reads and writes only the encrypted file, so it never
-/// needs the master password. A token, if the server wants one, is read from
-/// the `PM_SYNC_TOKEN` variable, the same as the command-line tool, so it's
-/// never written to disk.
 fn run_sync_once(
     path: &std::path::Path,
     url: &str,
@@ -2023,8 +1858,6 @@ fn run_sync_once(
     sync_reply_for(outcome)
 }
 
-/// Turn a sync outcome into the pop-up's reply. Pure, so the wording and the
-/// "relock after a pull" rule can be tested without a server.
 fn sync_reply_for(outcome: password_manager::sync::SyncOutcome) -> SyncReply {
     use password_manager::sync::SyncOutcome;
     match outcome {
@@ -2043,8 +1876,6 @@ fn sync_reply_for(outcome: password_manager::sync::SyncOutcome) -> SyncReply {
     }
 }
 
-/// Turn a sync error into a short, plain line for the pop-up, without the
-/// command-line hints the error carries by default.
 fn friendly_sync_error(error: &password_manager::sync::SyncError) -> String {
     use password_manager::sync::SyncError;
     match error {
@@ -2066,9 +1897,6 @@ fn friendly_sync_error(error: &password_manager::sync::SyncError) -> String {
     }
 }
 
-/// A colour for a strength label: red for weak, amber for fair, green for
-/// strong. Uses the theme's own warning/error colours so it reads in light and
-/// dark mode alike.
 fn strength_color(ui: &egui::Ui, strength: health::Strength) -> egui::Color32 {
     use health::Strength::*;
     match strength {
@@ -2078,8 +1906,6 @@ fn strength_color(ui: &egui::Ui, strength: health::Strength) -> egui::Color32 {
     }
 }
 
-/// Turn a "seconds since 1970" stamp into a friendly age like "3 days ago".
-/// Returns `None` for logins saved before we started recording this (stamp 0).
 fn human_age(updated_at: u64) -> Option<String> {
     if updated_at == 0 {
         return None;
@@ -2109,9 +1935,6 @@ fn human_age(updated_at: u64) -> Option<String> {
     })
 }
 
-/// The password health dashboard.
-/// The one-line result shown after a breach check finishes: a plain "clean"
-/// message with the count, or how many passwords turned up in a breach.
 fn breach_result_line(checked: usize, breached: usize) -> String {
     if breached > 0 {
         format!("{breached} of your passwords appear in known breaches. See the list below.")
@@ -2249,8 +2072,6 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     });
 }
 
-/// Does this login match what's typed in the search box? Looks at the name,
-/// the username and the website, ignoring upper and lower case.
 fn matches_search(entry: &Entry, search: &str) -> bool {
     let search = search.trim().to_lowercase();
     search.is_empty()
@@ -2259,7 +2080,6 @@ fn matches_search(entry: &Entry, search: &str) -> bool {
             .any(|field| field.to_lowercase().contains(&search))
 }
 
-/// Mouse movement, clicks, scrolling and typing count as activity.
 fn is_activity(event: &egui::Event) -> bool {
     matches!(
         event,
@@ -2273,14 +2093,11 @@ fn is_activity(event: &egui::Event) -> bool {
     )
 }
 
-/// "4:05" for 4 minutes 5 seconds.
 fn clock(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Library messages are written like "wrong password or damaged file". On
-/// screen we want a sentence: "Wrong password or damaged file."
 fn sentence(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {

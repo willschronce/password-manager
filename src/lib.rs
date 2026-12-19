@@ -1,17 +1,3 @@
-//! Core of a self-hosted password vault: one encrypted file on disk that only
-//! the master password (and, optionally, a hardware key) can open.
-//!
-//! Key derivation uses Argon2id (slow and memory-hard, to rate-limit guessing)
-//! to produce a key-encryption key. That wraps a random vault key, so changing
-//! the master password re-wraps one small key rather than re-encrypting every
-//! entry. The vault key encrypts entries with XChaCha20-Poly1305, whose
-//! authentication tag makes any tampering fail the unlock rather than return
-//! altered data.
-//!
-//! Nothing secret is written to disk, not even a password hash; the only way to
-//! verify the master password is to attempt an unlock. While unlocked, secrets
-//! are zeroized once no longer needed, and the session auto-locks after five
-//! idle minutes. All cryptographic primitives come from the RustCrypto crates.
 
 pub mod browser;
 pub mod clipboard;

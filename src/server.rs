@@ -1,9 +1,3 @@
-//! `pm-server`: the optional sync server. It stores one encrypted vault file
-//! and a version number and serves them to `pm-cli sync`. It never sees the
-//! master password or any entry; everything it holds is already encrypted. An
-//! optional `PM_SERVER_TOKEN` gates reads and writes. See the README for usage.
-//!
-//! The matching client reads the same value from `PM_SYNC_TOKEN`.
 
 use std::process::ExitCode;
 
@@ -18,10 +12,8 @@ use tiny_http::{Header, Response, Server};
     about = "A tiny server that stores your encrypted password vault so your devices can sync it."
 )]
 struct Args {
-    /// Address and port to listen on.
     #[arg(long, default_value = "127.0.0.1:8080")]
     addr: String,
-    /// Folder to keep the stored vault file in.
     #[arg(long, default_value = "pm-server-data")]
     data: String,
 }
@@ -91,7 +83,6 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Read one header's value off a request, case-insensitively.
 fn header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
     request
         .headers()

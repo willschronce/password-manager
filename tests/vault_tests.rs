@@ -1,16 +1,3 @@
-//! The four tests for milestone 1.
-//!
-//! A "test" is a small function that uses our code and then checks that the
-//! result is what we expect. If a check fails, the test fails, and `cargo test`
-//! tells you which one and why. Run them all with:
-//!
-//!     cargo test
-//!
-//! Each test below proves one promise the vault makes:
-//!   1. Creating a vault works, and the file it writes contains no plain secrets.
-//!   2. The right master password unlocks it and gives back what we saved.
-//!   3. A wrong master password does NOT unlock it.
-//!   4. If anyone edits even one byte of the file, it refuses to open.
 
 // Bring in the pieces of our library that these tests use.
 // `password_manager` is our project's name (Cargo swaps the dash for an underscore).
@@ -20,9 +7,6 @@ use password_manager::{Entry, KdfParams, Vault, VaultError};
 // the person typing it in, never from the code.
 const MASTER: &str = "correct horse battery staple";
 
-/// A small helper so each test doesn't repeat the same setup.
-/// It makes a brand-new vault with one entry in it and returns the vault file's
-/// bytes (exactly what would be written to disk).
 fn make_vault_file() -> Vec<u8> {
     // `KdfParams::fast_for_tests()` uses light Argon2 settings so the tests run
     // in a blink. Real vaults use `KdfParams::recommended()`, which is much
@@ -44,14 +28,12 @@ fn make_vault_file() -> Vec<u8> {
     vault.to_bytes().expect("saving a vault should work")
 }
 
-/// Small helper: does `haystack` contain the bytes of `needle` anywhere?
 fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
 }
 
 // `#[test]` marks a function as a test, so `cargo test` knows to run it.
 
-/// Test 1: create a vault, save it to a real file, and check the file looks right.
 #[test]
 fn create_writes_a_vault_file_with_no_plain_secrets() {
     let bytes = make_vault_file();
@@ -80,7 +62,6 @@ fn create_writes_a_vault_file_with_no_plain_secrets() {
     std::fs::remove_file(&path).ok();
 }
 
-/// Test 2: the right password unlocks the vault and we get our entry back.
 #[test]
 fn right_password_unlocks_and_returns_entries() {
     let bytes = make_vault_file();
@@ -96,7 +77,6 @@ fn right_password_unlocks_and_returns_entries() {
     assert_eq!(entry.notes, "my test entry");
 }
 
-/// Test 3: a wrong password must fail, with the one deliberately vague error.
 #[test]
 fn wrong_password_fails() {
     let bytes = make_vault_file();
@@ -110,8 +90,6 @@ fn wrong_password_fails() {
     );
 }
 
-/// Test 4: change one byte of the file and it must refuse to open,
-/// even with the right password.
 #[test]
 fn edited_file_fails() {
     let original = make_vault_file();
@@ -140,8 +118,6 @@ fn edited_file_fails() {
     assert!(Vault::unlock(truncated, MASTER).is_err(), "a cut-off file must not open");
 }
 
-/// Test 5: a two-factor secret survives saving and unlocking, and an entry
-/// saved before 2FA existed (no secret) still loads, with an empty secret.
 #[test]
 fn totp_secret_round_trips_and_old_entries_still_load() {
     let mut vault = Vault::create(MASTER, KdfParams::fast_for_tests()).unwrap();

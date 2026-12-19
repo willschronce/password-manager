@@ -1,7 +1,3 @@
-//! Tests for the extra protections: auto-lock, the hardware key, changing the
-//! master password, and the password generator.
-//!
-//! Run them with `cargo test`, along with all the other tests.
 
 use std::thread;
 use std::time::Duration;
@@ -13,24 +9,16 @@ use zeroize::Zeroizing;
 
 const MASTER: &str = "correct horse battery staple";
 
-/// A pretend hardware key, so we can test the hardware key logic without a
-/// real YubiKey plugged in. It "answers" a challenge by mixing it with its own
-/// secret byte, and with the handle, so a different handle gives a different
-/// answer. (A real key uses HMAC; for testing, all that matters is that the
-/// same key, handle and challenge always give the same answer, and different
-/// ones don't.)
 struct FakeKey {
     secret: u8,
     method: HardwareMethod,
 }
 
 impl FakeKey {
-    /// A pretend FIDO2 key, which stores a credential id ("handle") in the file.
     fn fido2(secret: u8) -> Self {
         FakeKey { secret, method: HardwareMethod::Fido2 }
     }
 
-    /// A pretend older challenge-response key, which needs no handle.
     fn challenge_response(secret: u8) -> Self {
         FakeKey { secret, method: HardwareMethod::ChallengeResponse }
     }
