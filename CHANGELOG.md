@@ -9,6 +9,22 @@ fixes bump the last.
 
 ## [Unreleased]
 
+### Added
+- Automatic backups. Before every save, the password file is copied to
+  `%APPDATA%\pm\backups\`. The newest 10 copies are kept, plus the newest one
+  of each day for 30 days.
+- **Restore from backup** in the desktop app and `pm-cli restore` in the
+  terminal. Your current file is backed up before anything is restored.
+- If your password file is missing but backups exist, the app warns you and
+  offers to restore one instead of creating a new, empty file.
+
+### Changed
+- The password file now lives at `%APPDATA%\pm\my-passwords.pmv` by default. A
+  file next to the program is moved there on first run, and you are told where it
+  went.
+- `pm-cli` no longer looks for `my-passwords.pmv` in the current folder. Use
+  `--file my-passwords.pmv` if yours is there.
+
 ### Fixed
 - The browser extension's messages no longer tell you to run `pm connect`,
   which is now the desktop app. They point to **Browser extension** then

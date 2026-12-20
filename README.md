@@ -174,9 +174,13 @@ locks the vault. Right-click the tray icon for a **Show** / **Quit** menu.
 Closing a window hides it back to the tray and locks the vault, so the app stays
 a click away without leaving your passwords on screen.
 
-By default the app uses `my-passwords.pmv` in the working directory. To use a
-different file, type its path in the **Password file** box, or pass it on the
-command line:
+By default the app keeps your password file at
+`%APPDATA%\pm\my-passwords.pmv` (on Linux and macOS,
+`~/.local/share/pm/my-passwords.pmv`). If you have a `my-passwords.pmv` next to
+the program from an earlier version and there is none at the new location, it is
+moved there the first time you run it, and you are told where it went. An
+existing file is never overwritten by the move. To use a different file, type
+its path in the **Password file** box, or pass it on the command line:
 
 ```
 cargo run --bin pm -- other-passwords.pmv
@@ -184,8 +188,9 @@ cargo run --bin pm -- other-passwords.pmv
 
 ### Command line
 
-The `pm-cli` tool operates on `my-passwords.pmv` by default. Passwords are not
-echoed while typing.
+The `pm-cli` tool uses the same default file as the desktop app. It no longer
+looks in the current folder, so add `--file my-passwords.pmv` to use a file
+there. Passwords are not echoed while typing.
 
 ```
 pm-cli init                         # create a new password file
@@ -200,6 +205,7 @@ pm-cli health --check-breaches      # also check against known breaches (opt-in)
 pm-cli sync --url http://host:8080  # set a sync server and sync (see "Sync" below)
 pm-cli passwd                       # change the master password
 pm-cli remove Bank                  # delete a login
+pm-cli restore                      # bring back an earlier copy of the file
 pm-cli open                         # stay unlocked; auto-locks after 5 idle minutes
 pm-cli generate                     # print a strong random password
 pm-cli generate --no-symbols        # ...using only letters and digits
@@ -221,6 +227,7 @@ appears in the other.
 | `pm-cli health` | Flag weak, reused or old passwords (`--check-breaches` also checks Have I Been Pwned) |
 | `pm-cli sync` | Sync with your server (`--url` sets it; `--push` / `--pull` resolve a conflict) |
 | `pm-cli remove NAME` | Delete a login |
+| `pm-cli restore` | List backups by date and restore the one you pick |
 | `pm-cli generate` | Print a strong random password (`--no-digits` / `--no-symbols` to leave those out) |
 | `pm-cli passwd` | Change the master password |
 | `pm-cli open` | Stay unlocked and enter commands; auto-locks after 5 idle minutes |
@@ -229,6 +236,33 @@ appears in the other.
 
 Every command accepts `--file NAME` to use a different password file (the older
 `--vault` spelling still works).
+
+## Backups
+
+Before every change to your password file, including a download from your sync
+server, a copy of the file as it was is saved in `%APPDATA%\pm\backups\` (on
+Linux and macOS, `~/.local/share/pm/backups/`). For each password file the
+newest 10 copies are kept, plus the newest copy of each day for the last 30
+days. Older ones are deleted. The copies are encrypted, because they are copies
+of the encrypted file.
+
+To go back to an earlier copy, click **Restore from backup** in the app, or run
+`pm-cli restore`. Your current file is backed up first, so a restore can be
+undone. If the password file is missing but backups of it exist, the app offers
+to restore one before it offers to create a new, empty file (`pm-cli init --new`
+does that from the terminal).
+
+Things to know:
+
+- A backup opens with the master password (and security key) you had when it was
+  made. If you change your master password because someone may know it, delete
+  the old backups too.
+- A login you delete stays in older backups until they are pruned.
+- Backups belong to the file's location. If you move your password file
+  somewhere else, the earlier backups are not listed for the new path.
+- The backups are on the same disk as the password file. They protect against
+  mistakes, not against a lost or broken computer. Keep a copy somewhere else for
+  that.
 
 ## Password health
 
@@ -426,6 +460,8 @@ password-manager/
 │   ├── server.rs           the pm-server sync server
 │   ├── lib.rs              library root and public API overview
 │   ├── vault.rs            create, save and unlock: the encryption core
+│   ├── location.rs         where the password file lives, and moving an old one
+│   ├── backup.rs           backups before each save, pruning and restore
 │   ├── format.rs           on-disk vault file format
 │   ├── session.rs          idle auto-lock
 │   ├── hardware.rs         optional security-key support (FIDO2 / YubiKey)
@@ -449,6 +485,7 @@ password-manager/
 │   ├── vault_tests.rs      round-trip, wrong password, tamper detection
 │   ├── protection_tests.rs auto-lock, hardware key, password change
 │   ├── sync_tests.rs       end-to-end sync over real HTTP
+│   ├── backup_tests.rs     backups, pruning, restore and moving an old file
 │   └── cli_tests.rs        end-to-end tests of the pm-cli binary
 ├── examples/
 │   ├── demo.rs             a short end-to-end example
@@ -465,8 +502,7 @@ command line).
 
 - **Expanded security tests:** per-field tamper tests and a fuzz test for the
   file parser.
-- **Backups and import:** retain the previous vault file on each save, and
-  import CSV exports from other password managers.
+- **Import:** read CSV exports from other password managers.
 - **HTTPS for hosted sync:** the sync server speaks plain HTTP today, which is
   fine on your own machine. Add TLS so it can be run safely on the open
   internet.
@@ -485,8 +521,8 @@ command line).
   that made it (`--features fido2`, as the Windows download is, or the older
   `--features yubikey`).
 - Memory zeroing is best-effort (see the threat model).
-- There is no automatic backup of the previous password file yet; back up
-  `my-passwords.pmv` before storing real passwords.
+- Automatic backups stay on the same computer as the password file, so keep a
+  copy elsewhere too.
 - The sync server uses plain HTTP, so run it on your own machine or a trusted
   local network for now, not on the public internet (see the roadmap).
 - Sync resolves conflicts at the whole-file level, not by merging entries: if
