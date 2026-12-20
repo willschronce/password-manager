@@ -1,4 +1,3 @@
-
 // Release builds on Windows hide the console window; debug builds keep it so
 // errors are visible.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -14,8 +13,8 @@ use zeroize::Zeroizing;
 
 use password_manager::{
     DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, KdfParams,
-    PasswordOptions, Session, Vault, VaultError, browser, clipboard, connect_hardware_key,
-    default_hardware_method, generate_password_with, health,
+    PasswordOptions, Session, Vault, VaultError, backup, browser, clipboard, connect_hardware_key,
+    default_hardware_method, generate_password_with, health, location,
 };
 
 const MIN_MASTER_LENGTH: usize = 12;
@@ -174,7 +173,8 @@ mod tray {
 
 fn main() -> eframe::Result {
     // An optional file name after the program name picks the vault file.
-    let vault_path = std::env::args().nth(1).unwrap_or_else(|| "my-passwords.pmv".to_string());
+    let startup = location::startup(std::env::args_os().nth(1).map(PathBuf::from));
+    let vault_path = startup.vault.display().to_string();
 
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut viewport = egui::ViewportBuilder::default()
@@ -199,7 +199,17 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Password Manager",
         options,
-        Box::new(move |_creation_context| Ok(Box::new(App::new(vault_path)))),
+        Box::new(move |_creation_context| {
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut app = App::new(vault_path);
+            app.moved_notice = startup.message;
+            // The tray icon has to be made on the window's own thread.
+            #[cfg(windows)]
+            {
+                app.tray = tray::Tray::new();
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -207,6 +217,10 @@ fn main() -> eframe::Result {
 
 struct App {
     vault_path: String,
+    backup_dir: PathBuf,
+    moved_notice: Option<String>,
+    start_new: bool,
+    show_restore: bool,
     session: Option<Session>,
     lock_screen: LockScreen,
     main_screen: MainScreen,
@@ -244,6 +258,7 @@ struct MainScreen {
     unsaved: bool,
     health: Option<HealthView>,
     connector_panel: bool,
+    restore_panel: bool,
     sync_panel: bool,
     sync: SyncView,
 }
@@ -281,7 +296,11 @@ enum BreachStatus {
     #[default]
     Idle,
     Running(mpsc::Receiver<Result<Vec<(String, u64)>, String>>),
-    Done { checked: usize, breached: usize, unchecked: usize },
+    Done {
+        checked: usize,
+        breached: usize,
+        unchecked: usize,
+    },
     Failed(String),
 }
 
@@ -326,6 +345,9 @@ enum Action {
     SaveEditor,
     CancelEditor,
     SaveAgain,
+    ShowRestorePanel,
+    HideRestorePanel,
+    Restore(PathBuf),
     ShowHealth,
     HideHealth,
     CheckBreaches,
@@ -361,6 +383,10 @@ impl App {
     fn new(vault_path: String) -> App {
         App {
             vault_path,
+            backup_dir: backup::default_dir(),
+            moved_notice: None,
+            start_new: false,
+            show_restore: false,
             session: None,
             lock_screen: LockScreen { focus_password: true, ..LockScreen::default() },
             main_screen: MainScreen::default(),
@@ -368,13 +394,40 @@ impl App {
             copied: None,
             connector: None,
             #[cfg(windows)]
-            tray: tray::Tray::new(),
+            tray: None,
             #[cfg(windows)]
             visible: false,
             #[cfg(windows)]
             quitting: false,
             #[cfg(windows)]
             compact: true,
+        }
+    }
+
+    fn restore(&mut self, chosen: &std::path::Path) {
+        let path = self.path();
+        let when = backup::list(&path, &self.backup_dir)
+            .iter()
+            .find(|b| b.path == chosen)
+            .map(|b| backup::label(b.made))
+            .unwrap_or_default();
+        match backup::restore(&path, &self.backup_dir, chosen) {
+            Ok(()) => {
+                self.lock_screen.error = None;
+                self.lock(Some(format!(
+                    "Restored the backup from {when}. Unlock it with the master password you \
+                     had then."
+                )));
+            }
+            Err(e) => {
+                let message = format!("Couldn't restore that backup: {}", sentence(&e.to_string()));
+                if self.session.is_some() {
+                    self.main_screen.restore_panel = false;
+                    self.main_screen.message = Some((message, true));
+                } else {
+                    self.lock_screen.error = Some(message);
+                }
+            }
         }
     }
 
@@ -387,6 +440,8 @@ impl App {
             session.lock();
         }
         self.main_screen = MainScreen::default();
+        self.show_restore = false;
+        self.start_new = false;
         self.copied = None;
         // Dropping the connector stops its thread and wipes the login snapshot,
         // so nothing is served once the vault is locked.
@@ -651,6 +706,8 @@ impl App {
     fn lock_screen_ui(&mut self, ui: &mut egui::Ui) {
         let busy = self.working.is_some();
         let exists = self.path().is_file();
+        let backups = backup::list(&self.path(), &self.backup_dir);
+        let mut restore_clicked = None;
         let mut unlock_clicked = false;
         let mut create_clicked = false;
 
@@ -670,10 +727,17 @@ impl App {
                 let screen = &mut self.lock_screen;
 
                 ui.label("Password file");
-                ui.add_enabled(
+                let path_box = ui.add_enabled(
                     !busy,
                     egui::TextEdit::singleline(&mut self.vault_path).desired_width(width),
                 );
+                if path_box.changed() {
+                    self.start_new = false;
+                    self.show_restore = false;
+                }
+                if let Some(moved) = &self.moved_notice {
+                    ui.label(moved);
+                }
                 ui.add_space(10.0);
 
                 if exists {
@@ -693,6 +757,25 @@ impl App {
                     }
                     ui.add_space(10.0);
                     unlock_clicked |= big_button(ui, !busy, "Unlock");
+                    if !backups.is_empty() {
+                        ui.add_space(6.0);
+                        ui.toggle_value(&mut self.show_restore, "Restore from backup");
+                        if self.show_restore {
+                            restore_clicked = backup_list(ui, &backups, !busy);
+                        }
+                    }
+                } else if !backups.is_empty() && !self.start_new {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "Your password file is missing from this location, but there are backups \
+                         of it. Restore one instead of starting over.",
+                    );
+                    ui.add_space(8.0);
+                    restore_clicked = backup_list(ui, &backups, !busy);
+                    ui.add_space(12.0);
+                    if ui.button("Start a new, empty password file instead").clicked() {
+                        self.start_new = true;
+                    }
                 } else {
                     ui.label("There's no password file here yet, so you'll set up a new one.");
                     ui.add_space(6.0);
@@ -764,6 +847,9 @@ impl App {
         if !busy && create_clicked {
             self.start_create(ui.ctx());
         }
+        if let Some(chosen) = restore_clicked {
+            self.restore(&chosen);
+        }
     }
 
     // The compact flyout (Windows only)
@@ -777,7 +863,16 @@ impl App {
 
         egui::CentralPanel::default_margins().show(ui, |ui| {
             let busy = self.working.is_some();
-            let App { session, main_screen: screen, lock_screen, copied, vault_path, .. } = self;
+            let App {
+                session,
+                main_screen: screen,
+                lock_screen,
+                copied,
+                vault_path,
+                backup_dir,
+                moved_notice,
+                ..
+            } = self;
 
             // Header: the name, with Lock and Open full app on the right.
             ui.horizontal(|ui| {
@@ -844,6 +939,10 @@ impl App {
                     ui.weak(message.as_str());
                 }
             } else {
+                if let Some(moved) = moved_notice {
+                    ui.weak(moved.as_str());
+                    ui.add_space(6.0);
+                }
                 // Locked: a quick unlock if a file is already here, otherwise a
                 // pointer to the full app to set one up.
                 let exists = std::path::Path::new(vault_path.trim()).is_file();
@@ -878,6 +977,14 @@ impl App {
                         ui.add_space(4.0);
                         ui.weak(notice.as_str());
                     }
+                } else if !backup::list(std::path::Path::new(vault_path.trim()), backup_dir)
+                    .is_empty()
+                {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "Your password file is missing, but there are backups of it.",
+                    );
+                    ui.weak("Open the full app to restore one.");
                 } else {
                     ui.label("No password file here yet.");
                     ui.weak("Open the full app to set one up.");
@@ -903,7 +1010,8 @@ impl App {
 
         // Split `self` into its parts, so we can use the vault and the screen
         // state at the same time.
-        let App { session, main_screen: screen, copied, connector, .. } = self;
+        let App { session, main_screen: screen, copied, connector, vault_path, backup_dir, .. } =
+            self;
         let Some(session) = session.as_mut() else {
             return;
         };
@@ -982,6 +1090,10 @@ impl App {
 
         // Left: the list of logins, filtered by the search box.
         egui::Panel::left("login_list").resizable(true).default_size(240.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            if ui.button("Restore from backup").clicked() {
+                actions.push(Action::ShowRestorePanel);
+            }
             ui.add_space(6.0);
             let mut logins: Vec<&Entry> =
                 vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
@@ -1132,6 +1244,44 @@ impl App {
             }
         }
 
+        // The restore pop-up.
+        if screen.restore_panel {
+            let backups =
+                backup::list(std::path::Path::new(vault_path.trim()), backup_dir.as_path());
+            let syncing = matches!(screen.sync.status, SyncStatus::Running(_));
+            let modal = egui::Modal::new(egui::Id::unique("restore_panel")).show(ui.ctx(), |ui| {
+                ui.set_width(360.0);
+                ui.heading("Restore from backup");
+                ui.add_space(4.0);
+                ui.label(
+                    "A copy is saved before every change. Your current password file is backed \
+                     up before a restore, and the app locks afterwards.",
+                );
+                if screen.unsaved {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Your latest changes aren't saved. Restoring discards them.",
+                    );
+                }
+                ui.add_space(8.0);
+                if backups.is_empty() {
+                    ui.label("No backups yet.");
+                } else if let Some(chosen) = backup_list(ui, &backups, !syncing) {
+                    actions.push(Action::Restore(chosen));
+                }
+                if syncing {
+                    ui.weak("Wait for the sync to finish.");
+                }
+                ui.add_space(10.0);
+                if ui.button("Close").clicked() {
+                    actions.push(Action::HideRestorePanel);
+                }
+            });
+            if modal.should_close() {
+                screen.restore_panel = false;
+            }
+        }
+
         // The sync pop-up.
         if screen.sync_panel {
             let modal = egui::Modal::new(egui::Id::unique("sync_panel")).show(ui.ctx(), |ui| {
@@ -1228,6 +1378,10 @@ impl App {
             self.lock(None);
             return;
         }
+        if let Action::Restore(chosen) = &action {
+            self.restore(chosen);
+            return;
+        }
         let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
             return;
         };
@@ -1235,7 +1389,9 @@ impl App {
         let path = PathBuf::from(self.vault_path.trim());
 
         match action {
-            Action::Lock => {}
+            Action::Lock | Action::Restore(_) => {}
+            Action::ShowRestorePanel => screen.restore_panel = true,
+            Action::HideRestorePanel => screen.restore_panel = false,
             Action::Select(name) => {
                 screen.selected = Some(name);
                 screen.show_password = false;
@@ -1792,6 +1948,21 @@ fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     ui.vertical_centered_justified(|ui| ui.add_enabled(enabled, button).clicked()).inner
 }
 
+fn backup_list(ui: &mut egui::Ui, backups: &[backup::Backup], enabled: bool) -> Option<PathBuf> {
+    let mut chosen = None;
+    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+        for b in backups {
+            ui.horizontal(|ui| {
+                ui.monospace(backup::label(b.made));
+                if ui.add_enabled(enabled, egui::Button::new("Restore")).clicked() {
+                    chosen = Some(b.path.clone());
+                }
+            });
+        }
+    });
+    chosen
+}
+
 fn save(vault: &Vault, path: &std::path::Path, screen: &mut MainScreen, done: &str) {
     // Any change makes an open health dashboard out of date, so close it; the
     // user can re-scan to see fresh results.
@@ -2251,5 +2422,129 @@ mod tests {
         // off into negative coordinates.
         let pos = flyout_position(egui::vec2(200.0, 200.0), egui::vec2(360.0, 470.0));
         assert!(pos.x >= 0.0 && pos.y >= 0.0, "never off-screen: {pos:?}");
+    }
+
+    fn temp_app(name: &str) -> super::App {
+        let root = std::env::temp_dir().join(format!("pm-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = super::App::new(root.join("v.pmv").display().to_string());
+        app.backup_dir = root.join("backups");
+        app
+    }
+
+    fn vault() -> password_manager::Vault {
+        use password_manager::{KdfParams, Vault};
+        Vault::create("my test master password", KdfParams::fast_for_tests()).unwrap()
+    }
+
+    fn lose_a_backed_up_vault(app: &super::App) -> Vec<u8> {
+        let bytes = vault().to_bytes().unwrap();
+        std::fs::write(app.path(), &bytes).unwrap();
+        password_manager::backup::back_up(
+            &app.path(),
+            &app.backup_dir,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        std::fs::remove_file(app.path()).unwrap();
+        bytes
+    }
+
+    fn screen_text(app: &mut super::App) -> String {
+        use super::egui;
+
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                super::egui::vec2(860.0, 560.0),
+            )),
+            ..Default::default()
+        };
+        let mut text = String::new();
+        for _ in 0..3 {
+            let output = ctx.run_ui(input.clone(), |ui| {
+                if app.session.is_some() {
+                    app.main_screen_ui(ui);
+                } else {
+                    egui::CentralPanel::default_margins().show(ui, |ui| app.lock_screen_ui(ui));
+                }
+            });
+            text.clear();
+            output.shapes.iter().for_each(|s| collect(&s.shape, &mut text));
+            let mut textures = output.textures_delta;
+            textures.clear();
+        }
+        text
+    }
+
+    #[test]
+    fn a_missing_vault_with_backups_warns_instead_of_offering_setup() {
+        let mut app = temp_app("warn");
+        lose_a_backed_up_vault(&app);
+
+        let text = screen_text(&mut app);
+        assert!(text.contains("is missing"), "got: {text}");
+        assert!(text.contains("Restore"), "got: {text}");
+        assert!(!text.contains("Set up my passwords"), "got: {text}");
+
+        app.start_new = true;
+        assert!(screen_text(&mut app).contains("Set up my passwords"));
+    }
+
+    #[test]
+    fn a_first_run_without_backups_offers_setup() {
+        let mut app = temp_app("first");
+        let text = screen_text(&mut app);
+        assert!(text.contains("Set up my passwords"), "got: {text}");
+        assert!(!text.contains("Restore"), "got: {text}");
+    }
+
+    #[test]
+    fn restoring_from_the_app_brings_the_vault_back_and_stays_locked() {
+        let mut app = temp_app("restore");
+        let bytes = lose_a_backed_up_vault(&app);
+        let chosen = password_manager::backup::list(&app.path(), &app.backup_dir)[0].path.clone();
+
+        app.restore(&chosen);
+
+        assert_eq!(std::fs::read(app.path()).unwrap(), bytes);
+        assert!(app.session.is_none());
+        let text = screen_text(&mut app);
+        assert!(text.contains("Restored the backup"), "got: {text}");
+        assert!(text.contains("Unlock"), "got: {text}");
+    }
+
+    #[test]
+    fn the_unlocked_app_lists_backups_by_date() {
+        use password_manager::{DEFAULT_IDLE_TIMEOUT, Session, backup};
+        let mut app = temp_app("panel");
+        lose_a_backed_up_vault(&app);
+        let made = backup::list(&app.path(), &app.backup_dir)[0].made;
+        app.session = Some(Session::new(vault(), DEFAULT_IDLE_TIMEOUT));
+        assert!(screen_text(&mut app).contains("Restore from backup"));
+
+        app.main_screen.restore_panel = true;
+        let text = screen_text(&mut app);
+        assert!(text.contains(&backup::label(made)), "got: {text}");
+    }
+
+    #[test]
+    fn the_app_says_where_the_vault_was_moved() {
+        let mut app = temp_app("moved");
+        app.moved_notice = Some("Your password file was moved to X".into());
+        assert!(screen_text(&mut app).contains("moved to X"));
     }
 }
