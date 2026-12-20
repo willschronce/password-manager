@@ -1,4 +1,4 @@
-
+pub mod backup;
 pub mod browser;
 pub mod clipboard;
 mod error;
@@ -6,6 +6,7 @@ mod format;
 mod generator;
 mod hardware;
 pub mod health;
+pub mod location;
 pub mod logo;
 mod session;
 pub mod sync;

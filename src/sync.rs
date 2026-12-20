@@ -1,4 +1,4 @@
-
+use crate::{backup, location};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -403,7 +403,9 @@ pub fn sync(
 }
 
 fn write_local(vault_path: &Path, blob: &[u8]) -> Result<(), SyncError> {
-    fs::write(vault_path, blob).map_err(|e| SyncError::Io(e.to_string()))
+    backup::back_up(vault_path, &backup::default_dir(), SystemTime::now())
+        .and_then(|_| location::write_atomic(vault_path, blob))
+        .map_err(|e| SyncError::Io(e.to_string()))
 }
 
 fn backup_local(vault_path: &Path, bytes: &[u8]) -> Result<PathBuf, SyncError> {
@@ -589,6 +591,25 @@ mod tests {
         }
         assert_eq!(fs::read(&vault).unwrap(), b"server-changed");
 
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_pull_backs_up_the_vault_it_replaces() {
+        let vault = temp_vault("pullbackup", b"old-local");
+        let store = FakeStore::with(b"server-v4", 4);
+        let mut state = SyncState {
+            url: "x".into(),
+            last_synced_version: 3,
+            last_synced_fingerprint: fingerprint(b"old-local"),
+        };
+
+        sync(&store, &vault, &mut state, Force::Auto).unwrap();
+
+        let backups = crate::backup::list(&vault, &crate::backup::default_dir());
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0].path).unwrap(), b"old-local");
+        fs::remove_file(&backups[0].path).ok();
         fs::remove_dir_all(vault.parent().unwrap()).ok();
     }
 

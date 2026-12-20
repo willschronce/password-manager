@@ -1,7 +1,5 @@
-
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,12 +20,14 @@ use serde::{Deserialize, Serialize};
 // whatever is inside it automatically when it goes out of use.
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::backup;
 use crate::error::VaultError;
 use crate::format::{
     FLAG_FIDO2, FLAG_HARDWARE_KEY, Header, KEY_LEN, KEY_WRAP_AAD_LEN, KdfParams, NONCE_LEN,
     SALT_LEN, WRAPPED_KEY_LEN,
 };
 use crate::hardware::{HardwareKey, HardwareMethod};
+use crate::location;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -271,17 +271,8 @@ impl Vault {
     pub fn save_to_file(&self, path: &Path) -> Result<(), VaultError> {
         let bytes = self.to_bytes()?;
 
-        // e.g. "my.vault" -> "my.vault.tmp"
-        let mut tmp_name = path.as_os_str().to_owned();
-        tmp_name.push(".tmp");
-        let tmp_path = Path::new(&tmp_name);
-
-        let mut tmp = fs::File::create(tmp_path)?;
-        tmp.write_all(&bytes)?;
-        tmp.sync_all()?; // ask the OS to really put it on the disk
-        drop(tmp); // close the file before renaming it (needed on Windows)
-
-        fs::rename(tmp_path, path)?;
+        backup::back_up(path, &backup::default_dir(), SystemTime::now())?;
+        location::write_atomic(path, &bytes)?;
         Ok(())
     }
 

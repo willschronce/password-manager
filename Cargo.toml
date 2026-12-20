@@ -25,6 +25,9 @@ sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Local dates for the backup list.
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+
 # CLI (src/main.rs).
 clap = { version = "4", features = ["derive"] }
 rpassword = "7"

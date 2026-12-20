@@ -1,4 +1,3 @@
-
 // Bring in the pieces of our library that these tests use.
 // `password_manager` is our project's name (Cargo swaps the dash for an underscore).
 use password_manager::{Entry, KdfParams, Vault, VaultError};
@@ -50,6 +49,7 @@ fn create_writes_a_vault_file_with_no_plain_secrets() {
     // Also save it through the real file-saving code and read it back,
     // to prove the "write to disk" path works too.
     let path = std::env::temp_dir().join("pm-test-create.vault");
+    std::fs::remove_file(&path).ok();
     let mut vault = Vault::create(MASTER, KdfParams::fast_for_tests()).unwrap();
     vault.add_entry(Entry::new("Bank", "alex", "s3cret!"));
     vault.save_to_file(&path).expect("saving to a file should work");
