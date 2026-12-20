@@ -1,4 +1,3 @@
-
 use std::error::Error;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -13,9 +12,9 @@ use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use password_manager::{
-    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault, browser,
-    clipboard, connect_hardware_key, default_hardware_method, generate_password,
-    generate_password_with, health,
+    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault, backup,
+    browser, clipboard, connect_hardware_key, default_hardware_method, generate_password,
+    generate_password_with, health, location,
 };
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -31,8 +30,8 @@ const MIN_MASTER_LENGTH: usize = 12;
 #[derive(Parser)]
 #[command(name = "pm-cli", version)]
 struct Cli {
-    #[arg(long, global = true, default_value = "my-passwords.pmv", alias = "vault")]
-    file: PathBuf,
+    #[arg(long, global = true, alias = "vault")]
+    file: Option<PathBuf>,
 
     #[arg(long, global = true, hide = true)]
     password_stdin: bool,
@@ -46,7 +45,10 @@ enum Command {
     Init {
         #[arg(long)]
         hardware_key: bool,
+        #[arg(long)]
+        new: bool,
     },
+    Restore,
     Add {
         name: String,
         #[arg(short, long, default_value = "")]
@@ -120,9 +122,21 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let mut input = Input { from_stdin: cli.password_stdin };
 
+    let file = match &cli.command {
+        Command::Generate { .. } => PathBuf::new(),
+        _ => {
+            let startup = location::startup(cli.file.clone());
+            if let Some(message) = startup.message {
+                eprintln!("{message}");
+            }
+            startup.vault
+        }
+    };
+
     // `match` picks the code to run for the command you typed.
     let result = match &cli.command {
-        Command::Init { hardware_key } => run_init(&cli.file, &mut input, *hardware_key),
+        Command::Init { hardware_key, new } => run_init(&file, &mut input, *hardware_key, *new),
+        Command::Restore => run_restore(&file),
         Command::Add { name, username, url, notes, generate, length, no_digits, no_symbols } => {
             let entry = Entry {
                 name: name.clone(),
@@ -134,29 +148,29 @@ fn main() -> ExitCode {
                 updated_at: 0, // stamped with the current time by add_entry
             };
             let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
-            run_add(&cli.file, &mut input, entry, *generate, *length, opts)
+            run_add(&file, &mut input, entry, *generate, *length, opts)
         }
-        Command::List => run_list(&cli.file, &mut input),
-        Command::Get { name, show } => run_get(&cli.file, &mut input, name, *show),
-        Command::Remove { name } => run_remove(&cli.file, &mut input, name),
-        Command::Totp { name, set, remove } => run_totp(&cli.file, &mut input, name, *set, *remove),
+        Command::List => run_list(&file, &mut input),
+        Command::Get { name, show } => run_get(&file, &mut input, name, *show),
+        Command::Remove { name } => run_remove(&file, &mut input, name),
+        Command::Totp { name, set, remove } => run_totp(&file, &mut input, name, *set, *remove),
         Command::Generate { length, no_digits, no_symbols } => {
             let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
             println!("{}", generate_password_with(*length, opts).as_str());
             Ok(())
         }
-        Command::Health { check_breaches } => run_health(&cli.file, &mut input, *check_breaches),
-        Command::Sync { url, push, pull } => run_sync(&cli.file, url.as_deref(), *push, *pull),
-        Command::Passwd => run_passwd(&cli.file, &mut input),
+        Command::Health { check_breaches } => run_health(&file, &mut input, *check_breaches),
+        Command::Sync { url, push, pull } => run_sync(&file, url.as_deref(), *push, *pull),
+        Command::Passwd => run_passwd(&file, &mut input),
         Command::Open { idle_minutes, idle_seconds } => {
             let timeout = match idle_seconds {
                 Some(s) => Duration::from_secs(*s),
                 None if *idle_minutes == 5 => DEFAULT_IDLE_TIMEOUT,
                 None => Duration::from_secs(idle_minutes * 60),
             };
-            run_open(&cli.file, &mut input, timeout)
+            run_open(&file, &mut input, timeout)
         }
-        Command::Connect { idle_minutes } => run_connect(&cli.file, &mut input, *idle_minutes),
+        Command::Connect { idle_minutes } => run_connect(&file, &mut input, *idle_minutes),
     };
 
     // If anything went wrong, print a friendly message and exit with an error
@@ -172,12 +186,26 @@ fn main() -> ExitCode {
 
 // The commands
 
-fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult<()> {
+fn run_init(
+    path: &Path,
+    input: &mut Input,
+    use_hardware_key: bool,
+    start_over: bool,
+) -> AppResult<()> {
     // Never overwrite an existing vault by accident.
     if path.exists() {
         return Err(
             format!("{} already exists. Use --file to pick another name.", path.display()).into()
         );
+    }
+
+    if !start_over && !backup::list(path, &backup::default_dir()).is_empty() {
+        return Err(format!(
+            "{} is missing, but there are backups of it. Bring one back with: pm-cli restore\n\
+             To start a new, empty password file instead, run: pm-cli init --new",
+            path.display()
+        )
+        .into());
     }
 
     println!("Choose a master password. It's the one password you'll need to remember.");
@@ -198,6 +226,44 @@ fn run_init(path: &Path, input: &mut Input, use_hardware_key: bool) -> AppResult
     if use_hardware_key {
         println!("This password file needs your security key as well as your master password.");
     }
+    Ok(())
+}
+
+fn run_restore(path: &Path) -> AppResult<()> {
+    let dir = backup::default_dir();
+    let backups = backup::list(path, &dir);
+    if backups.is_empty() {
+        return Err(format!("there are no backups of {} yet.", path.display()).into());
+    }
+
+    println!("Backups of {}, newest first:", path.display());
+    for (i, b) in backups.iter().enumerate() {
+        println!("  {}) {}", i + 1, backup::label(b.made));
+    }
+    print!("Number to restore (Enter to cancel): ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    let answer = answer.trim();
+    if answer.is_empty() {
+        println!("\nNothing was changed.");
+        return Ok(());
+    }
+
+    let chosen = answer
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| backups.get(i))
+        .ok_or_else(|| format!("\"{answer}\" isn't one of the numbers above."))?;
+    let had_vault = path.exists();
+    backup::restore(path, &dir, &chosen.path)?;
+
+    println!("\nRestored the backup from {}.", backup::label(chosen.made));
+    if had_vault {
+        println!("The password file you had before was backed up first.");
+    }
+    println!("It opens with the master password you had when the backup was made.");
     Ok(())
 }
 
@@ -662,10 +728,9 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
 // Helpers shared by the commands
 
 fn run_connect(path: &Path, input: &mut Input, idle_minutes: u64) -> AppResult<()> {
+    let vault = unlock(path, input)?;
     let config = browser::BrowserConfig::load_or_create(path)
         .map_err(|e| format!("couldn't read or create the connector token: {e}"))?;
-
-    let vault = unlock(path, input)?;
     let records: Vec<browser::LoginRecord> = vault
         .entries()
         .iter()
@@ -735,7 +800,7 @@ fn run_connect(path: &Path, input: &mut Input, idle_minutes: u64) -> AppResult<(
 fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
     let bytes = std::fs::read(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            format!("there's no password file at {}. Create one with: pm-cli init", path.display())
+            missing_vault(path)
         } else {
             format!("couldn't read {}: {e}", path.display())
         }
@@ -748,6 +813,17 @@ fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
     };
 
     Ok(Vault::unlock_with_key(&bytes, &master, hardware_key.as_deref())?)
+}
+
+fn missing_vault(path: &Path) -> String {
+    let start = format!("there's no password file at {}.", path.display());
+    if !backup::list(path, &backup::default_dir()).is_empty() {
+        format!("{start} There are backups of it. Bring one back with: pm-cli restore")
+    } else if Path::new(location::VAULT_FILE_NAME).is_file() {
+        format!("{start} To use the one in this folder, add: --file {}", location::VAULT_FILE_NAME)
+    } else {
+        format!("{start} Create one with: pm-cli init")
+    }
 }
 
 fn not_found(name: &str) -> Box<dyn Error> {
