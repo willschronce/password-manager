@@ -237,8 +237,8 @@ fn run_restore(path: &Path) -> AppResult<()> {
     }
 
     println!("Backups of {}, newest first:", path.display());
-    for (i, b) in backups.iter().enumerate() {
-        println!("  {}) {}", i + 1, backup::label(b.made));
+    for (i, label) in backup::labels(&backups, None).iter().enumerate() {
+        println!("  {}) {label}", i + 1);
     }
     print!("Number to restore (Enter to cancel): ");
     io::stdout().flush()?;

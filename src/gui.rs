@@ -761,7 +761,7 @@ impl App {
                         ui.add_space(6.0);
                         ui.toggle_value(&mut self.show_restore, "Restore from backup");
                         if self.show_restore {
-                            restore_clicked = backup_list(ui, &backups, !busy);
+                            restore_clicked = backup_list(ui, &backups, None, !busy);
                         }
                     }
                 } else if !backups.is_empty() && !self.start_new {
@@ -771,7 +771,7 @@ impl App {
                          of it. Restore one instead of starting over.",
                     );
                     ui.add_space(8.0);
-                    restore_clicked = backup_list(ui, &backups, !busy);
+                    restore_clicked = backup_list(ui, &backups, None, !busy);
                     ui.add_space(12.0);
                     if ui.button("Start a new, empty password file instead").clicked() {
                         self.start_new = true;
@@ -1266,7 +1266,7 @@ impl App {
                 ui.add_space(8.0);
                 if backups.is_empty() {
                     ui.label("No backups yet.");
-                } else if let Some(chosen) = backup_list(ui, &backups, !syncing) {
+                } else if let Some(chosen) = backup_list(ui, &backups, Some(&*vault), !syncing) {
                     actions.push(Action::Restore(chosen));
                 }
                 if syncing {
@@ -1948,12 +1948,21 @@ fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     ui.vertical_centered_justified(|ui| ui.add_enabled(enabled, button).clicked()).inner
 }
 
-fn backup_list(ui: &mut egui::Ui, backups: &[backup::Backup], enabled: bool) -> Option<PathBuf> {
+fn backup_list(
+    ui: &mut egui::Ui,
+    backups: &[backup::Backup],
+    open_vault: Option<&Vault>,
+    enabled: bool,
+) -> Option<PathBuf> {
     let mut chosen = None;
+    let labels = backup::labels(backups, open_vault);
+    if backups.iter().any(|b| b.vault_id != backups[0].vault_id) {
+        ui.weak("More than one password file has lived here. Each backup shows which one it is.");
+    }
     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-        for b in backups {
+        for (b, label) in backups.iter().zip(&labels) {
             ui.horizontal(|ui| {
-                ui.monospace(backup::label(b.made));
+                ui.monospace(label);
                 if ui.add_enabled(enabled, egui::Button::new("Restore")).clicked() {
                     chosen = Some(b.path.clone());
                 }
@@ -2539,6 +2548,22 @@ mod tests {
         app.main_screen.restore_panel = true;
         let text = screen_text(&mut app);
         assert!(text.contains(&backup::label(made)), "got: {text}");
+    }
+
+    #[test]
+    fn the_unlocked_app_shows_how_many_logins_a_backup_holds() {
+        use password_manager::{DEFAULT_IDLE_TIMEOUT, Entry, Session, backup};
+        let mut app = temp_app("counts");
+        let mut open = vault();
+        open.add_entry(Entry::new("Email", "me", "pw"));
+        open.add_entry(Entry::new("Bank", "me", "pw"));
+        std::fs::write(app.path(), open.to_bytes().unwrap()).unwrap();
+        backup::back_up(&app.path(), &app.backup_dir, std::time::SystemTime::now()).unwrap();
+        app.session = Some(Session::new(open, DEFAULT_IDLE_TIMEOUT));
+        app.main_screen.restore_panel = true;
+
+        let text = screen_text(&mut app);
+        assert!(text.contains("2 logins"), "got: {text}");
     }
 
     #[test]
