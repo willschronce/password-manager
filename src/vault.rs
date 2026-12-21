@@ -16,6 +16,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, OsRng, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 // Serde: turns entries into JSON text and back.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 // Zeroize: wipes secrets from memory. `Zeroizing<T>` is a wrapper that wipes
 // whatever is inside it automatically when it goes out of use.
 use zeroize::{Zeroize, Zeroizing};
@@ -337,9 +338,43 @@ impl Vault {
         Ok(())
     }
 
+    pub fn id(&self) -> String {
+        id_from_salt(&self.salt)
+    }
+
+    pub fn id_of(file: &[u8]) -> Result<String, VaultError> {
+        let (header, _) = Header::parse(file)?;
+        Ok(id_from_salt(&header.salt))
+    }
+
+    pub fn count_entries_in(&self, file: &[u8]) -> Option<usize> {
+        let (header, encrypted_entries) = Header::parse(file).ok()?;
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(self.vault_key.as_ref()));
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    XNonce::from_slice(&header.data_nonce),
+                    Payload {
+                        msg: encrypted_entries,
+                        aad: &file[..file.len() - encrypted_entries.len()],
+                    },
+                )
+                .ok()?,
+        );
+        let entries: Vec<Entry> = serde_json::from_slice(&plaintext).ok()?;
+        Some(entries.len())
+    }
+
     pub fn lock(self) {
         drop(self);
     }
+}
+
+fn id_from_salt(salt: &[u8; SALT_LEN]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"pm vault id");
+    hash.update(salt);
+    hash.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 type WrappedParts = ([u8; SALT_LEN], [u8; NONCE_LEN], [u8; WRAPPED_KEY_LEN]);

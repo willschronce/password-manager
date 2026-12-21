@@ -175,11 +175,14 @@ fn installed_copy(dir: &Path) -> PathBuf {
 }
 
 fn backup_files(appdata: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(appdata.join("pm").join("backups")) else {
+    let Ok(folders) = std::fs::read_dir(appdata.join("pm").join("backups")) else {
         return Vec::new();
     };
-    let mut files: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
-    files.sort();
+    let mut files: Vec<PathBuf> = folders
+        .flat_map(|folder| std::fs::read_dir(folder.unwrap().path()).unwrap())
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort_by_key(|f| f.file_name().unwrap().to_owned());
     files
 }
 

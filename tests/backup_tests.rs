@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{Local, TimeZone};
 use password_manager::location::{Migration, migrate_old_vault};
-use password_manager::{KdfParams, Vault, backup};
+use password_manager::{Entry, KdfParams, Vault, backup};
 
 const MASTER: &str = "my test master password";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -110,20 +110,140 @@ fn a_clock_set_backwards_does_not_drop_the_backup_just_made() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn new_vault() -> Vault {
+    Vault::create(MASTER, KdfParams::fast_for_tests()).unwrap()
+}
+
+fn save_like_the_app(vault: &Vault, path: &Path, dir: &Path, when: SystemTime) {
+    backup::back_up(path, dir, when).unwrap();
+    fs::write(path, vault.to_bytes().unwrap()).unwrap();
+}
+
+fn save_many(vault: &mut Vault, path: &Path, dir: &Path, count: u32) {
+    for i in 0..count {
+        vault.add_entry(Entry::new(&format!("login {i}"), "user", "password"));
+        save_like_the_app(vault, path, dir, noon() + MINUTE * i);
+    }
+}
+
+fn files_in(folder: &Path) -> usize {
+    fs::read_dir(folder).map(|d| d.count()).unwrap_or(0)
+}
+
 #[test]
-fn one_vault_never_prunes_or_lists_another_vaults_backups() {
+fn one_vault_never_prunes_another_vaults_backups() {
     let root = temp_folder("separate");
     let dir = root.join("backups");
     fs::create_dir_all(root.join("other")).unwrap();
-    let main = root.join("v.pmv");
-    let other = root.join("other").join("v.pmv");
-    back_up_text(&main, &dir, "main", noon());
-    for i in 0..15 {
-        back_up_text(&other, &dir, &i.to_string(), noon() + MINUTE * (i + 1));
-    }
+    let (main_path, other_path) = (root.join("v.pmv"), root.join("other").join("v.pmv"));
+    let (mut main, mut other) = (new_vault(), new_vault());
 
-    assert_eq!(contents(&main, &dir), ["main"]);
-    assert_eq!(backup::list(&other, &dir).len(), 10);
+    save_many(&mut main, &main_path, &dir, 3);
+    save_many(&mut other, &other_path, &dir, 20);
+
+    assert_eq!(files_in(&dir.join(main.id())), 2);
+    assert_eq!(files_in(&dir.join(other.id())), 10);
+    assert_eq!(backup::list(&main_path, &dir).len(), 2);
+    assert_eq!(backup::list(&other_path, &dir).len(), 10);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_new_vault_at_the_same_path_keeps_the_old_backups_after_15_saves() {
+    let root = temp_folder("newvault");
+    let (path, dir) = (root.join("v.pmv"), root.join("backups"));
+    let mut old = new_vault();
+    save_many(&mut old, &path, &dir, 4);
+    let old_backups: Vec<Vec<u8>> =
+        backup::list(&path, &dir).iter().map(|b| fs::read(&b.path).unwrap()).collect();
+    assert_eq!(old_backups.len(), 3);
+
+    fs::remove_file(&path).unwrap();
+    let mut fresh = new_vault();
+    assert_ne!(fresh.id(), old.id());
+    save_many(&mut fresh, &path, &dir, 16);
+
+    assert_eq!(files_in(&dir.join(old.id())), 3);
+    assert_eq!(files_in(&dir.join(fresh.id())), 10);
+    let listed = backup::list(&path, &dir);
+    assert_eq!(listed.len(), 13);
+    for kept in &old_backups {
+        assert!(listed.iter().any(|b| &fs::read(&b.path).unwrap() == kept));
+    }
+    let mut ids: Vec<&str> = listed.iter().map(|b| b.vault_id.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_moved_vault_still_lists_its_backups() {
+    let root = temp_folder("moved");
+    let dir = root.join("backups");
+    fs::create_dir_all(root.join("elsewhere")).unwrap();
+    let (before, after) = (root.join("v.pmv"), root.join("elsewhere").join("renamed.pmv"));
+    let mut vault = new_vault();
+    save_many(&mut vault, &before, &dir, 3);
+
+    fs::rename(&before, &after).unwrap();
+
+    assert_eq!(backup::list(&after, &dir).len(), 2);
+    assert_eq!(backup::list(&before, &dir).len(), 2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_damaged_file_is_backed_up_apart_from_real_vaults() {
+    let root = temp_folder("damaged");
+    let (path, dir) = (root.join("v.pmv"), root.join("backups"));
+    let mut vault = new_vault();
+    save_many(&mut vault, &path, &dir, 3);
+    fs::write(&path, "damaged").unwrap();
+    backup::back_up(&path, &dir, noon() + DAY).unwrap();
+
+    assert_eq!(files_in(&dir.join(vault.id())), 2);
+    assert_eq!(backup::list(&path, &dir).len(), 3);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn labels_show_the_login_count_only_when_the_backup_can_be_read() {
+    let root = temp_folder("labels");
+    let (path, dir) = (root.join("v.pmv"), root.join("backups"));
+    let mut vault = new_vault();
+    save_many(&mut vault, &path, &dir, 4);
+    let listed = backup::list(&path, &dir);
+
+    let labels = backup::labels(&listed, Some(&vault));
+    assert!(labels[0].contains(&backup::label(listed[0].made)), "got: {labels:?}");
+    assert!(labels[0].contains("(3 logins)"), "got: {labels:?}");
+    assert!(labels[2].contains("(1 login)"), "got: {labels:?}");
+
+    let stranger = new_vault();
+    let labels = backup::labels(&listed, Some(&stranger));
+    assert!(!labels[0].contains("login"), "got: {labels:?}");
+    assert_eq!(labels[0], backup::label(listed[0].made));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn labels_tell_files_apart_when_more_than_one_lived_here() {
+    let root = temp_folder("labels-many");
+    let (path, dir) = (root.join("v.pmv"), root.join("backups"));
+    let mut old = new_vault();
+    save_many(&mut old, &path, &dir, 2);
+    fs::remove_file(&path).unwrap();
+    let mut fresh = new_vault();
+    save_many(&mut fresh, &path, &dir, 3);
+
+    let listed = backup::list(&path, &dir);
+    let labels = backup::labels(&listed, None);
+    for (backup, label) in listed.iter().zip(&labels) {
+        assert!(label.contains(&backup.vault_id[..6]), "got: {label}");
+    }
+    let one = backup::labels(&listed[..1], None);
+    assert!(!one[0].contains(&listed[0].vault_id[..6]), "got: {one:?}");
     let _ = fs::remove_dir_all(&root);
 }
 
