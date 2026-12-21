@@ -13,6 +13,9 @@ fixes bump the last.
 - Automatic backups. Before every save, the password file is copied to
   `%APPDATA%\pm\backups\`. The newest 10 copies are kept, plus the newest one
   of each day for 30 days.
+- Each password file keeps its backups in its own folder, and only ever prunes
+  there. Starting a new file at the same path leaves the old file's backups
+  alone, and a moved file still finds its backups.
 - **Restore from backup** in the desktop app and `pm-cli restore` in the
   terminal. Your current file is backed up before anything is restored.
 - If your password file is missing but backups exist, the app warns you and

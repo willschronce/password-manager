@@ -240,17 +240,22 @@ Every command accepts `--file NAME` to use a different password file (the older
 ## Backups
 
 Before every change to your password file, including a download from your sync
-server, a copy of the file as it was is saved in `%APPDATA%\pm\backups\` (on
-Linux and macOS, `~/.local/share/pm/backups/`). For each password file the
-newest 10 copies are kept, plus the newest copy of each day for the last 30
-days. Older ones are deleted. The copies are encrypted, because they are copies
-of the encrypted file.
+server, a copy of the file as it was is saved under `%APPDATA%\pm\backups\` (on
+Linux and macOS, `~/.local/share/pm/backups/`). Each password file gets its own
+folder there, named after an ID worked out from the file itself. For each
+password file the newest 10 copies are kept, plus the newest copy of each day for
+the last 30 days. Older ones are deleted, but only ever from that file's own
+folder, so another password file can never push your backups out. The copies are
+encrypted, because they are copies of the encrypted file.
 
 To go back to an earlier copy, click **Restore from backup** in the app, or run
 `pm-cli restore`. Your current file is backed up first, so a restore can be
-undone. If the password file is missing but backups of it exist, the app offers
-to restore one before it offers to create a new, empty file (`pm-cli init --new`
-does that from the terminal).
+undone. The list shows backups from every password file that has lived at that
+location, so starting a new file at the same path never hides or deletes the old
+file's backups. When the app is unlocked, each backup made by the open file also
+shows how many logins it holds. If the password file is missing but backups of it
+exist, the app offers to restore one before it offers to create a new, empty
+file (`pm-cli init --new` does that from the terminal).
 
 Things to know:
 
@@ -258,8 +263,9 @@ Things to know:
   made. If you change your master password because someone may know it, delete
   the old backups too.
 - A login you delete stays in older backups until they are pruned.
-- Backups belong to the file's location. If you move your password file
-  somewhere else, the earlier backups are not listed for the new path.
+- Moving or renaming your password file is fine: its backups are found again
+  from the file itself. The ID changes when you change the master password, so
+  backups from before the change are listed only at the old location.
 - The backups are on the same disk as the password file. They protect against
   mistakes, not against a lost or broken computer. Keep a copy somewhere else for
   that.
