@@ -1,9 +1,12 @@
-
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
+use zeroize::Zeroizing;
 
 use crate::vault::Entry;
 
@@ -108,6 +111,15 @@ pub struct HealthSummary {
     pub reused: usize,
     pub old: usize,
     pub breached: usize,
+    pub unchecked: usize,
+}
+
+impl HealthSummary {
+    // With `breaches_asked`, a login whose lookup got no answer is not good news.
+    pub fn all_clear(&self, breaches_asked: bool) -> bool {
+        self.weak + self.reused + self.old + self.breached == 0
+            && !(breaches_asked && self.unchecked > 0)
+    }
 }
 
 pub fn analyze_at(entries: &[Entry], now: u64) -> Vec<EntryHealth> {
@@ -157,38 +169,112 @@ pub fn summarize(report: &[EntryHealth]) -> HealthSummary {
         if r.old {
             s.old += 1;
         }
-        if matches!(r.breached, Some(n) if n > 0) {
-            s.breached += 1;
+        match r.breached {
+            Some(0) => {}
+            Some(_) => s.breached += 1,
+            None => s.unchecked += 1,
         }
     }
     s
 }
 
-pub trait BreachChecker {
-    fn times_seen(&self, password: &str) -> Result<u64, BreachError>;
+// The SHA-1 of a password as 40 upper-case hex digits. It can only be made from
+// a password, so the password itself can't be sent by mistake.
+pub struct PasswordHash(Zeroizing<String>);
+
+impl PasswordHash {
+    pub fn of(password: &str) -> PasswordHash {
+        let mut hex = Zeroizing::new(String::with_capacity(40));
+        for byte in Sha1::digest(password.as_bytes()) {
+            let _ = write!(hex, "{byte:02X}");
+        }
+        PasswordHash(hex)
+    }
 }
 
-pub fn check_breaches(report: &mut [EntryHealth], entries: &[Entry], checker: &dyn BreachChecker) {
-    // Map name -> password so we can look each one up. This lives only for the
-    // length of this call.
-    let by_name: HashMap<&str, &str> =
-        entries.iter().map(|e| (e.name.as_str(), e.password.as_str())).collect();
+pub trait BreachChecker {
+    fn lookup(&self, hash: &PasswordHash) -> Result<u64, BreachError>;
+}
 
-    // Remember results per password so we don't ask twice for a reused one.
-    let mut seen: HashMap<&str, u64> = HashMap::new();
+struct Lookup {
+    hash: PasswordHash,
+    names: Vec<String>,
+}
 
-    for r in report.iter_mut() {
-        let Some(&password) = by_name.get(r.name.as_str()) else {
-            continue;
-        };
-        if let Some(&count) = seen.get(password) {
-            r.breached = Some(count);
-            continue;
+// One lookup per different password, so a reused one isn't asked about twice.
+fn lookups(entries: &[Entry]) -> Vec<Lookup> {
+    let mut all: Vec<Lookup> = Vec::new();
+    for e in entries {
+        let hash = PasswordHash::of(&e.password);
+        match all.iter_mut().find(|known| known.hash.0 == hash.0) {
+            Some(known) => known.names.push(e.name.clone()),
+            None => all.push(Lookup { hash, names: vec![e.name.clone()] }),
         }
-        if let Ok(count) = checker.times_seen(password) {
-            seen.insert(password, count);
-            r.breached = Some(count);
-        }
+    }
+    all
+}
+
+pub type BreachAnswers = HashMap<String, u64>;
+
+// A breach check on its own thread. It holds hashes, never passwords. Dropping
+// this wipes the hashes still waiting, so at most the lookup already on its way
+// finishes.
+pub struct BreachCheck {
+    waiting: Arc<Mutex<Vec<Lookup>>>,
+    result: mpsc::Receiver<Result<BreachAnswers, String>>,
+}
+
+impl BreachCheck {
+    pub fn start(entries: &[Entry], checker: impl BreachChecker + Send + 'static) -> BreachCheck {
+        let waiting = Arc::new(Mutex::new(lookups(entries)));
+        let (sender, result) = mpsc::channel();
+        let queue = Arc::clone(&waiting);
+        thread::spawn(move || {
+            let mut answers = BreachAnswers::new();
+            let mut failed = false;
+            while let Some(Lookup { hash, names }) = next_lookup(&queue) {
+                match checker.lookup(&hash) {
+                    Ok(count) => answers.extend(names.into_iter().map(|name| (name, count))),
+                    Err(_) => failed = true,
+                }
+            }
+            let _ = sender.send(if failed && answers.is_empty() {
+                Err("Couldn't get an answer from the breach-check service. Check your \
+                     internet connection and try again."
+                    .to_string())
+            } else {
+                Ok(answers)
+            });
+        });
+        BreachCheck { waiting, result }
+    }
+
+    pub fn try_recv(&self) -> Result<Result<BreachAnswers, String>, TryRecvError> {
+        self.result.try_recv()
+    }
+}
+
+impl Drop for BreachCheck {
+    fn drop(&mut self) {
+        lock_queue(&self.waiting).clear();
+    }
+}
+
+// A function of its own so the queue isn't held during the network call.
+fn next_lookup(queue: &Mutex<Vec<Lookup>>) -> Option<Lookup> {
+    lock_queue(queue).pop()
+}
+
+fn lock_queue(queue: &Mutex<Vec<Lookup>>) -> MutexGuard<'_, Vec<Lookup>> {
+    queue.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// A login with no answer this time loses an earlier clean result, but keeps a
+// breach that was already found.
+pub fn apply_breach_answers(report: &mut [EntryHealth], answers: &BreachAnswers) {
+    for r in report {
+        let found_before = r.breached.filter(|&count| count > 0);
+        r.breached = answers.get(&r.name).copied().or(found_before);
     }
 }
 
@@ -215,31 +301,38 @@ pub struct PwnedChecker;
 
 const HIBP_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
 
-fn sha1_hex_upper(password: &str) -> String {
-    let digest = Sha1::digest(password.as_bytes());
-    let mut out = String::with_capacity(40);
-    for byte in digest {
-        out.push_str(&format!("{byte:02X}"));
-    }
-    out
-}
-
-fn count_from_response(full_hash_upper: &str, body: &str) -> u64 {
+// A filter's web page, a cut-off reply or an empty one must not read as "never
+// seen", so every line has to be a hash ending and a count.
+fn count_from_response(full_hash_upper: &str, body: &str) -> Result<u64, BreachError> {
     let suffix = &full_hash_upper[5..];
-    for line in body.lines() {
-        let line = line.trim();
-        if let Some((hash_suffix, count)) = line.split_once(':')
-            && hash_suffix.eq_ignore_ascii_case(suffix)
-        {
-            return count.trim().parse().unwrap_or(0);
+    let mut lines = 0;
+    let mut found = 0;
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (ending, count) = parse_range_line(line).ok_or_else(|| {
+            BreachError::BadResponse("it isn't a list of hashes and counts".into())
+        })?;
+        lines += 1;
+        if ending.eq_ignore_ascii_case(suffix) {
+            found = found.max(count);
         }
     }
-    0
+    if lines == 0 {
+        return Err(BreachError::BadResponse("it was empty".into()));
+    }
+    Ok(found)
+}
+
+fn parse_range_line(line: &str) -> Option<(&str, u64)> {
+    let (ending, count) = line.split_once(':')?;
+    if ending.len() != 35 || !ending.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((ending, count.trim().parse().ok()?))
 }
 
 impl BreachChecker for PwnedChecker {
-    fn times_seen(&self, password: &str) -> Result<u64, BreachError> {
-        let hash = sha1_hex_upper(password);
+    fn lookup(&self, hash: &PasswordHash) -> Result<u64, BreachError> {
+        let hash = hash.0.as_str();
         let prefix = &hash[..5];
         let url = format!("{HIBP_RANGE_URL}{prefix}");
 
@@ -259,7 +352,7 @@ impl BreachChecker for PwnedChecker {
 
         let body = response.into_string().map_err(|e| BreachError::BadResponse(e.to_string()))?;
 
-        Ok(count_from_response(&hash, &body))
+        count_from_response(hash, &body)
     }
 }
 
@@ -269,7 +362,20 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
     use super::*;
+
+    fn check_breaches(report: &mut [EntryHealth], entries: &[Entry], checker: &dyn BreachChecker) {
+        let mut answers = HashMap::new();
+        for Lookup { hash, names } in lookups(entries) {
+            if let Ok(count) = checker.lookup(&hash) {
+                answers.extend(names.into_iter().map(|name| (name, count)));
+            }
+        }
+        apply_breach_answers(report, &answers);
+    }
 
     fn entry(name: &str, password: &str, updated_at: u64) -> Entry {
         let mut e = Entry::new(name, "user", password);
@@ -372,8 +478,9 @@ mod tests {
     }
 
     impl BreachChecker for FakeChecker {
-        fn times_seen(&self, password: &str) -> Result<u64, BreachError> {
-            Ok(self.hits.get(password).copied().unwrap_or(0))
+        fn lookup(&self, hash: &PasswordHash) -> Result<u64, BreachError> {
+            let hit = self.hits.iter().find(|(password, _)| PasswordHash::of(password).0 == hash.0);
+            Ok(hit.map_or(0, |(_, &count)| count))
         }
     }
 
@@ -402,7 +509,7 @@ mod tests {
     #[test]
     fn sha1_matches_known_value() {
         // SHA-1 of "password" is a well-known fixed value.
-        assert_eq!(sha1_hex_upper("password"), "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8");
+        assert_eq!(*PasswordHash::of("password").0, "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8");
     }
 
     #[test]
@@ -413,7 +520,7 @@ mod tests {
         let body = format!(
             "0018A45C4D1DEF81644B54AB7F969B88D65:1\r\n{suffix}:3730471\r\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:2\r\n"
         );
-        assert_eq!(count_from_response(full, &body), 3_730_471);
+        assert_eq!(count_from_response(full, &body).unwrap(), 3_730_471);
     }
 
     #[test]
@@ -421,6 +528,114 @@ mod tests {
         let full = "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8";
         let body =
             "0018A45C4D1DEF81644B54AB7F969B88D65:1\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:9\r\n";
-        assert_eq!(count_from_response(full, body), 0);
+        assert_eq!(count_from_response(full, body).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_odd_reply_is_an_error_and_not_a_clean_result() {
+        let full = "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8";
+        let suffix = &full[5..];
+        let good = "0018A45C4D1DEF81644B54AB7F969B88D65:1";
+        for body in [
+            "".to_string(),
+            "\r\n\r\n".to_string(),
+            "<html><body>Blocked by your network: ask IT</body></html>".to_string(),
+            format!("{suffix}:lots"),
+            format!("{suffix}:"),
+            format!("{suffix}:99999999999999999999999"),
+            format!("{good}\r\n1E4C9B93F3F06"),
+            format!("{good}\r\n1E4C9B93F3F06:2"),
+        ] {
+            assert!(
+                matches!(count_from_response(full, &body), Err(BreachError::BadResponse(_))),
+                "accepted {body:?}"
+            );
+        }
+    }
+
+    struct OfflineChecker;
+
+    impl BreachChecker for OfflineChecker {
+        fn lookup(&self, _hash: &PasswordHash) -> Result<u64, BreachError> {
+            Err(BreachError::Network("offline".into()))
+        }
+    }
+
+    #[test]
+    fn a_failed_breach_check_is_never_all_clear() {
+        let entries = vec![entry("Fine", "Tr0ub4dour&3-xkcd-correct-horse", 0)];
+        let mut report = analyze_at(&entries, 1_000);
+        assert!(summarize(&report).all_clear(false));
+
+        check_breaches(&mut report, &entries, &OfflineChecker);
+        let summary = summarize(&report);
+        assert_eq!(summary.unchecked, 1);
+        assert!(!summary.all_clear(true));
+
+        let clean = FakeChecker { hits: HashMap::new() };
+        check_breaches(&mut report, &entries, &clean);
+        assert!(summarize(&report).all_clear(true));
+
+        // Going offline afterwards must not leave the old clean answer standing.
+        check_breaches(&mut report, &entries, &OfflineChecker);
+        assert!(!summarize(&report).all_clear(true));
+    }
+
+    // Reports each lookup, then waits to be told how it went.
+    struct SlowChecker {
+        asked: mpsc::Sender<()>,
+        replies: mpsc::Receiver<Result<u64, BreachError>>,
+    }
+
+    impl BreachChecker for SlowChecker {
+        fn lookup(&self, _hash: &PasswordHash) -> Result<u64, BreachError> {
+            let _ = self.asked.send(());
+            self.replies.recv().unwrap_or(Err(BreachError::Network("gone".into())))
+        }
+    }
+
+    const A_WHILE: Duration = Duration::from_secs(10);
+
+    fn wait_for(check: &BreachCheck) -> Result<BreachAnswers, String> {
+        check.result.recv_timeout(A_WHILE).expect("the check should finish")
+    }
+
+    #[test]
+    fn dropping_a_breach_check_stops_it() {
+        let entries = vec![entry("A", "one", 0), entry("B", "two", 0), entry("C", "three", 0)];
+        let (asked, lookups) = mpsc::channel();
+        let (reply, replies) = mpsc::channel();
+        let check = BreachCheck::start(&entries, SlowChecker { asked, replies });
+        let waiting = Arc::clone(&check.waiting);
+        lookups.recv_timeout(A_WHILE).expect("the first lookup should start");
+
+        drop(check);
+        assert!(lock_queue(&waiting).is_empty(), "the hashes should be gone at once");
+
+        // The lookup already under way ends, and then so does the thread.
+        reply.send(Ok(0)).unwrap();
+        assert_eq!(lookups.recv_timeout(A_WHILE), Err(RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn a_breach_check_asks_once_per_password_and_answers_for_every_login() {
+        let entries = vec![entry("A", "same", 0), entry("B", "other", 0), entry("C", "same", 0)];
+        let (asked, lookups) = mpsc::channel();
+        let (reply, replies) = mpsc::channel();
+        for _ in 0..3 {
+            reply.send(Ok(7)).unwrap();
+        }
+        let check = BreachCheck::start(&entries, SlowChecker { asked, replies });
+        let answers = wait_for(&check).unwrap();
+        assert_eq!(lookups.iter().count(), 2);
+        assert_eq!(answers.len(), 3);
+        assert!(answers.values().all(|&count| count == 7));
+    }
+
+    #[test]
+    fn a_breach_check_with_no_answers_is_an_error() {
+        let entries = vec![entry("A", "one", 0)];
+        assert!(wait_for(&BreachCheck::start(&entries, OfflineChecker)).is_err());
+        assert!(wait_for(&BreachCheck::start(&[], OfflineChecker)).unwrap().is_empty());
     }
 }
