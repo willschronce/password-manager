@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <title>pm extension settings</title>
@@ -10,11 +10,13 @@
         --muted: #666;
         --bg: #ffffff;
         --border: #cfcfcf;
-        --green: #16a34a;
-        --green-dark: #128a3e;
+        --green: #15803d;
+        --green-dark: #166534;
+        --good: #15803d;
+        --bad: #c0392b;
       }
       @media (prefers-color-scheme: dark) {
-        :root { --fg: #ececec; --muted: #a0a0a0; --bg: #202124; --border: #3a3b3d; }
+        :root { --fg: #ececec; --muted: #a0a0a0; --bg: #202124; --border: #3a3b3d; --good: #4ade80; --bad: #f28b82; }
       }
       body {
         font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
@@ -28,7 +30,7 @@
       h1 img { width: 24px; height: 24px; }
       p.hint { color: var(--muted); }
       label { display: block; margin: 18px 0 6px; font-weight: 600; }
-      input[type="text"], input[type="password"] {
+      input[type="password"] {
         width: 100%;
         box-sizing: border-box;
         padding: 8px 10px;
@@ -50,14 +52,11 @@
         font: inherit;
       }
       button:hover { background: var(--green-dark); }
-      button.secondary { background: transparent; color: var(--green); border: 1px solid var(--green); }
+      button.secondary { background: transparent; color: var(--good); border: 1px solid var(--good); }
       #result { margin-top: 16px; min-height: 20px; }
       code { background: rgba(127,127,127,0.15); padding: 1px 4px; border-radius: 4px; }
       ol { padding-left: 20px; color: var(--muted); }
       ol li { margin: 4px 0; }
-      details { margin-top: 24px; }
-      summary { cursor: pointer; color: var(--muted); }
-      details label { margin-top: 12px; }
     </style>
   </head>
   <body>
@@ -75,14 +74,7 @@
       <button id="save">Save</button>
       <button id="test" class="secondary">Test connection</button>
     </div>
-    <div id="result"></div>
-
-    <details>
-      <summary>Advanced</summary>
-      <label for="serverUrl">Server address</label>
-      <input id="serverUrl" type="text" spellcheck="false" placeholder="http://127.0.0.1:8765" />
-      <p class="hint">Leave this as the default unless you changed the connector's address.</p>
-    </details>
+    <div id="result" role="status"></div>
 
     <script src="connector.js"></script>
     <script src="options.js"></script>

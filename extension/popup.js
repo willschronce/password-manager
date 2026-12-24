@@ -1,5 +1,5 @@
-// The popup: list the logins that match the site in the active tab, and fill
-// one into the page when you click it.
+// The popup: list the logins that match the site in the active tab, and fetch
+// and fill one into the page when you click it.
 
 const hostEl = document.getElementById("host");
 const messageEl = document.getElementById("message");
@@ -9,48 +9,98 @@ document.getElementById("open-options").addEventListener("click", () => {
   chrome.runtime.openOptionsPage();
 });
 
-function showMessage(html) {
-  messageEl.innerHTML = "";
-  messageEl.append(...htmlToNodes(html));
+function showMessage(text) {
+  messageEl.textContent = text;
 }
 
-// Build nodes from a tiny, fixed set of our own strings (no page content), so
-// we never inject anything untrusted.
-function htmlToNodes(text) {
-  const span = document.createElement("span");
-  span.textContent = text;
-  return [span];
-}
-
-// The hostname of the active tab, or null if it isn't a normal web page.
-async function activeHost() {
+// The origin of the active tab, or null if it isn't a normal web page.
+async function activePage() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.url) return { tabId: null, host: null };
+  if (!tab || !tab.url) return { tabId: null, origin: null };
   let url;
   try {
     url = new URL(tab.url);
   } catch (e) {
-    return { tabId: tab.id, host: null };
+    return { tabId: tab.id, origin: null };
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { tabId: tab.id, host: null };
+    return { tabId: tab.id, origin: null };
   }
-  return { tabId: tab.id, host: url.hostname };
+  return { tabId: tab.id, origin: url.origin };
 }
 
-function renderLogins(tabId, host, logins) {
-  listEl.innerHTML = "";
-  if (!logins.length) {
-    showMessage("No saved login for " + host + ".");
+function noLoginText(origin, heldBack) {
+  if (heldBack === "needs_https") {
+    return (
+      "Your login for this site is saved for https, and this page is not encrypted. Someone " +
+      "on the network could be showing it to you. Only if you know this site has no https, " +
+      "change the login's address in pm to " +
+      origin
+    );
+  }
+  if (heldBack === "other_address") {
+    return (
+      "Your login for this site is saved for a different port or scheme. To use it here, " +
+      "change the login's address in pm to " +
+      origin
+    );
+  }
+  return "No saved login for " + origin;
+}
+
+const LOCKED = "Your passwords are locked. Unlock pm and turn the connector on again.";
+
+// The password is only asked for here, once the user has picked a login.
+async function fill(cfg, tabId, origin, login, button) {
+  let answer;
+  try {
+    answer = await pmPassword(cfg, login.id, origin);
+  } catch (e) {
+    showMessage(pmExplain(e));
     return;
   }
-  showMessage("");
+  if (!answer.unlocked) {
+    showMessage(LOCKED);
+    return;
+  }
+  try {
+    const [run] = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [origin, login.username || "", answer.password || "", button.allowedTarget || ""],
+      func: fillInPage,
+    });
+    const outcome = (run && run.result) || {};
+    if (outcome.result === "filled") {
+      window.close();
+      return;
+    }
+    showMessage(fillResultText(outcome));
+    if (outcome.result === "other_target") {
+      button.allowedTarget = outcome.target;
+      button.textContent = "Fill anyway";
+    }
+  } catch (e) {
+    showMessage("Couldn't fill this page.");
+  }
+}
+
+function renderLogins(cfg, tabId, origin, result) {
+  const logins = result.logins || [];
+  listEl.innerHTML = "";
+  if (!logins.length) {
+    showMessage(noLoginText(origin, result.held_back));
+    return;
+  }
+  showMessage(
+    result.exposed ? "Not encrypted: others on the network can read what you fill in here." : ""
+  );
   for (const login of logins) {
     const li = document.createElement("li");
     const text = document.createElement("div");
+    text.id = "login-" + login.id;
     const name = document.createElement("div");
     name.className = "name";
-    name.textContent = login.name || host;
+    name.textContent = login.name || origin;
     const user = document.createElement("div");
     user.className = "user";
     user.textContent = login.username || "(no username)";
@@ -59,18 +109,9 @@ function renderLogins(tabId, host, logins) {
     const btn = document.createElement("button");
     btn.className = "fill";
     btn.textContent = "Fill";
-    btn.addEventListener("click", async () => {
-      try {
-        await chrome.scripting.executeScript({
-          target: { tabId },
-          args: [login.username || "", login.password || ""],
-          func: fillInPage,
-        });
-        window.close();
-      } catch (e) {
-        showMessage("Couldn't fill this page.");
-      }
-    });
+    // So a screen reader says which login each button is for.
+    btn.setAttribute("aria-describedby", text.id);
+    btn.addEventListener("click", () => fill(cfg, tabId, origin, login, btn));
 
     li.append(text, btn);
     listEl.append(li);
@@ -79,22 +120,26 @@ function renderLogins(tabId, host, logins) {
 
 // Runs inside the web page (not here). Finds the login fields and fills them,
 // letting the page know they changed. Self-contained on purpose: everything it
-// needs is defined inside, because it's serialized and injected.
-function fillInPage(username, password) {
+// needs is defined inside, because it's serialized and injected. Returns what
+// happened, for fillResultText.
+function fillInPage(origin, username, password, allowedTarget) {
+  // The tab may have moved to another site since the popup looked at it.
+  if (location.origin !== origin) return { result: "moved" };
+  // Sites sandbox files that others uploaded, to keep them apart from the rest.
+  if (window.origin === "null") return { result: "sandboxed" };
+
   function visible(el) {
     const rect = el.getBoundingClientRect();
-    const style = getComputedStyle(el);
     return (
       rect.width > 0 &&
       rect.height > 0 &&
-      style.visibility !== "hidden" &&
-      style.display !== "none"
+      rect.right + scrollX > 0 &&
+      rect.bottom + scrollY > 0 &&
+      el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
     );
   }
   function setValue(el, value) {
-    const proto =
-      el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, "value");
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
     if (setter && setter.set) {
       setter.set.call(el, value);
     } else {
@@ -103,75 +148,128 @@ function fillInPage(username, password) {
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
-
-  const passwords = Array.from(document.querySelectorAll('input[type="password"]')).filter(visible);
-  const pw = passwords[0] || null;
-
-  let user = null;
-  if (pw && pw.form) {
-    const candidates = Array.from(pw.form.querySelectorAll("input")).filter(
-      (i) => visible(i) && ["text", "email", "tel", ""].includes(i.type)
+  function looksLikeUsername(el) {
+    return (
+      el.type === "email" ||
+      /\busername\b/i.test(el.autocomplete) ||
+      /user|email/i.test(el.name + " " + el.id) ||
+      /login/i.test(el.name)
     );
-    // Prefer the text field just before the password field.
-    const before = candidates.filter(
-      (i) => i.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING
-    );
-    user = before[before.length - 1] || candidates[0] || null;
-  }
-  if (!user) {
-    const sel =
-      'input[autocomplete="username"], input[type="email"], ' +
-      'input[name*="user" i], input[id*="user" i], ' +
-      'input[name*="email" i], input[id*="email" i], ' +
-      'input[name*="login" i]';
-    user = Array.from(document.querySelectorAll(sel)).filter(visible)[0] || null;
   }
 
+  const inputs = Array.from(document.querySelectorAll("input")).filter(
+    (el) => !el.disabled && visible(el)
+  );
+  const passwords = inputs.filter((el) => el.type === "password");
+  const texts = inputs.filter((el) => ["text", "email", "tel"].includes(el.type));
+  const focused = document.activeElement;
+
+  if (!passwords.length) {
+    // Some sites ask for the username on a page of its own.
+    const named = texts.filter(looksLikeUsername);
+    const user = texts.includes(focused) ? focused : named.length === 1 ? named[0] : null;
+    if (!user || !username) return { result: "no_field" };
+    setValue(user, username);
+    return { result: "filled" };
+  }
+
+  const pw = passwords.includes(focused) ? focused : passwords.length === 1 ? passwords[0] : null;
+  if (!pw) return { result: "choose" };
+
+  if (pw.form) {
+    // Read through the prototype, because a field named "action" or
+    // "getAttribute" would hide the form's own.
+    const actions = [Element.prototype.getAttribute.call(pw.form, "action")];
+    // A button can send the form somewhere else.
+    for (const el of document.querySelectorAll("[formaction]")) {
+      if (el.form === pw.form && ["submit", "image"].includes(el.type)) {
+        actions.push(el.getAttribute("formaction"));
+      }
+    }
+    const others = new Set();
+    for (const action of actions) {
+      let target;
+      try {
+        // Asked of the box, because an image named "baseURI" hides the document's.
+        target = new URL(action || location.href, pw.baseURI);
+      } catch (e) {
+        continue; // A target the browser can't read either goes nowhere.
+      }
+      if (!/^https?:$/.test(target.protocol) || target.origin === origin) continue;
+      if (location.protocol === "https:" && target.protocol === "http:") {
+        return { result: "unencrypted_target" };
+      }
+      others.add(target.origin);
+    }
+    const target = [...others].join(" and ");
+    if (target && target !== allowedTarget) return { result: "other_target", target };
+  }
+
+  // Prefer the text field just before the password field.
+  const near = texts.filter((el) => el.form === pw.form && (pw.form || looksLikeUsername(el)));
+  const before = near.filter(
+    (el) => el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING
+  );
+  const user = before[before.length - 1] || near[0] || null;
   if (user && username) setValue(user, username);
-  if (pw && password) setValue(pw, password);
+  if (password) setValue(pw, password);
+  return { result: "filled" };
+}
+
+function fillResultText(outcome) {
+  switch (outcome.result) {
+    case "moved":
+      return "The page changed, so nothing was filled in. Open pm again to retry.";
+    case "sandboxed":
+      return "The site marks this page as not its own, so nothing was filled in.";
+    case "choose":
+      return (
+        "This page has more than one password box. Click the one you want to fill, " +
+        "then open pm again."
+      );
+    case "no_field":
+      return (
+        "No sign-in box found. Click the box you want to fill, then open pm again. If it " +
+        "still isn't found, copy the password from the pm app."
+      );
+    case "unencrypted_target":
+      return "This form would send your password unencrypted, so nothing was filled in.";
+    case "other_target":
+      return (
+        "This form sends your password to another site, " +
+        outcome.target +
+        ". Some sites " +
+        "sign you in that way. If you expected it, click Fill anyway."
+      );
+    default:
+      return "Couldn't fill this page.";
+  }
 }
 
 async function main() {
   const cfg = await pmLoadConfig();
-  const { tabId, host } = await activeHost();
+  const { tabId, origin } = await activePage();
 
-  hostEl.textContent = host ? host : "";
+  hostEl.textContent = origin || "";
 
   if (!cfg.token) {
     showMessage("Set up the connection first: open Settings and paste the token from the app.");
     return;
   }
-  if (!host) {
+  if (!origin) {
     showMessage("Open a website to fill a login.");
     return;
   }
 
-  // Check the connector is there and unlocked.
-  let status;
   try {
-    status = await pmStatus(cfg);
-  } catch (e) {
-    showMessage("Can't reach the app. In pm, click Browser extension, then Turn on.");
-    return;
-  }
-  if (!status.unlocked) {
-    showMessage("Your passwords are locked. Unlock pm and turn the connector on again.");
-    return;
-  }
-
-  try {
-    const result = await pmLogins(cfg, host);
+    const result = await pmLogins(cfg, origin);
     if (!result.unlocked) {
-      showMessage("Your passwords are locked. Unlock pm and turn the connector on again.");
+      showMessage(LOCKED);
       return;
     }
-    renderLogins(tabId, host, result.logins || []);
+    renderLogins(cfg, tabId, origin, result);
   } catch (e) {
-    if (String(e.message) === "unauthorized") {
-      showMessage("The token wasn't accepted. Check it in Settings against the one the app shows.");
-    } else {
-      showMessage("Couldn't get your logins. Is the connector still on in pm?");
-    }
+    showMessage(pmExplain(e));
   }
 }
 

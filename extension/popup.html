@@ -1,7 +1,8 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8" />
+    <title>pm</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -9,8 +10,8 @@
         --muted: #666;
         --bg: #ffffff;
         --border: #e2e2e2;
-        --green: #16a34a;
-        --green-dark: #128a3e;
+        --green: #15803d;
+        --green-dark: #166534;
       }
       @media (prefers-color-scheme: dark) {
         :root {
@@ -37,7 +38,6 @@
       header .title { font-weight: 600; }
       .host { color: var(--muted); padding: 0 14px 10px; word-break: break-all; }
       #message { padding: 4px 14px 14px; color: var(--muted); }
-      #message a { color: var(--green); cursor: pointer; text-decoration: underline; }
       ul { list-style: none; margin: 0; padding: 0 0 6px; }
       li {
         display: flex;
@@ -61,7 +61,16 @@
       }
       button.fill:hover { background: var(--green-dark); }
       footer { padding: 8px 14px 12px; border-top: 1px solid var(--border); }
-      footer a { color: var(--muted); cursor: pointer; font-size: 12px; text-decoration: underline; }
+      #open-options {
+        border: 0;
+        padding: 0;
+        background: none;
+        color: var(--muted);
+        cursor: pointer;
+        font: inherit;
+        font-size: 12px;
+        text-decoration: underline;
+      }
     </style>
   </head>
   <body>
@@ -70,9 +79,9 @@
       <span class="title">pm</span>
     </header>
     <div class="host" id="host"></div>
-    <div id="message"></div>
+    <div id="message" role="status"></div>
     <ul id="logins"></ul>
-    <footer><a id="open-options">Settings</a></footer>
+    <footer><button id="open-options">Settings</button></footer>
     <script src="connector.js"></script>
     <script src="popup.js"></script>
   </body>

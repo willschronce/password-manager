@@ -19,6 +19,7 @@
   "options_page": "options.html",
   "permissions": ["storage", "activeTab", "scripting"],
   "host_permissions": ["http://127.0.0.1:8765/*"],
+  "content_security_policy": { "extension_pages": "script-src 'self'" },
   "browser_specific_settings": {
     "gecko": {
       "id": "pm@willschronce.github.io",

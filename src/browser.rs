@@ -1,69 +1,178 @@
-
 use std::fs;
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::OsRng;
 use chacha20poly1305::aead::rand_core::RngCore;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use zeroize::Zeroize;
+use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::vault::Vault;
+use crate::{http, location};
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8765";
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8765";
 
-// Host of a URL, and matching two hosts
+// How long a lock waits for the connector to let go of its port.
+const STOP_WAIT: Duration = Duration::from_millis(500);
 
-pub fn host_from_url(raw: &str) -> Option<String> {
+const LIMITS: http::Limits = http::Limits {
+    connections: 32,
+    head: Duration::from_secs(10),
+    transfer: Duration::from_secs(10),
+};
+
+// Which pages a saved address is offered on
+
+#[derive(PartialEq)]
+enum Host {
+    Ip(IpAddr),
+    Name(String),
+}
+
+struct Site {
+    https: Option<bool>,
+    host: Host,
+    port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SiteMatch {
+    Yes,
+    No,
+    // Right host, but the login is for https and the page isn't encrypted.
+    NeedsHttps,
+    // Right host, but another port, or https where the login is for http.
+    OtherAddress,
+}
+
+// Anything a browser could read differently from us gives None, so it is
+// never offered.
+fn parse_site(raw: &str) -> Option<Site> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    // Drop a scheme like "https://" if there is one.
-    let after_scheme = match s.find("://") {
-        Some(i) => &s[i + 3..],
-        None => s,
+    let is_scheme = |p: &str| {
+        p.starts_with(|c: char| c.is_ascii_alphabetic())
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
     };
-    // The authority is everything up to the first '/', '?' or '#'.
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or(after_scheme);
-    // Drop any "user:pass@" in front.
-    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-    // Drop the port, taking care with "[::1]:443".
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split_once(']').map(|(inner, _)| inner).unwrap_or(rest)
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
-            _ => host_port,
+    let (https, rest) = match s.split_once("://") {
+        Some((scheme, rest)) if is_scheme(scheme) => {
+            match scheme.to_ascii_lowercase().as_str() {
+                "https" => (Some(true), rest),
+                "http" => (Some(false), rest),
+                // An app address such as android:// is not a web host.
+                _ => return None,
+            }
         }
+        // Browsers forgive a missing slash. Here "https:/bank.example" would be
+        // a machine at home called "https".
+        _ => match s.split_once(':') {
+            Some((name, _)) if ["http", "https"].iter().any(|n| name.eq_ignore_ascii_case(n)) => {
+                return None;
+            }
+            _ => (None, s),
+        },
     };
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() { None } else { Some(host) }
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+
+    let (host, port) = if let Some(inner) = host_port.strip_prefix('[') {
+        let (address, tail) = inner.split_once(']')?;
+        let port = if tail.is_empty() { "" } else { tail.strip_prefix(':')? };
+        (Host::Ip(IpAddr::V6(address.parse().ok()?)), port)
+    } else {
+        let (name, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+        let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        {
+            return None;
+        }
+        (name.parse().map(Host::Ip).unwrap_or(Host::Name(name)), port)
+    };
+    let port = match port {
+        "" => None,
+        p if p.bytes().all(|b| b.is_ascii_digit()) => Some(p.parse().ok()?),
+        _ => return None,
+    };
+    Some(Site { https, host, port })
 }
 
-pub fn normalize_host(host: &str) -> String {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    h.strip_prefix("www.").unwrap_or(&h).to_string()
-}
-
-pub fn hosts_match(entry_url: &str, request_host: &str) -> bool {
-    match (host_from_url(entry_url), host_from_url(request_host)) {
-        (Some(a), Some(b)) => normalize_host(&a) == normalize_host(&b),
-        _ => false,
+// Places where plain http is normal because a certificate is hard to get.
+fn is_local(host: &Host) -> bool {
+    match host {
+        Host::Ip(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Host::Ip(IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+        Host::Name(name) => {
+            !name.contains('.')
+                || [".localhost", ".local", ".home.arpa", ".internal", ".lan"]
+                    .iter()
+                    .any(|ending| name.ends_with(ending))
+        }
     }
+}
+
+fn same_host(a: &Host, b: &Host) -> bool {
+    // "www.shop" is a public site and "shop" a machine at home, so "www." is
+    // only ignored in front of a name that has a dot of its own.
+    let bare = |name: &str| match name.strip_prefix("www.") {
+        Some(rest) if rest.contains('.') => rest.to_string(),
+        _ => name.to_string(),
+    };
+    match (a, b) {
+        (Host::Name(a), Host::Name(b)) => bare(a) == bare(b),
+        _ => a == b,
+    }
+}
+
+pub fn site_match(saved: &str, page_origin: &str) -> SiteMatch {
+    let (Some(saved), Some(page)) = (parse_site(saved), parse_site(page_origin)) else {
+        return SiteMatch::No;
+    };
+    let Some(page_https) = page.https else { return SiteMatch::No };
+    if !same_host(&saved.host, &page.host) {
+        return SiteMatch::No;
+    }
+    let page_port = page.port.unwrap_or(if page_https { 443 } else { 80 });
+    let https_only = match saved.https {
+        Some(https) => https,
+        None => !is_local(&saved.host),
+    };
+    let offered = if https_only {
+        page_https && page_port == saved.port.unwrap_or(443)
+    } else if saved.https == Some(false) {
+        let moved_to_https = saved.port.is_none() && page_https && page_port == 443;
+        moved_to_https || (!page_https && page_port == saved.port.unwrap_or(80))
+    } else {
+        saved.port.is_none_or(|port| port == page_port)
+    };
+    match offered {
+        true => SiteMatch::Yes,
+        false if https_only && !page_https => SiteMatch::NeedsHttps,
+        false => SiteMatch::OtherAddress,
+    }
+}
+
+pub fn is_exposed(page_origin: &str) -> bool {
+    parse_site(page_origin).is_some_and(|p| p.https == Some(false) && !is_local(&p.host))
 }
 
 // The token
 
-pub fn generate_token() -> String {
+fn random_hex() -> String {
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
-    let token = data_encoding::HEXLOWER.encode(&bytes);
-    bytes.zeroize();
-    token
+    data_encoding::HEXLOWER.encode(&bytes)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -84,9 +193,28 @@ pub fn token_matches(expected: &str, presented: Option<&str>) -> bool {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+// The extension checks this before it sends the token, so a program that takes
+// the port while pm is locked never gets to see it.
+pub fn status_proof(token: &str, challenge: &str) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(b"pm status v1|");
+    mac.update(challenge.as_bytes());
+    data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
+}
+
+fn is_challenge(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Only a salt is kept on disk. The token comes from it and the vault key, so a
+// program that can read this file, or replace it, doesn't learn the token.
+// Unknown fields are refused so that a file from 0.10, which held the token
+// itself, is replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BrowserConfig {
-    pub token: String,
+    salt: String,
 }
 
 impl BrowserConfig {
@@ -96,28 +224,46 @@ impl BrowserConfig {
         PathBuf::from(name)
     }
 
-    pub fn load_or_create(vault_path: &Path) -> std::io::Result<BrowserConfig> {
-        let path = Self::sidecar_path(vault_path);
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(config) = serde_json::from_slice::<BrowserConfig>(&bytes)
-            && !config.token.is_empty()
-        {
-            return Ok(config);
+    pub fn load_or_create(vault_path: &Path) -> io::Result<BrowserConfig> {
+        match fs::read(Self::sidecar_path(vault_path)) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(config) => Ok(config),
+                Err(_) => Self::reset(vault_path),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::reset(vault_path),
+            Err(e) => Err(e),
         }
-        let config = BrowserConfig { token: generate_token() };
-        config.save(vault_path)?;
+    }
+
+    // A new salt means a new token; the old one stops working.
+    pub fn reset(vault_path: &Path) -> io::Result<BrowserConfig> {
+        let config = BrowserConfig { salt: random_hex() };
+        let text = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
+        location::write_private(&Self::sidecar_path(vault_path), &text)?;
         Ok(config)
     }
 
-    pub fn save(&self, vault_path: &Path) -> std::io::Result<()> {
-        let path = Self::sidecar_path(vault_path);
-        let text = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        fs::write(&path, text)
+    pub fn token(&self, vault: &Vault) -> Zeroizing<String> {
+        vault.derive_token(self.salt.as_bytes())
     }
 }
 
 pub fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+// Whether nobody has used the connector for this long. `activity` holds the
+// time of the last request with the right token.
+pub fn idle_for(activity: &AtomicU64, timeout: Duration) -> bool {
+    // Read before the clock, or a request in between would look like the future.
+    let last = activity.load(Ordering::SeqCst);
+    is_idle(last, now_millis(), timeout)
+}
+
+// A clock that went backwards says nothing about how long it has been, so it
+// counts as too long.
+fn is_idle(last: u64, now: u64, timeout: Duration) -> bool {
+    now.checked_sub(last).is_none_or(|idle| u128::from(idle) >= timeout.as_millis())
 }
 
 // Which callers are allowed
@@ -162,43 +308,73 @@ impl Drop for LoginRecord {
     }
 }
 
+struct Listed {
+    id: String,
+    record: LoginRecord,
+}
+
 #[derive(Default)]
 pub struct LoginSnapshot {
     pub unlocked: bool,
-    pub records: Vec<LoginRecord>,
+    logins: Vec<Listed>,
 }
 
 impl LoginSnapshot {
     pub fn locked() -> LoginSnapshot {
-        LoginSnapshot { unlocked: false, records: Vec::new() }
+        LoginSnapshot::default()
     }
 
-    pub fn matches(&self, host: &str) -> Vec<&LoginRecord> {
+    // Each login gets a new random id, which the extension uses to ask for its
+    // password.
+    pub fn open(records: Vec<LoginRecord>) -> LoginSnapshot {
+        let logins = records.into_iter().map(|record| Listed { id: random_hex(), record });
+        LoginSnapshot { unlocked: true, logins: logins.collect() }
+    }
+
+    fn matches(&self, origin: &str) -> Vec<&Listed> {
+        self.with_match(origin, SiteMatch::Yes)
+    }
+
+    // Checks the origin again, so an id alone isn't a way around the site match.
+    fn password(&self, id: &str, origin: &str) -> Option<&str> {
+        let login = self.matches(origin).into_iter().find(|l| l.id == id)?;
+        Some(&login.record.password)
+    }
+
+    // Why the site's logins weren't offered, when the host alone would match.
+    fn held_back(&self, origin: &str) -> Option<&'static str> {
+        if !self.with_match(origin, SiteMatch::NeedsHttps).is_empty() {
+            Some("needs_https")
+        } else if !self.with_match(origin, SiteMatch::OtherAddress).is_empty() {
+            Some("other_address")
+        } else {
+            None
+        }
+    }
+
+    fn with_match(&self, origin: &str, wanted: SiteMatch) -> Vec<&Listed> {
         if !self.unlocked {
             return Vec::new();
         }
-        self.records.iter().filter(|r| hosts_match(&r.url, host)).collect()
+        self.logins.iter().filter(|l| site_match(&l.record.url, origin) == wanted).collect()
     }
 
     pub fn clear(&mut self) {
-        self.records.clear(); // each LoginRecord zeroes itself as it's dropped
+        self.logins.clear(); // each LoginRecord zeroes itself as it's dropped
         self.unlocked = false;
     }
 }
 
 pub struct ConnectorState {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub logins: LoginSnapshot,
-    pub app_version: &'static str,
+    // How long nobody may use it before a request finds it locked.
+    pub idle_limit: Option<Duration>,
 }
 
 impl ConnectorState {
-    pub fn new(token: String) -> ConnectorState {
-        ConnectorState {
-            token,
-            logins: LoginSnapshot::locked(),
-            app_version: env!("CARGO_PKG_VERSION"),
-        }
+    pub fn new(token: Zeroizing<String>) -> ConnectorState {
+        ConnectorState { token, logins: LoginSnapshot::locked(), idle_limit: None }
     }
 }
 
@@ -217,6 +393,8 @@ pub struct ConnectorResponse {
     pub content_type: &'static str,
     pub body: Vec<u8>,
     pub allow_origin: Option<String>,
+    // The request carried the right token, so the owner is using the connector.
+    pub used_token: bool,
 }
 
 fn json_response(
@@ -225,7 +403,13 @@ fn json_response(
     allow_origin: Option<String>,
 ) -> ConnectorResponse {
     let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
-    ConnectorResponse { status, content_type: "application/json", body, allow_origin }
+    ConnectorResponse {
+        status,
+        content_type: "application/json",
+        body,
+        allow_origin,
+        used_token: false,
+    }
 }
 
 fn split_target(target: &str) -> (&str, Option<&str>) {
@@ -276,6 +460,63 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// Extension files saved by 0.10 or older ask by host name alone, which can't
+// tell https from http. They only know how to show a list of logins, so the
+// answer is a list with one line that says what to do.
+fn outdated_extension(allow_origin: Option<String>) -> ConnectorResponse {
+    let message = "Update the extension: in pm, click Browser extension, save the files again, \
+                   then reload the extension in your browser.";
+    json_response(
+        200,
+        json!({
+            "error": "outdated_extension",
+            "unlocked": true,
+            "logins": [{ "name": message, "username": "", "password": "" }],
+        }),
+        allow_origin,
+    )
+}
+
+fn answer_with_token(
+    state: &ConnectorState,
+    path: &str,
+    query: Option<&str>,
+    allow: Option<String>,
+) -> ConnectorResponse {
+    let origin = match query_param(query, "origin") {
+        Some(o) if !o.trim().is_empty() => o,
+        _ => return json_response(400, json!({ "error": "missing_origin" }), allow),
+    };
+    if !state.logins.unlocked {
+        return json_response(200, json!({ "unlocked": false, "logins": [] }), allow);
+    }
+    if path == "/password" {
+        let id = query_param(query, "id").unwrap_or_default();
+        return match state.logins.password(&id, &origin) {
+            Some(password) => {
+                json_response(200, json!({ "unlocked": true, "password": password }), allow)
+            }
+            None => json_response(404, json!({ "error": "no_such_login" }), allow),
+        };
+    }
+    let matches = state.logins.matches(&origin);
+    let held_back = if matches.is_empty() { state.logins.held_back(&origin) } else { None };
+    let logins: Vec<serde_json::Value> = matches
+        .into_iter()
+        .map(|l| json!({ "id": l.id, "name": l.record.name, "username": l.record.username }))
+        .collect();
+    json_response(
+        200,
+        json!({
+            "unlocked": true,
+            "logins": logins,
+            "held_back": held_back,
+            "exposed": is_exposed(&origin),
+        }),
+        allow,
+    )
+}
+
 pub fn handle_request(state: &ConnectorState, req: &ConnectorRequest) -> ConnectorResponse {
     // 1. Must be a loopback Host (guards against DNS-rebinding).
     if !req.host_header.map(host_is_local).unwrap_or(false) {
@@ -294,6 +535,7 @@ pub fn handle_request(state: &ConnectorState, req: &ConnectorRequest) -> Connect
             content_type: "text/plain",
             body: Vec::new(),
             allow_origin: allow,
+            used_token: false,
         };
     }
 
@@ -301,36 +543,31 @@ pub fn handle_request(state: &ConnectorState, req: &ConnectorRequest) -> Connect
 
     // 4. Routes.
     if path == "/status" && req.method.eq_ignore_ascii_case("GET") {
-        return json_response(
-            200,
-            json!({
-                "app": "password-manager",
-                "version": state.app_version,
-                "unlocked": state.logins.unlocked,
-            }),
-            allow,
-        );
+        let answer = match query_param(query, "challenge") {
+            Some(challenge) if is_challenge(&challenge) => {
+                json!({ "proof": status_proof(&state.token, &challenge) })
+            }
+            Some(_) => return json_response(400, json!({ "error": "bad_challenge" }), allow),
+            // An outdated extension sends no challenge. It only goes on to
+            // /logins, where it is told to update, if it hears "unlocked", so
+            // this says nothing about the vault.
+            None => json!({ "unlocked": true }),
+        };
+        return json_response(200, answer, allow);
     }
 
-    if path == "/logins" && req.method.eq_ignore_ascii_case("GET") {
+    if matches!(path, "/logins" | "/password") && req.method.eq_ignore_ascii_case("GET") {
+        if query_param(query, "host").is_some() {
+            return outdated_extension(allow);
+        }
         let presented = req.auth_header.and_then(|h| h.strip_prefix("Bearer "));
         if !token_matches(&state.token, presented) {
             return json_response(401, json!({ "error": "unauthorized" }), allow);
         }
-        let host = match query_param(query, "host") {
-            Some(h) if !h.trim().is_empty() => h,
-            _ => return json_response(400, json!({ "error": "missing_host" }), allow),
+        return ConnectorResponse {
+            used_token: true,
+            ..answer_with_token(state, path, query, allow)
         };
-        if !state.logins.unlocked {
-            return json_response(200, json!({ "unlocked": false, "logins": [] }), allow);
-        }
-        let logins: Vec<serde_json::Value> = state
-            .logins
-            .matches(&host)
-            .into_iter()
-            .map(|r| json!({ "name": r.name, "username": r.username, "password": r.password }))
-            .collect();
-        return json_response(200, json!({ "unlocked": true, "logins": logins }), allow);
     }
 
     json_response(404, json!({ "error": "not_found" }), allow)
@@ -338,113 +575,96 @@ pub fn handle_request(state: &ConnectorState, req: &ConnectorRequest) -> Connect
 
 // The HTTP plumbing (thin; the logic above is what's tested)
 
-fn header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
-    request
-        .headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
+pub fn serve(listener: TcpListener, state: Arc<Mutex<ConnectorState>>, activity: Arc<AtomicU64>) {
+    serve_until_stopped(&http::Server::new(LIMITS), listener, state, activity);
 }
 
-pub fn serve(
-    server: tiny_http::Server,
+fn serve_until_stopped(
+    server: &Arc<http::Server>,
+    listener: TcpListener,
     state: Arc<Mutex<ConnectorState>>,
     activity: Arc<AtomicU64>,
 ) {
-    for request in server.incoming_requests() {
-        respond_to(request, &state, &activity);
-    }
+    server.run(listener, move |request, _| respond_to(request, &state, &activity));
 }
 
 fn respond_to(
-    request: tiny_http::Request,
-    state: &Arc<Mutex<ConnectorState>>,
+    request: &http::Request,
+    state: &Mutex<ConnectorState>,
     activity: &AtomicU64,
-) {
-    activity.store(now_millis(), Ordering::SeqCst);
-    let method = request.method().as_str().to_string();
-    let target = request.url().to_string();
-    let host = header_value(&request, "Host");
-    let origin = header_value(&request, "Origin");
-    let auth = header_value(&request, "Authorization");
-
+) -> http::Response {
     let result = {
-        let state = match state.lock() {
-            Ok(s) => s,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = lock_state(state);
+        // Right after the computer wakes, a request can come before the owner's
+        // own check. Answering it would also restart the idle time.
+        if state.idle_limit.is_some_and(|limit| idle_for(activity, limit)) {
+            state.logins.clear();
+        }
         handle_request(
             &state,
             &ConnectorRequest {
-                method: &method,
-                target: &target,
-                host_header: host.as_deref(),
-                origin_header: origin.as_deref(),
-                auth_header: auth.as_deref(),
+                method: &request.method,
+                target: &request.target,
+                host_header: request.header("Host"),
+                origin_header: request.header("Origin"),
+                auth_header: request.header("Authorization"),
             },
         )
     };
 
-    let mut response = tiny_http::Response::from_data(result.body).with_status_code(result.status);
-    add_header(&mut response, "Content-Type", result.content_type);
-    if let Some(origin) = result.allow_origin {
-        add_header(&mut response, "Access-Control-Allow-Origin", &origin);
-        add_header(&mut response, "Vary", "Origin");
-        add_header(&mut response, "Access-Control-Allow-Headers", "Authorization, Content-Type");
-        add_header(&mut response, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if result.used_token {
+        activity.store(now_millis(), Ordering::SeqCst);
     }
-    let _ = request.respond(response);
+
+    let mut response = http::Response::new(result.status, result.body);
+    response.headers.push(("Content-Type", result.content_type.to_string()));
+    if let Some(origin) = result.allow_origin {
+        response.headers.extend([
+            ("Access-Control-Allow-Origin", origin),
+            ("Vary", "Origin".to_string()),
+            ("Access-Control-Allow-Headers", "Authorization, Content-Type".to_string()),
+            ("Access-Control-Allow-Methods", "GET, POST, OPTIONS".to_string()),
+        ]);
+    }
+    response
+}
+
+fn lock_state(state: &Mutex<ConnectorState>) -> MutexGuard<'_, ConnectorState> {
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub struct ConnectorServer {
     state: Arc<Mutex<ConnectorState>>,
-    stop: Arc<AtomicBool>,
+    server: Arc<http::Server>,
     thread: Option<JoinHandle<()>>,
+    address: SocketAddr,
     url: String,
-    token: String,
+    token: Zeroizing<String>,
 }
 
 impl ConnectorServer {
     pub fn start(
         addr: &str,
-        token: String,
+        token: Zeroizing<String>,
         records: Vec<LoginRecord>,
     ) -> std::io::Result<ConnectorServer> {
-        let server =
-            tiny_http::Server::http(addr).map_err(|e| std::io::Error::other(e.to_string()))?;
-        // Prefer the address actually bound, so a test can ask for port 0.
-        let url = match server.server_addr().to_ip() {
-            Some(sock) => format!("http://{sock}"),
-            None => format!("http://{addr}"),
-        };
+        let listener = TcpListener::bind(addr)?;
+        // The address actually bound, so a test can ask for port 0.
+        let address = listener.local_addr()?;
 
         let mut connector_state = ConnectorState::new(token.clone());
-        connector_state.logins = LoginSnapshot { unlocked: true, records };
+        connector_state.logins = LoginSnapshot::open(records);
         let state = Arc::new(Mutex::new(connector_state));
-        let stop = Arc::new(AtomicBool::new(false));
+        let server = http::Server::new(LIMITS);
         let activity = Arc::new(AtomicU64::new(now_millis()));
 
         let thread = {
-            let state = Arc::clone(&state);
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || {
-                // Poll with a short timeout so we notice the stop flag promptly
-                // instead of blocking forever on the next request.
-                while !stop.load(Ordering::SeqCst) {
-                    match server.recv_timeout(Duration::from_millis(200)) {
-                        Ok(Some(request)) => respond_to(request, &state, &activity),
-                        Ok(None) => {}
-                        Err(_) => break,
-                    }
-                }
-                // Wipe the plain logins the moment we stop serving.
-                if let Ok(mut s) = state.lock() {
-                    s.logins.clear();
-                }
-            })
+            let (state, server) = (Arc::clone(&state), Arc::clone(&server));
+            thread::spawn(move || serve_until_stopped(&server, listener, state, activity))
         };
 
-        Ok(ConnectorServer { state, stop, thread: Some(thread), url, token })
+        let url = format!("http://{address}");
+        Ok(ConnectorServer { state, server, thread: Some(thread), address, url, token })
     }
 
     pub fn url(&self) -> &str {
@@ -455,19 +675,29 @@ impl ConnectorServer {
         &self.token
     }
 
+    // For a reset, or a new master password: both change the token.
+    pub fn set_token(&mut self, token: Zeroizing<String>) {
+        lock_state(&self.state).token = token.clone();
+        self.token = token;
+    }
+
     pub fn update_logins(&self, records: Vec<LoginRecord>) {
-        if let Ok(mut s) = self.state.lock() {
-            s.logins = LoginSnapshot { unlocked: true, records };
-        }
+        lock_state(&self.state).logins = LoginSnapshot::open(records);
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        // The logins go first, whatever other programs do with their end of a
+        // connection. The app's window waits here, so the wait is short too.
+        lock_state(&self.state).logins.clear();
+        self.server.stop(self.address);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        if let Ok(mut s) = self.state.lock() {
-            s.logins.clear();
+            let give_up = Instant::now() + STOP_WAIT;
+            while !thread.is_finished() && Instant::now() < give_up {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -480,46 +710,118 @@ impl Drop for ConnectorServer {
     }
 }
 
-fn add_header(
-    response: &mut tiny_http::Response<std::io::Cursor<Vec<u8>>>,
-    name: &str,
-    value: &str,
-) {
-    if let Ok(header) = tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()) {
-        response.add_header(header);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::KdfParams;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
-    fn host_from_url_pulls_the_bare_host() {
-        assert_eq!(host_from_url("https://github.com/login"), Some("github.com".into()));
-        assert_eq!(host_from_url("github.com"), Some("github.com".into()));
-        assert_eq!(host_from_url("http://user:pw@github.com:443/x?y=1"), Some("github.com".into()));
-        assert_eq!(host_from_url("HTTPS://GitHub.com."), Some("github.com".into()));
-        assert_eq!(host_from_url("https://[::1]:8443/x"), Some("::1".into()));
-        assert_eq!(host_from_url("   "), None);
-        assert_eq!(host_from_url(""), None);
+    fn a_saved_address_is_offered_only_where_the_rule_allows() {
+        use SiteMatch::{NeedsHttps, No, OtherAddress, Yes};
+        let table = [
+            // Saved with https: https only, and only on that port.
+            ("https://bank.example/login", "https://bank.example", Yes),
+            ("HTTPS://Bank.Example./", "https://bank.example", Yes),
+            ("https://me:pw@bank.example:443/x?y=1", "https://bank.example", Yes),
+            ("https://bank.example/login", "http://bank.example", NeedsHttps),
+            ("https://bank.example", "https://bank.example:8443", OtherAddress),
+            ("https://bank.example:8443", "https://bank.example:8443", Yes),
+            ("https://bank.example:8443", "https://bank.example", OtherAddress),
+            ("https://localhost:3000", "http://localhost:3000", NeedsHttps),
+            // Saved with http: that port, or the default https one if none was given.
+            ("http://old.example", "http://old.example", Yes),
+            ("http://old.example", "https://old.example", Yes),
+            ("http://old.example", "http://old.example:8080", OtherAddress),
+            ("http://old.example", "https://old.example:8443", OtherAddress),
+            ("http://old.example:80", "http://old.example", Yes),
+            ("http://old.example:80", "https://old.example", OtherAddress),
+            ("http://old.example:8080", "http://old.example:8080", Yes),
+            ("http://old.example:8080", "https://old.example", OtherAddress),
+            ("http://localhost:3000", "http://localhost:9999", OtherAddress),
+            ("http://192.168.1.1", "http://192.168.1.1", Yes),
+            ("http://192.168.1.1", "https://192.168.1.1", Yes),
+            ("http://fritz.box", "http://fritz.box", Yes),
+            ("http://[::1]:8080", "http://[::1]:8080", Yes),
+            // No scheme, public host: https only.
+            ("bank.example", "https://bank.example", Yes),
+            ("bank.example", "http://bank.example", NeedsHttps),
+            ("bank.example", "https://bank.example:8443", OtherAddress),
+            ("bank.example:8443", "https://bank.example:8443", Yes),
+            ("bank.example:8080", "http://bank.example:8080", NeedsHttps),
+            ("8.8.8.8", "http://8.8.8.8", NeedsHttps),
+            ("172.32.0.1", "http://172.32.0.1", NeedsHttps),
+            ("[2001:db8::1]", "http://[2001:db8::1]", NeedsHttps),
+            ("fritz.box", "http://fritz.box", NeedsHttps),
+            // No scheme, local host, with a port: either scheme on that port.
+            ("localhost:3000", "http://localhost:3000", Yes),
+            ("localhost:3000", "https://localhost:3000", Yes),
+            ("localhost:3000", "http://localhost:9999", OtherAddress),
+            ("127.0.0.1:8000", "http://127.0.0.1:8000", Yes),
+            ("nas:443", "https://nas", Yes),
+            // No scheme, local host, no port: either scheme on any port.
+            ("localhost", "http://localhost:3000", Yes),
+            ("app.localhost", "http://app.localhost:3000", Yes),
+            ("192.168.1.1", "http://192.168.1.1", Yes),
+            ("192.168.1.1", "https://192.168.1.1", Yes),
+            ("192.168.1.1", "http://192.168.1.1:8080", Yes),
+            ("10.0.0.1", "http://10.0.0.1", Yes),
+            ("169.254.1.1", "http://169.254.1.1", Yes),
+            ("nas", "http://nas", Yes),
+            ("router.local", "http://router.local", Yes),
+            ("router.lan", "http://router.lan", Yes),
+            ("nas.home.arpa", "http://nas.home.arpa", Yes),
+            ("wiki.internal", "http://wiki.internal", Yes),
+            ("[::1]", "http://[::1]:8080", Yes),
+            ("[fd00::1]", "http://[fd00::1]", Yes),
+            ("[fe80::1]", "http://[fe80::1]", Yes),
+            // One leading www. is ignored, look-alikes and sub-domains are not.
+            ("https://www.github.com", "https://github.com", Yes),
+            ("github.com", "https://www.github.com", Yes),
+            ("https://github.com", "https://github.com.evil.example", No),
+            ("https://github.com", "https://githubb.com", No),
+            ("https://github.com", "https://gist.github.com", No),
+            ("localhost.evil.example", "http://localhost", No),
+            ("localhost", "http://localhost.evil.example", No),
+            ("shop", "http://www.shop", No),
+            ("shop", "https://www.shop", No),
+            // App addresses are not web hosts.
+            ("android://aGFzaA==@com.squareup.cash/", "https://com.squareup.cash", No),
+            ("androidapp://com.example.app", "https://com.example.app", No),
+            ("ftp://files.example", "https://files.example", No),
+            // Only text at the front counts as a scheme.
+            ("a.example/?next=https://bank.example", "https://bank.example", No),
+            ("a.example/?next=https://bank.example", "https://a.example", Yes),
+            // A backslash ends the host, as it does in a browser.
+            ("https://bank.example\\@evil.example/", "https://evil.example", No),
+            ("https://bank.example\\@evil.example/", "https://bank.example", Yes),
+            // Anything unclear is never offered.
+            ("", "https://github.com", No),
+            ("   ", "https://github.com", No),
+            ("https://a.example,https://b.example", "https://a.example", No),
+            ("https://a.example:99999", "https://a.example", No),
+            ("https://a.example:80x", "https://a.example", No),
+            ("https://a%2eexample", "https://a.example", No),
+            ("::1", "http://[::1]", No),
+            ("https:/bank.example", "http://https", No),
+            ("https:me@localhost:3000", "http://localhost:3000", No),
+            // A page is only ever named by its full origin.
+            ("bank.example", "bank.example", No),
+            ("bank.example", "null", No),
+            ("bank.example", "", No),
+        ];
+        for (saved, page, expected) in table {
+            assert_eq!(site_match(saved, page), expected, "{saved} on {page}");
+        }
     }
 
     #[test]
-    fn hosts_match_is_exact_and_resists_lookalikes() {
-        // Same host, with and without www and scheme.
-        assert!(hosts_match("https://github.com/login", "github.com"));
-        assert!(hosts_match("https://www.github.com", "github.com"));
-        assert!(hosts_match("github.com", "www.github.com"));
-
-        // Look-alikes and sub-domains do NOT match.
-        assert!(!hosts_match("https://github.com", "github.com.evil.example"));
-        assert!(!hosts_match("https://github.com", "githubb.com"));
-        assert!(!hosts_match("https://github.com", "gist.github.com"));
-        assert!(!hosts_match("https://accounts.google.com", "google.com"));
-
-        // No URL on the entry means no match (so it's never auto-offered).
-        assert!(!hosts_match("", "github.com"));
+    fn only_public_http_pages_count_as_exposed() {
+        assert!(is_exposed("http://old.example"));
+        assert!(is_exposed("http://8.8.8.8:8080"));
+        assert!(!is_exposed("https://old.example"));
+        assert!(!is_exposed("http://192.168.1.1"));
+        assert!(!is_exposed("http://localhost:3000"));
     }
 
     #[test]
@@ -531,13 +833,56 @@ mod tests {
         assert!(!token_matches("abc123", None));
     }
 
+    fn a_vault() -> Vault {
+        Vault::create("a long test password", KdfParams::fast_for_tests()).unwrap()
+    }
+
+    fn vault_path_in_new_folder(name: &str) -> PathBuf {
+        let folder = format!("pm-connector-test-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder.join("vault.pmv")
+    }
+
     #[test]
-    fn generated_tokens_are_long_and_different() {
-        let a = generate_token();
-        let b = generate_token();
-        assert_eq!(a.len(), 32, "16 random bytes as hex");
-        assert_ne!(a, b);
-        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    fn the_token_lasts_but_is_never_written_to_disk() {
+        let path = vault_path_in_new_folder("lasts");
+        let vault = a_vault();
+        let token = BrowserConfig::load_or_create(&path).unwrap().token(&vault);
+        assert_eq!(token.len(), 64, "32 bytes as hex");
+        assert_eq!(BrowserConfig::load_or_create(&path).unwrap().token(&vault), token);
+
+        let on_disk = fs::read_to_string(BrowserConfig::sidecar_path(&path)).unwrap();
+        assert!(on_disk.contains("salt"));
+        assert!(!on_disk.contains(token.as_str()));
+    }
+
+    #[test]
+    fn a_planted_file_does_not_choose_the_token() {
+        let path = vault_path_in_new_folder("planted");
+        let sidecar = BrowserConfig::sidecar_path(&path);
+        let (mine, theirs) = (a_vault(), a_vault());
+
+        // The file from 0.10, or one another program wrote to look like it.
+        fs::write(&sidecar, r#"{"token":"known"}"#).unwrap();
+        assert_ne!(BrowserConfig::load_or_create(&path).unwrap().token(&mine).as_str(), "known");
+        assert!(!fs::read_to_string(&sidecar).unwrap().contains("known"));
+
+        // A salt they know is no use without the vault key.
+        fs::write(&sidecar, r#"{"salt":"known"}"#).unwrap();
+        let config = BrowserConfig::load_or_create(&path).unwrap();
+        assert_ne!(config.token(&mine), config.token(&theirs));
+    }
+
+    #[test]
+    fn a_reset_changes_the_token() {
+        let path = vault_path_in_new_folder("reset");
+        let vault = a_vault();
+        let old = BrowserConfig::load_or_create(&path).unwrap().token(&vault);
+        let new = BrowserConfig::reset(&path).unwrap().token(&vault);
+        assert_ne!(old, new);
+        assert_eq!(BrowserConfig::load_or_create(&path).unwrap().token(&vault), new);
     }
 
     #[test]
@@ -562,26 +907,27 @@ mod tests {
 
     // the router, end to end over the pure function
 
+    fn secret_token() -> Zeroizing<String> {
+        Zeroizing::new("secret-token".to_string())
+    }
+
     fn state_with(unlocked: bool) -> ConnectorState {
-        let mut state = ConnectorState::new("secret-token".into());
+        let mut state = ConnectorState::new(secret_token());
         if unlocked {
-            state.logins = LoginSnapshot {
-                unlocked: true,
-                records: vec![
-                    LoginRecord {
-                        name: "GitHub".into(),
-                        url: "https://github.com/login".into(),
-                        username: "alex".into(),
-                        password: "hunter2".into(),
-                    },
-                    LoginRecord {
-                        name: "No site".into(),
-                        url: String::new(),
-                        username: "nobody".into(),
-                        password: "x".into(),
-                    },
-                ],
-            };
+            state.logins = LoginSnapshot::open(vec![
+                LoginRecord {
+                    name: "GitHub".into(),
+                    url: "https://github.com/login".into(),
+                    username: "alex".into(),
+                    password: "hunter2".into(),
+                },
+                LoginRecord {
+                    name: "No site".into(),
+                    url: String::new(),
+                    username: "nobody".into(),
+                    password: "x".into(),
+                },
+            ]);
         }
         state
     }
@@ -616,7 +962,7 @@ mod tests {
         let state = state_with(true);
         let r = req(
             "GET",
-            "/logins?host=github.com",
+            "/logins?origin=https://github.com",
             Some("https://evil.example"),
             Some("Bearer secret-token"),
         );
@@ -632,14 +978,33 @@ mod tests {
         assert_eq!(resp.allow_origin.as_deref(), Some(EXT));
     }
 
-    #[test]
-    fn status_reports_whether_the_vault_is_unlocked() {
-        let locked = handle_request(&state_with(false), &req("GET", "/status", Some(EXT), None));
-        assert_eq!(locked.status, 200);
-        assert!(String::from_utf8_lossy(&locked.body).contains("\"unlocked\":false"));
+    const CHALLENGE: &str = "00112233445566778899aabbccddeeff";
+    // Worked out separately with Python's hmac module; the extension's test uses it too.
+    const PROOF: &str = "eeed203bdaeebb7dfa99038157a1275bff3d511d20a1482cf422234b878c8ec8";
 
-        let open = handle_request(&state_with(true), &req("GET", "/status", Some(EXT), None));
-        assert!(String::from_utf8_lossy(&open.body).contains("\"unlocked\":true"));
+    #[test]
+    fn status_proves_the_app_knows_the_token() {
+        let target = format!("/status?challenge={CHALLENGE}");
+        let resp = handle_request(&state_with(true), &req("GET", &target, Some(EXT), None));
+        assert_eq!(resp.status, 200);
+        assert_eq!(String::from_utf8_lossy(&resp.body), format!("{{\"proof\":\"{PROOF}\"}}"));
+
+        assert_ne!(status_proof("another-token", CHALLENGE), PROOF);
+        for bad in ["", "0011", "zz112233445566778899aabbccddeeff"] {
+            let target = format!("/status?challenge={bad}");
+            let resp = handle_request(&state_with(true), &req("GET", &target, Some(EXT), None));
+            assert_eq!(resp.status, 400);
+        }
+    }
+
+    #[test]
+    fn status_does_not_reveal_whether_the_vault_is_locked() {
+        for target in ["/status".to_string(), format!("/status?challenge={CHALLENGE}")] {
+            let ask = |unlocked| {
+                handle_request(&state_with(unlocked), &req("GET", &target, Some(EXT), None)).body
+            };
+            assert_eq!(ask(true), ask(false));
+        }
     }
 
     #[test]
@@ -647,14 +1012,18 @@ mod tests {
         let state = state_with(true);
         // No token.
         assert_eq!(
-            handle_request(&state, &req("GET", "/logins?host=github.com", Some(EXT), None)).status,
+            handle_request(
+                &state,
+                &req("GET", "/logins?origin=https://github.com", Some(EXT), None)
+            )
+            .status,
             401
         );
         // Wrong token.
         assert_eq!(
             handle_request(
                 &state,
-                &req("GET", "/logins?host=github.com", Some(EXT), Some("Bearer nope"))
+                &req("GET", "/logins?origin=https://github.com", Some(EXT), Some("Bearer nope"))
             )
             .status,
             401
@@ -662,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn logins_need_a_host_parameter() {
+    fn logins_need_an_origin_parameter() {
         let state = state_with(true);
         let resp =
             handle_request(&state, &req("GET", "/logins", Some(EXT), Some("Bearer secret-token")));
@@ -674,7 +1043,12 @@ mod tests {
         let state = state_with(false);
         let resp = handle_request(
             &state,
-            &req("GET", "/logins?host=github.com", Some(EXT), Some("Bearer secret-token")),
+            &req(
+                "GET",
+                "/logins?origin=https://github.com",
+                Some(EXT),
+                Some("Bearer secret-token"),
+            ),
         );
         assert_eq!(resp.status, 200);
         let body = String::from_utf8_lossy(&resp.body);
@@ -687,15 +1061,53 @@ mod tests {
         let state = state_with(true);
         let resp = handle_request(
             &state,
-            &req("GET", "/logins?host=github.com", Some(EXT), Some("Bearer secret-token")),
+            &req(
+                "GET",
+                "/logins?origin=https://github.com",
+                Some(EXT),
+                Some("Bearer secret-token"),
+            ),
         );
         assert_eq!(resp.status, 200);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("\"unlocked\":true"));
-        assert!(body.contains("GitHub"));
-        assert!(body.contains("hunter2"));
+        assert!(body.contains("GitHub") && body.contains("alex"));
+        // Passwords wait for a click on Fill.
+        assert!(!body.contains("hunter2"));
         // The entry with no site is never offered.
         assert!(!body.contains("No site"));
+    }
+
+    #[test]
+    fn one_password_is_handed_over_by_id_and_only_to_its_own_site() {
+        let state = state_with(true);
+        let ids: Vec<&str> = state.logins.logins.iter().map(|l| l.id.as_str()).collect();
+        assert_ne!(ids[0], ids[1]);
+        let ask = |id: &str, origin: &str, auth| {
+            let target = format!("/password?id={id}&origin={origin}");
+            let resp = handle_request(&state, &req("GET", &target, Some(EXT), auth));
+            (resp.status, String::from_utf8(resp.body).unwrap())
+        };
+        let auth = Some("Bearer secret-token");
+
+        let (status, body) = ask(ids[0], "https://github.com", auth);
+        assert_eq!(status, 200);
+        assert!(body.contains("hunter2"));
+
+        for (id, origin, auth, expected) in [
+            (ids[0], "https://evil.example", auth, 404),
+            (ids[0], "http://github.com", auth, 404),
+            (ids[1], "https://github.com", auth, 404),
+            ("", "https://github.com", auth, 404),
+            ("nope", "https://github.com", auth, 404),
+            (ids[0], "", auth, 400),
+            (ids[0], "https://github.com", None, 401),
+            (ids[0], "https://github.com", Some("Bearer nope"), 401),
+        ] {
+            let (status, body) = ask(id, origin, auth);
+            assert_eq!(status, expected, "{id} on {origin}");
+            assert!(!body.contains("hunter2"));
+        }
     }
 
     #[test]
@@ -705,7 +1117,7 @@ mod tests {
             &state,
             &req(
                 "GET",
-                "/logins?host=github.com.evil.example",
+                "/logins?origin=https://github.com.evil.example",
                 Some(EXT),
                 Some("Bearer secret-token"),
             ),
@@ -714,6 +1126,41 @@ mod tests {
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("\"logins\":[]"));
         assert!(!body.contains("hunter2"));
+    }
+
+    #[test]
+    fn a_login_held_back_by_scheme_or_port_says_so() {
+        let state = state_with(true);
+        let ask = |target: &str| {
+            let resp =
+                handle_request(&state, &req("GET", target, Some(EXT), Some("Bearer secret-token")));
+            assert_eq!(resp.status, 200);
+            String::from_utf8(resp.body).unwrap()
+        };
+
+        let plain = ask("/logins?origin=http://github.com");
+        assert!(plain.contains("\"held_back\":\"needs_https\""));
+        assert!(plain.contains("\"exposed\":true"));
+        assert!(!plain.contains("hunter2"));
+
+        let port = ask("/logins?origin=https://github.com:8443");
+        assert!(port.contains("\"held_back\":\"other_address\""));
+        assert!(!port.contains("hunter2"));
+
+        assert!(ask("/logins?origin=https://github.com").contains("\"held_back\":null"));
+        assert!(ask("/logins?origin=https://other.example").contains("\"held_back\":null"));
+    }
+
+    #[test]
+    fn an_old_extension_is_told_to_update_and_gets_no_login() {
+        let state = state_with(true);
+        for target in ["/logins?host=github.com", "/logins?origin=https://github.com&host=x"] {
+            let resp =
+                handle_request(&state, &req("GET", target, Some(EXT), Some("Bearer secret-token")));
+            let body = String::from_utf8_lossy(&resp.body);
+            assert!(body.contains("save the files again"));
+            assert!(!body.contains("GitHub") && !body.contains("hunter2"));
+        }
     }
 
     #[test]
@@ -726,29 +1173,29 @@ mod tests {
 
     #[test]
     fn clearing_the_snapshot_locks_and_empties_it() {
-        let mut snap = LoginSnapshot {
-            unlocked: true,
-            records: vec![LoginRecord {
-                name: "x".into(),
-                url: "https://x.example".into(),
-                username: "u".into(),
-                password: "p".into(),
-            }],
-        };
+        let mut snap = LoginSnapshot::open(vec![LoginRecord {
+            name: "x".into(),
+            url: "https://x.example".into(),
+            username: "u".into(),
+            password: "p".into(),
+        }]);
         snap.clear();
         assert!(!snap.unlocked);
-        assert!(snap.records.is_empty());
-        assert!(snap.matches("x.example").is_empty());
+        assert!(snap.logins.is_empty());
+        assert!(snap.matches("https://x.example").is_empty());
     }
 
     #[test]
-    fn a_host_param_is_percent_decoded() {
-        assert_eq!(query_param(Some("host=github%2Ecom"), "host").as_deref(), Some("github.com"));
+    fn an_origin_param_is_percent_decoded() {
         assert_eq!(
-            query_param(Some("a=1&host=x.example&b=2"), "host").as_deref(),
-            Some("x.example")
+            query_param(Some("origin=https%3A%2F%2Fgithub.com%3A8443"), "origin").as_deref(),
+            Some("https://github.com:8443")
         );
-        assert_eq!(query_param(Some("other=1"), "host"), None);
+        assert_eq!(
+            query_param(Some("a=1&origin=https://x.example&b=2"), "origin").as_deref(),
+            Some("https://x.example")
+        );
+        assert_eq!(query_param(Some("other=1"), "origin"), None);
     }
 
     // the in-app server, over a real socket
@@ -780,26 +1227,29 @@ mod tests {
     #[test]
     fn in_app_server_serves_status_and_matching_logins() {
         let mut server =
-            ConnectorServer::start("127.0.0.1:0", "secret-token".into(), one_login()).unwrap();
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
         let base = server.url().to_string();
 
-        // /status needs no token and reports unlocked.
-        let (status, body) = get(&format!("{base}/status"), None);
+        // /status needs no token and answers the challenge.
+        let (status, body) = get(&format!("{base}/status?challenge={CHALLENGE}"), None);
         assert_eq!(status, 200);
-        assert!(body.contains("\"unlocked\":true"));
+        assert!(body.contains(PROOF));
 
         // /logins needs the token.
-        assert_eq!(get(&format!("{base}/logins?host=github.com"), None).0, 401);
-        assert_eq!(get(&format!("{base}/logins?host=github.com"), Some("nope")).0, 401);
+        assert_eq!(get(&format!("{base}/logins?origin=https://github.com"), None).0, 401);
+        assert_eq!(get(&format!("{base}/logins?origin=https://github.com"), Some("nope")).0, 401);
 
-        // With the token, only the exact-host login comes back.
-        let (status, body) = get(&format!("{base}/logins?host=github.com"), Some("secret-token"));
+        // With the token, only the login for that site comes back.
+        let (status, body) =
+            get(&format!("{base}/logins?origin=https://github.com"), Some("secret-token"));
         assert_eq!(status, 200);
-        assert!(body.contains("GitHub") && body.contains("hunter2"));
+        assert!(body.contains("GitHub") && !body.contains("hunter2"));
 
         // A look-alike host gets nothing.
-        let (_, body) =
-            get(&format!("{base}/logins?host=github.com.evil.example"), Some("secret-token"));
+        let (_, body) = get(
+            &format!("{base}/logins?origin=https://github.com.evil.example"),
+            Some("secret-token"),
+        );
         assert!(body.contains("\"logins\":[]"));
 
         server.stop();
@@ -808,11 +1258,12 @@ mod tests {
     #[test]
     fn in_app_server_update_logins_is_reflected() {
         let mut server =
-            ConnectorServer::start("127.0.0.1:0", "secret-token".into(), one_login()).unwrap();
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
         let base = server.url().to_string();
 
         server.update_logins(Vec::new());
-        let (status, body) = get(&format!("{base}/logins?host=github.com"), Some("secret-token"));
+        let (status, body) =
+            get(&format!("{base}/logins?origin=https://github.com"), Some("secret-token"));
         assert_eq!(status, 200);
         assert!(body.contains("\"logins\":[]"), "no logins after they're cleared");
 
@@ -820,9 +1271,135 @@ mod tests {
     }
 
     #[test]
+    fn in_app_server_takes_a_new_token() {
+        let mut server =
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
+        let url = format!("{}/logins?origin=https://github.com", server.url());
+
+        server.set_token(Zeroizing::new("new-token".to_string()));
+        assert_eq!(server.token(), "new-token");
+        assert_eq!(get(&url, Some("secret-token")).0, 401);
+        assert_eq!(get(&url, Some("new-token")).0, 200);
+
+        server.stop();
+    }
+
+    #[test]
+    fn stopping_wipes_the_logins_first_and_does_not_wait_for_a_stuck_thread() {
+        let mut state = ConnectorState::new(secret_token());
+        state.logins = LoginSnapshot::open(one_login());
+        let state = Arc::new(Mutex::new(state));
+        let running = http::Server::new(LIMITS);
+        let wiped_first = Arc::new(AtomicBool::new(false));
+
+        let stuck = {
+            let (state, running) = (Arc::clone(&state), Arc::clone(&running));
+            let wiped_first = Arc::clone(&wiped_first);
+            thread::spawn(move || {
+                while !running.stopped() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                wiped_first.store(lock_state(&state).logins.logins.is_empty(), Ordering::SeqCst);
+                thread::sleep(Duration::from_secs(5));
+            })
+        };
+        let mut server = ConnectorServer {
+            state: Arc::clone(&state),
+            server: running,
+            thread: Some(stuck),
+            address: "127.0.0.1:1".parse().unwrap(),
+            url: String::new(),
+            token: secret_token(),
+        };
+
+        let start = Instant::now();
+        server.stop();
+        assert!(start.elapsed() < Duration::from_secs(3), "stop waited for the thread");
+        assert!(wiped_first.load(Ordering::SeqCst), "the logins were still there");
+        assert!(!lock_state(&state).logins.unlocked);
+    }
+
+    #[test]
+    fn a_client_that_never_reads_cannot_hold_up_a_stop() {
+        use std::io::Write;
+
+        let mut server =
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
+        let address = server.url().strip_prefix("http://").unwrap().to_string();
+        let mut client = std::net::TcpStream::connect(&address).unwrap();
+        client.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+        let requests = format!("GET / HTTP/1.1\r\nHost: {address}\r\n\r\n").repeat(500);
+        for _ in 0..500 {
+            if client.write_all(requests.as_bytes()).is_err() {
+                break;
+            }
+        }
+
+        let start = Instant::now();
+        server.stop();
+        assert!(start.elapsed() < Duration::from_secs(3), "stop waited for the client");
+        assert!(lock_state(&server.state).logins.logins.is_empty());
+    }
+
+    #[test]
+    fn a_request_after_the_idle_limit_finds_it_locked() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut state = ConnectorState::new(secret_token());
+        state.logins = LoginSnapshot::open(one_login());
+        state.idle_limit = Some(Duration::from_secs(60));
+        let state = Arc::new(Mutex::new(state));
+        // Last used an hour ago, by the wall clock.
+        let activity = Arc::new(AtomicU64::new(now_millis() - 3_600_000));
+        {
+            let state = Arc::clone(&state);
+            thread::spawn(move || serve(listener, state, activity));
+        }
+        for _ in 0..2 {
+            get(&format!("{base}/logins?origin=https://github.com"), Some("secret-token"));
+            assert!(!lock_state(&state).logins.unlocked);
+        }
+    }
+
+    #[test]
+    fn only_a_request_with_the_token_counts_as_activity() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut state = ConnectorState::new(secret_token());
+        state.logins = LoginSnapshot::open(one_login());
+        let activity = Arc::new(AtomicU64::new(0));
+        {
+            let activity = Arc::clone(&activity);
+            thread::spawn(move || serve(listener, Arc::new(Mutex::new(state)), activity));
+        }
+
+        // A web page can send this every minute without ever seeing an answer.
+        let page = ureq::get(&base).set("Origin", "https://evil.example").call();
+        assert!(page.is_err());
+        get(&format!("{base}/status?challenge={CHALLENGE}"), None);
+        get(&format!("{base}/logins?origin=https://github.com"), None);
+        get(&format!("{base}/logins?origin=https://github.com"), Some("nope"));
+        get(&format!("{base}/logins?host=github.com"), Some("secret-token"));
+        assert_eq!(activity.load(Ordering::SeqCst), 0);
+
+        get(&format!("{base}/logins?origin=https://github.com"), Some("secret-token"));
+        assert!(activity.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn a_quiet_spell_or_a_clock_set_back_counts_as_idle() {
+        let minute = Duration::from_secs(60);
+        assert!(!is_idle(100_000, 100_000, minute));
+        assert!(!is_idle(100_000, 159_999, minute));
+        assert!(is_idle(100_000, 160_000, minute));
+        assert!(is_idle(100_000, 99_999, minute));
+        assert!(!idle_for(&AtomicU64::new(now_millis()), minute));
+    }
+
+    #[test]
     fn in_app_server_stops_listening_after_stop() {
         let mut server =
-            ConnectorServer::start("127.0.0.1:0", "secret-token".into(), one_login()).unwrap();
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
         let base = server.url().to_string();
         assert_eq!(get(&format!("{base}/status"), None).0, 200);
 
