@@ -1,16 +1,18 @@
-
 use std::time::Instant;
 
 use password_manager::{Entry, KdfParams, Vault};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let master = "demo master password, not a real one";
-    let path = std::env::temp_dir().join("demo.vault");
+    // A folder of its own, so nothing goes into the real backups folder and an
+    // earlier run is never in the way.
+    let dir = std::env::temp_dir().join(format!("pm-demo-{}", std::process::id()));
+    let path = dir.join("demo.vault");
 
     println!("Creating a vault with the recommended settings...");
     let mut vault = Vault::create(master, KdfParams::recommended())?;
     vault.add_entry(Entry::new("Example site", "alex", "a-long-random-password"));
-    vault.save_to_file(&path)?;
+    vault.save_in(&path, &dir.join("backups"))?;
     let size = std::fs::metadata(&path)?.len();
     println!("Saved {} bytes to {}", size, path.display());
 
@@ -32,6 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => println!("Refused, as it should be: {e}"),
     }
 
-    std::fs::remove_file(&path)?;
+    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

@@ -1,39 +1,62 @@
+use std::collections::BTreeSet;
 use std::error::Error;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
+use password_manager::browser::BrowserConfig;
+use password_manager::clipboard::{CLIPBOARD_CLEAR_AFTER, CopiedSecret};
+use password_manager::printable::printable;
 use password_manager::{
-    DEFAULT_IDLE_TIMEOUT, Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault, backup,
-    browser, clipboard, connect_hardware_key, default_hardware_method, generate_password,
-    generate_password_with, health, import, location,
+    Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault, VaultError, backup, browser,
+    connect_hardware_key, default_hardware_method, generate_password, generate_password_with,
+    health, import, location, sync,
 };
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
-const CLIPBOARD_SECONDS: u64 = clipboard::CLIPBOARD_CLEAR_AFTER.as_secs();
+const CLIPBOARD_SECONDS: u64 = CLIPBOARD_CLEAR_AFTER.as_secs();
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
 
 const MIN_MASTER_LENGTH: usize = 12;
 
-// The commands and options. Clap reads these definitions and builds the
-// parser, the error messages and the --help text for us. The `///` comments
-// become the help text, so they're written for the person using the app.
+// The exit code of a sync that moved nothing, because the user has to pick a
+// copy. 1 is any error, and 2 is clap's for a wrong command line.
+const CHOICE_NEEDED: u8 = 3;
+
+// Clap builds the parser, the error messages and --help from these. A test checks
+// that everything here has a help text.
 
 #[derive(Parser)]
-#[command(name = "pm-cli", version)]
+#[command(
+    name = "pm-cli",
+    version,
+    about = "A self-hosted password manager: your passwords in one encrypted file."
+)]
 struct Cli {
-    #[arg(long, global = true, alias = "vault")]
+    #[arg(
+        long,
+        global = true,
+        alias = "vault",
+        help = "The file your passwords are saved in, if not the one that pm uses"
+    )]
     file: Option<PathBuf>,
 
-    #[arg(long, global = true, hide = true)]
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        help = "Read passwords from standard input, one per line, instead of asking"
+    )]
     password_stdin: bool,
 
     #[command(subcommand)]
@@ -42,88 +65,141 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "Create a new, empty password file")]
     Init {
-        #[arg(long)]
+        #[arg(long, help = "Also require a security key, like a YubiKey, to unlock")]
         hardware_key: bool,
-        #[arg(long)]
+        #[arg(long, help = "Start a new file even though there are backups of an earlier one")]
         new: bool,
     },
+    #[command(about = "List the backups of your password file and bring one back")]
     Restore,
+    #[command(about = "Save a login, or change one with --replace")]
     Add {
+        #[arg(help = "A name for the login, like \"Email\" or \"Bank\"")]
         name: String,
-        #[arg(short, long, default_value = "")]
-        username: String,
-        #[arg(long, default_value = "")]
-        url: String,
-        #[arg(long, default_value = "")]
-        notes: String,
-        #[arg(short, long)]
+        #[arg(short, long, help = "The username or email for this login")]
+        username: Option<String>,
+        #[arg(long, help = "The website address")]
+        url: Option<String>,
+        #[arg(long, help = "Any notes. Your shell may keep them in its history")]
+        notes: Option<String>,
+        #[arg(short, long, help = "Make a strong random password instead of asking for one")]
         generate: bool,
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, help = "Change the saved login of this name, but only what you give here")]
+        replace: bool,
+        #[arg(long, default_value_t = 20, help = "Length of the random password, from 8 to 128")]
         length: usize,
-        #[arg(long)]
+        #[arg(long, help = "Leave digits out of the random password")]
         no_digits: bool,
-        #[arg(long)]
+        #[arg(long, help = "Leave symbols out of the random password")]
         no_symbols: bool,
     },
+    #[command(about = "List the names and usernames of your saved logins")]
     List,
+    #[command(about = "Copy a login's password, then clear the clipboard after 20 seconds")]
     Get {
+        #[arg(help = "The login's name (upper or lower case doesn't matter)")]
         name: String,
-        #[arg(long)]
+        #[arg(long, help = "Print the password instead of copying it")]
         show: bool,
     },
+    #[command(
+        about = "Bring in logins from another password manager's CSV export",
+        long_about = "Bring in logins from another password manager's CSV export.\n\n\
+                      Knows the exports of Chrome, Edge, Firefox and Bitwarden, and other files \
+                      with url, username and password columns. It shows what would be added and \
+                      what can't be, then asks. The file is only read."
+    )]
     Import {
+        #[arg(help = "The CSV file you exported")]
         csv: PathBuf,
-        #[arg(short, long)]
+        #[arg(short, long, help = "Import without asking first")]
         yes: bool,
     },
+    #[command(about = "Delete a saved login")]
     Remove {
+        #[arg(help = "The login's name (upper or lower case doesn't matter)")]
         name: String,
     },
+    #[command(about = "Show a login's current two-factor code, or save or remove its key")]
     Totp {
+        #[arg(help = "The login's name (upper or lower case doesn't matter)")]
         name: String,
-        #[arg(long)]
+        #[arg(long, help = "Save the key or otpauth:// link the website shows (it asks for it)")]
         set: bool,
-        #[arg(long)]
+        #[arg(long, help = "Remove the saved two-factor key")]
         remove: bool,
     },
+    #[command(about = "Print a strong random password, without touching your saved ones")]
     Generate {
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, help = "Its length, from 8 to 128")]
         length: usize,
-        #[arg(long)]
+        #[arg(long, help = "Leave digits out")]
         no_digits: bool,
-        #[arg(long)]
+        #[arg(long, help = "Leave symbols out")]
         no_symbols: bool,
     },
+    #[command(about = "Check your saved passwords for weak, reused or old ones")]
     Health {
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Also ask Have I Been Pwned about each password. Only the first 5 characters \
+                    of its SHA-1 hash are sent"
+        )]
         check_breaches: bool,
     },
+    #[command(
+        about = "Sync your password file with a server you run yourself (pm-server)",
+        long_about = "Sync your password file with a server you run yourself (pm-server).\n\n\
+                      Only the encrypted file is sent. If the server needs an access token, put \
+                      it in the PM_SYNC_TOKEN environment variable.\n\n\
+                      Exits with 0 if the copies match afterwards, 1 for an error, and 3 if \
+                      nothing was moved because you have to choose a copy with --push or --pull."
+    )]
     Sync {
-        #[arg(long)]
+        #[arg(long, help = "Set and remember the server's address, like http://127.0.0.1:8080")]
         url: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Upload your copy, even if the server's is different")]
         push: bool,
-        #[arg(long)]
+        #[arg(long, help = "Take the server's copy, even if yours is different")]
         pull: bool,
     },
+    #[command(about = "Change the master password")]
     Passwd,
+    #[command(about = "Unlock once and enter commands; it locks itself when idle")]
     Open {
-        #[arg(long, default_value_t = 5)]
+        #[arg(
+            long,
+            default_value_t = 5,
+            value_parser = clap::value_parser!(u64).range(1..),
+            help = "Lock after this many minutes without a command"
+        )]
         idle_minutes: u64,
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, help = "Lock after this many seconds instead, for the tests")]
         idle_seconds: Option<u64>,
     },
+    #[command(about = "Let the browser extension fill your logins while this runs")]
     Connect {
-        #[arg(long, default_value_t = 15)]
+        #[arg(
+            long,
+            default_value_t = 15,
+            help = "Lock after this many minutes without a request from the extension; 0 for never"
+        )]
         idle_minutes: u64,
+        #[arg(long, help = "Make a new token, so the old one stops working")]
+        reset_token: bool,
+        // The extension only knows the usual one.
+        #[arg(long, hide = true, help = "Listen on another port, for the tests")]
+        port: Option<u16>,
     },
 }
 
 // Starting point
 
 fn main() -> ExitCode {
-    // Clap reads the command line. If it's wrong, clap prints help and exits.
+    location::load_dlls_from_system32_only();
+
     let cli = Cli::parse();
     let mut input = Input { from_stdin: cli.password_stdin };
 
@@ -132,28 +208,32 @@ fn main() -> ExitCode {
         _ => {
             let startup = location::startup(cli.file.clone());
             if let Some(message) = startup.message {
-                eprintln!("{message}");
+                print_error(&message);
             }
             startup.vault
         }
     };
 
-    // `match` picks the code to run for the command you typed.
-    let result = match &cli.command {
+    let result: AppResult<()> = match &cli.command {
         Command::Init { hardware_key, new } => run_init(&file, &mut input, *hardware_key, *new),
         Command::Restore => run_restore(&file),
-        Command::Add { name, username, url, notes, generate, length, no_digits, no_symbols } => {
-            let entry = Entry {
-                name: name.clone(),
-                username: username.clone(),
-                password: String::new(), // filled in by run_add
-                url: url.clone(),
-                notes: notes.clone(),
-                totp_secret: String::new(),
-                updated_at: 0, // stamped with the current time by add_entry
-            };
-            let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
-            run_add(&file, &mut input, entry, *generate, *length, opts)
+        Command::Add {
+            name,
+            username,
+            url,
+            notes,
+            generate,
+            replace,
+            length,
+            no_digits,
+            no_symbols,
+        } => {
+            let given = Given { username, url, notes };
+            let new_password = generate.then(|| {
+                let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
+                generate_password_with(*length, opts)
+            });
+            run_add(&file, &mut input, name, given, new_password, *replace)
         }
         Command::List => run_list(&file, &mut input),
         Command::Get { name, show } => run_get(&file, &mut input, name, *show),
@@ -166,28 +246,42 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Health { check_breaches } => run_health(&file, &mut input, *check_breaches),
-        Command::Sync { url, push, pull } => run_sync(&file, url.as_deref(), *push, *pull),
+        Command::Sync { url, push, pull } => match run_sync(&file, url.as_deref(), *push, *pull) {
+            Ok(false) => return ExitCode::from(CHOICE_NEEDED),
+            result => result.map(|_| ()),
+        },
         Command::Passwd => run_passwd(&file, &mut input),
         Command::Open { idle_minutes, idle_seconds } => {
             let timeout = match idle_seconds {
                 Some(s) => Duration::from_secs(*s),
-                None if *idle_minutes == 5 => DEFAULT_IDLE_TIMEOUT,
-                None => Duration::from_secs(idle_minutes * 60),
+                None => Duration::from_secs(idle_minutes.saturating_mul(60)),
             };
             run_open(&file, &mut input, timeout)
         }
-        Command::Connect { idle_minutes } => run_connect(&file, &mut input, *idle_minutes),
+        Command::Connect { idle_minutes, reset_token, port } => {
+            run_connect(&file, &mut input, *idle_minutes, *reset_token, *port)
+        }
     };
 
-    // If anything went wrong, print a friendly message and exit with an error
-    // code (so scripts can tell it failed).
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e}");
+            print_error(&format!("Error: {e}"));
             ExitCode::FAILURE
         }
     }
+}
+
+// Line breaks are kept, so any outside text in a message of several lines has
+// to go through `printable` by itself first.
+fn print_error(message: &str) {
+    for line in message.lines() {
+        eprintln!("{}", printable(line));
+    }
+}
+
+fn shown(path: &Path) -> String {
+    printable(&path.display().to_string())
 }
 
 // The commands
@@ -201,7 +295,7 @@ fn run_init(
     // Never overwrite an existing vault by accident.
     if path.exists() {
         return Err(
-            format!("{} already exists. Use --file to pick another name.", path.display()).into()
+            format!("{} already exists. Use --file to pick another name.", shown(path)).into()
         );
     }
 
@@ -209,7 +303,7 @@ fn run_init(
         return Err(format!(
             "{} is missing, but there are backups of it. Bring one back with: pm-cli restore\n\
              To start a new, empty password file instead, run: pm-cli init --new",
-            path.display()
+            shown(path)
         )
         .into());
     }
@@ -225,10 +319,17 @@ fn run_init(
     };
 
     println!("Setting up your password file (this takes a moment on purpose)...");
-    let vault = Vault::create_with_key(&master, KdfParams::recommended(), hardware_key.as_deref())?;
-    vault.save_to_file(path)?;
+    let mut vault =
+        Vault::create_with_key(&master, KdfParams::recommended(), hardware_key.as_deref())?;
+    vault.save_to_file(path).map_err(|e| match e {
+        VaultError::ChangedOnDisk => format!(
+            "{} was created by another program in the meantime, so it was left alone.",
+            shown(path)
+        ),
+        e => e.to_string(),
+    })?;
 
-    println!("Created {}.", path.display());
+    println!("Created {}.", shown(path));
     if use_hardware_key {
         println!("This password file needs your security key as well as your master password.");
     }
@@ -237,14 +338,14 @@ fn run_init(
 
 fn run_restore(path: &Path) -> AppResult<()> {
     let dir = backup::default_dir();
-    let backups = backup::list(path, &dir);
+    let backup::Listing { backups, labels } = backup::listing(path, &dir, None);
     if backups.is_empty() {
-        return Err(format!("there are no backups of {} yet.", path.display()).into());
+        return Err(format!("there are no backups of {} yet.", shown(path)).into());
     }
 
-    println!("Backups of {}, newest first:", path.display());
-    for (i, label) in backup::labels(&backups, None).iter().enumerate() {
-        println!("  {}) {label}", i + 1);
+    println!("Backups of {}, newest first:", shown(path));
+    for (i, label) in labels.iter().enumerate() {
+        println!("  {}) {}", i + 1, printable(label));
     }
     print!("Number to restore (Enter to cancel): ");
     io::stdout().flush()?;
@@ -261,7 +362,7 @@ fn run_restore(path: &Path) -> AppResult<()> {
         .ok()
         .and_then(|n| n.checked_sub(1))
         .and_then(|i| backups.get(i))
-        .ok_or_else(|| format!("\"{answer}\" isn't one of the numbers above."))?;
+        .ok_or_else(|| format!("\"{}\" isn't one of the numbers above.", printable(answer)))?;
     let had_vault = path.exists();
     backup::restore(path, &dir, &chosen.path)?;
 
@@ -269,46 +370,123 @@ fn run_restore(path: &Path) -> AppResult<()> {
     if had_vault {
         println!("The password file you had before was backed up first.");
     }
-    println!("It opens with the master password you had when the backup was made.");
+    println!(
+        "It opens with the master password you had when the backup was made. If you changed it \
+         since,\nbecause someone may know it, change it again now: pm-cli passwd"
+    );
+    if sync::SyncState::sidecar_path(path).exists() {
+        println!(
+            "The next sync can put this older copy on your server, and from there on your other \
+             devices."
+        );
+    }
     Ok(())
+}
+
+// What the user typed for a login. None means they didn't mention it.
+struct Given<'a> {
+    username: &'a Option<String>,
+    url: &'a Option<String>,
+    notes: &'a Option<String>,
+}
+
+impl Given<'_> {
+    fn is_empty(&self) -> bool {
+        self.username.is_none() && self.url.is_none() && self.notes.is_none()
+    }
+
+    fn put_into(&self, entry: &mut Entry) {
+        for (given, saved) in [
+            (self.username, &mut entry.username),
+            (self.url, &mut entry.url),
+            (self.notes, &mut entry.notes),
+        ] {
+            if let Some(text) = given {
+                saved.clone_from(text);
+            }
+        }
+    }
 }
 
 fn run_add(
     path: &Path,
     input: &mut Input,
-    mut entry: Entry,
-    generate: bool,
-    length: usize,
-    options: PasswordOptions,
+    name: &str,
+    given: Given,
+    generated: Option<Zeroizing<String>>,
+    replace: bool,
 ) -> AppResult<()> {
+    if name.trim().is_empty() {
+        return Err("the login needs a name.".into());
+    }
     let mut vault = unlock(path, input)?;
+    let exists = vault.find(name).is_some();
+    if exists && !replace {
+        return Err(already_there(name).into());
+    }
 
-    entry.password = if generate {
-        // `.to_string()` copies it out; the Zeroizing original is wiped when
-        // it goes out of use. (The copy lives in the entry, which wipes itself.)
-        generate_password_with(length, options).to_string()
-    } else {
-        input.secret(&format!("Password for {}: ", entry.name))?.to_string()
+    let shown_name = printable(name);
+    let password = match &generated {
+        Some(password) => password.clone(),
+        None if exists => {
+            input.secret(&format!("New password for {shown_name} (Enter to keep the old one): "))?
+        }
+        None => input.secret(&format!("Password for {shown_name}: "))?,
     };
+    if password.is_empty() && !exists {
+        return Err("no password was given, so nothing was saved.".into());
+    }
+    if password.is_empty() && given.is_empty() {
+        println!("Nothing was changed.");
+        return Ok(());
+    }
 
-    let replacing = vault.find(&entry.name).is_some();
-    let name = entry.name.clone();
-    vault.add_entry(entry);
-    vault.save_to_file(path)?;
+    let saved = change(&mut vault, path, |vault| {
+        let old = vault.find(name).cloned();
+        if old.is_some() && !replace {
+            return Err(VaultError::Refused(already_there(name)));
+        }
+        if old.is_none() && password.is_empty() {
+            return Err(VaultError::Refused(not_found(name)));
+        }
+        let replacing = old.is_some();
+        let mut entry = old.unwrap_or_else(|| Entry::new(name, "", ""));
+        given.put_into(&mut entry);
+        if !password.is_empty() {
+            entry.password.clone_from(&password);
+        }
+        vault.replace_entry(name, entry);
+        Ok(replacing)
+    });
+    let replacing = match saved {
+        Err(e) if generated.is_some() => {
+            return Err(format!("{e} The generated password is gone too.").into());
+        }
+        saved => saved?,
+    };
     vault.lock();
 
     if replacing {
-        println!("Updated {name}.")
+        println!("Updated {shown_name}.")
     } else {
-        println!("Saved {name}.")
+        println!("Saved {shown_name}.")
     }
-    if generate {
+    if let Some(password) = &generated {
         println!(
-            "Generated a {}-character password. Use `pm-cli get {name}` to copy it.",
-            length.clamp(8, 128)
+            "Generated a password of {} characters. Copy it with: pm-cli get {}",
+            password.len(),
+            as_typed(name)
         );
     }
     Ok(())
+}
+
+fn already_there(name: &str) -> String {
+    format!(
+        "there's already a login named \"{}\". Nothing was changed. To change it, add --replace. \
+         That keeps everything you don't give.",
+        printable(name)
+    )
 }
 
 fn run_health(path: &Path, input: &mut Input, check_breaches: bool) -> AppResult<()> {
@@ -320,56 +498,34 @@ fn run_health(path: &Path, input: &mut Input, check_breaches: bool) -> AppResult
     }
 
     let mut report = health::analyze(vault.entries());
+    let checking =
+        check_breaches.then(|| health::BreachCheck::start(vault.entries(), health::PwnedChecker));
+    // The check holds only hashes, and it can take a while.
+    vault.lock();
 
-    if check_breaches {
+    if let Some(checking) = checking {
         println!(
             "Checking against Have I Been Pwned. Only the first 5 characters of a\n\
              one-way hash of each password are sent, never the password itself."
         );
-        health::check_breaches(&mut report, vault.entries(), &health::PwnedChecker);
+        let answers = loop {
+            match checking.try_recv() {
+                Ok(answers) => break answers.unwrap_or_default(),
+                Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(50)),
+                Err(TryRecvError::Disconnected) => break health::BreachAnswers::new(),
+            }
+        };
+        health::apply_breach_answers(&mut report, &answers);
     }
 
-    // A breach lookup that failed (offline, blocked, service down) leaves that
-    // login's breach result empty. Count how many actually got an answer, so we
-    // can be honest if the check couldn't run rather than implying "all clear".
-    let breach_answers = report.iter().filter(|r| r.breached.is_some()).count();
-
-    // We're done reading the vault; lock it before printing.
     let summary = health::summarize(&report);
-    drop(vault);
-
-    // Headline.
-    println!("\nChecked {} login(s).", summary.total);
-    let mut parts = Vec::new();
-    if summary.weak > 0 {
-        parts.push(format!("{} weak", summary.weak));
+    println!();
+    for line in health_headline(&summary, check_breaches) {
+        println!("{line}");
     }
-    if summary.reused > 0 {
-        parts.push(format!("{} reused", summary.reused));
-    }
-    if summary.old > 0 {
-        parts.push(format!("{} over a year old", summary.old));
-    }
-    if check_breaches && summary.breached > 0 {
-        parts.push(format!("{} found in breaches", summary.breached));
-    }
-    // If a breach check was asked for but nothing came back, say so plainly -
-    // "no problems" would be misleading when the check never actually ran.
-    if check_breaches && breach_answers == 0 {
-        println!(
-            "  (Couldn't reach the breach-check service, so breach results aren't\n\
-             included. Check your internet connection and try again.)"
-        );
-    } else if check_breaches && breach_answers < summary.total {
-        let missed = summary.total - breach_answers;
-        println!("  ({missed} login(s) couldn't be checked against breaches.)");
-    }
-
-    if parts.is_empty() {
-        println!("Everything looks good. Nice work.");
+    if !report.iter().any(|r| r.has_issue()) {
         return Ok(());
     }
-    println!("  {}", parts.join(", "));
 
     // Detail: one line per login that has something worth noting.
     println!();
@@ -394,7 +550,7 @@ fn run_health(path: &Path, input: &mut Input, check_breaches: bool) -> AppResult
         {
             notes.push(format!("seen in breaches {count}x"));
         }
-        println!("  {:<24} {}", r.name, notes.join(", "));
+        println!("  {:<24} {}", printable(&r.name), notes.join(", "));
     }
 
     if !check_breaches {
@@ -404,6 +560,38 @@ fn run_health(path: &Path, input: &mut Input, check_breaches: bool) -> AppResult
     }
 
     Ok(())
+}
+
+// A lookup that got no answer must not read as good news.
+fn health_headline(summary: &health::HealthSummary, check_breaches: bool) -> Vec<String> {
+    let mut lines = vec![format!("Checked {}.", count(summary.total, "login"))];
+    if check_breaches && summary.unchecked == summary.total {
+        lines.push(
+            "  (Couldn't get an answer from the breach-check service, so breach results aren't\n   \
+             included. Check your internet connection and try again.)"
+                .to_string(),
+        );
+    } else if check_breaches && summary.unchecked > 0 {
+        let missed = count(summary.unchecked, "login");
+        lines.push(format!("  ({missed} couldn't be checked against breaches.)"));
+    }
+
+    let problems = [
+        (summary.weak, "weak"),
+        (summary.reused, "reused"),
+        (summary.old, "over a year old"),
+        (summary.breached, "found in breaches"),
+    ];
+    let found: Vec<String> =
+        problems.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+    lines.push(if !found.is_empty() {
+        format!("  {}", found.join(", "))
+    } else if summary.all_clear(check_breaches) {
+        "Everything looks good. Nice work.".to_string()
+    } else {
+        "No other problems were found.".to_string()
+    });
+    lines
 }
 
 fn run_list(path: &Path, input: &mut Input) -> AppResult<()> {
@@ -417,9 +605,9 @@ fn run_list(path: &Path, input: &mut Input) -> AppResult<()> {
         entries.sort_by_key(|e| e.name.to_lowercase());
         for e in entries {
             if e.username.is_empty() {
-                println!("{}", e.name)
+                println!("{}", printable(&e.name))
             } else {
-                println!("{}  ({})", e.name, e.username)
+                println!("{}  ({})", printable(&e.name), printable(&e.username))
             }
         }
     }
@@ -433,12 +621,18 @@ fn run_import(path: &Path, input: &mut Input, csv: &Path, yes: bool) -> AppResul
     println!("Reading a {} export.", parsed.format.label());
     let mut vault = unlock(path, input)?;
     let plan = import::plan(&vault, parsed);
+    let file = shown(csv);
+    for line in plan.details() {
+        println!("  {line}");
+    }
 
-    if plan.new_logins() == 0 {
+    if !plan.has_changes() {
         println!(
             "Nothing new to import ({} duplicates, {} unusable rows).",
-            plan.duplicates, plan.unusable
+            plan.duplicates(),
+            plan.skipped.len()
         );
+        println!("{}", import::file_reminder(&file));
         vault.lock();
         return Ok(());
     }
@@ -446,18 +640,22 @@ fn run_import(path: &Path, input: &mut Input, csv: &Path, yes: bool) -> AppResul
         println!("{}", plan.question());
     } else if !input.confirm(&format!("{} [y/N] ", plan.question()))? {
         println!("Nothing was imported.");
+        println!("{}", import::file_reminder(&file));
         vault.lock();
         return Ok(());
     }
 
-    let added = plan.apply(&mut vault);
-    vault.save_to_file(path)?;
+    let saved = vault.update_file(path, |vault| Ok(plan.apply(vault)));
     vault.lock();
-    println!("Imported {added} login{}.", if added == 1 { "" } else { "s" });
-    println!(
-        "Now delete {}. It holds your passwords unencrypted, and anyone who finds it can read them.",
-        csv.display()
-    );
+    if let Ok(updated) = &saved {
+        warn_without_backup(updated.backup_failed.as_deref());
+    }
+    let outcome = import::Outcome::from(saved.map(|updated| updated.value));
+    let message = outcome.message(&file);
+    if matches!(outcome, import::Outcome::NotSaved(_)) {
+        return Err(message.into());
+    }
+    println!("{message}");
     Ok(())
 }
 
@@ -465,36 +663,59 @@ fn run_get(path: &Path, input: &mut Input, name: &str, show: bool) -> AppResult<
     let vault = unlock(path, input)?;
     let entry = vault.find(name).ok_or_else(|| not_found(name))?;
     let password = Zeroizing::new(entry.password.clone());
-    let entry_name = entry.name.clone();
+    let entry_name = printable(&entry.name);
 
     // We only need this one password now, so lock the rest of the vault
     // straight away instead of keeping it in memory for the next 20 seconds.
     vault.lock();
 
     if show {
-        println!("{}", password.as_str());
+        println!("{}", for_reading(&password, io::stdout().is_terminal()).as_str());
         return Ok(());
     }
 
-    let mut clipboard = clipboard::copy_secret(&password).map_err(|e| {
+    let copied = CopiedSecret::copy(&password, CLIPBOARD_CLEAR_AFTER).map_err(|e| {
         format!("couldn't use the clipboard ({e}). Try --show to print it instead.")
     })?;
     println!("Copied the password for {entry_name}. Paste it within {CLIPBOARD_SECONDS} seconds.");
     println!("Keep this window open: the clipboard is cleared when the time is up.");
-    thread::sleep(Duration::from_secs(CLIPBOARD_SECONDS));
-    clipboard::clear_if_still(&mut clipboard, &password);
-    println!("Clipboard cleared.");
+    thread::sleep(copied.time_left());
+    println!("{}", clear_clipboard(copied));
     Ok(())
+}
+
+fn clear_clipboard(copied: CopiedSecret) -> String {
+    match copied.clear() {
+        Ok(()) => "Clipboard cleared.".to_string(),
+        Err(e) => e.to_string(),
+    }
+}
+
+// Piped or saved to a file, a password has to be exact. On a screen, the
+// characters a terminal acts on are replaced, because an imported or synced
+// login can hold them.
+fn for_reading(password: &str, on_screen: bool) -> Zeroizing<String> {
+    if !on_screen {
+        return Zeroizing::new(password.to_string());
+    }
+    let safe = Zeroizing::new(printable(password));
+    if *safe != *password {
+        eprintln!(
+            "This password has characters that can't be shown. They are replaced here, so copy \
+             it instead."
+        );
+    }
+    safe
 }
 
 fn run_remove(path: &Path, input: &mut Input, name: &str) -> AppResult<()> {
     let mut vault = unlock(path, input)?;
-    if !vault.remove_entry(name) {
-        return Err(not_found(name));
-    }
-    vault.save_to_file(path)?;
+    change(&mut vault, path, |vault| match vault.remove_entry(name) {
+        true => Ok(()),
+        false => Err(VaultError::Refused(not_found(name))),
+    })?;
     vault.lock();
-    println!("Removed {name}.");
+    println!("Removed {}.", printable(name));
     Ok(())
 }
 
@@ -503,11 +724,13 @@ fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool)
         return Err("use either --set or --remove, not both.".into());
     }
 
+    let shown_name = printable(name);
     // Changing the secret needs an unlocked, writable vault.
     if set || remove {
         let mut vault = unlock(path, input)?;
-        // Copy the entry out, change it, and put it back (add_entry replaces by name).
-        let mut entry = vault.find(name).ok_or_else(|| not_found(name))?.clone();
+        if vault.find(name).is_none() {
+            return Err(not_found(name).into());
+        }
 
         if set {
             let pasted = input.secret(
@@ -516,17 +739,14 @@ fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool)
             // Check it's valid now, so a bad paste fails here, not at code time.
             // We store the key as given (trimmed); the code is worked out on the fly.
             password_manager::totp::decode_secret(pasted.as_str())?;
-            entry.totp_secret = pasted.trim().to_string();
-            vault.add_entry(entry);
-            vault.save_to_file(path)?;
-            vault.lock();
-            println!("Saved a two-factor secret for {name}. See the code with: pm-cli totp {name}");
+            save_totp(&mut vault, path, name, pasted.trim())?;
+            println!(
+                "Saved a two-factor secret for {shown_name}. See the code with: pm-cli totp {}",
+                as_typed(name)
+            );
         } else {
-            entry.totp_secret.clear();
-            vault.add_entry(entry);
-            vault.save_to_file(path)?;
-            vault.lock();
-            println!("Removed the two-factor secret from {name}.");
+            save_totp(&mut vault, path, name, "")?;
+            println!("Removed the two-factor secret from {shown_name}.");
         }
         return Ok(());
     }
@@ -535,16 +755,16 @@ fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool)
     let vault = unlock(path, input)?;
     let entry = vault.find(name).ok_or_else(|| not_found(name))?;
     if entry.totp_secret.is_empty() {
-        let entry_name = entry.name.clone();
         vault.lock();
         return Err(format!(
-            "{entry_name} has no two-factor code set. Add one with: pm-cli totp {name} --set"
+            "{shown_name} has no two-factor code set. Add one with: pm-cli totp {} --set",
+            as_typed(name)
         )
         .into());
     }
 
     let secret = password_manager::totp::decode_secret(&entry.totp_secret)?;
-    let entry_name = entry.name.clone();
+    let entry_name = printable(&entry.name);
     vault.lock();
 
     let (code, seconds) = password_manager::totp::current_code(&secret);
@@ -553,8 +773,19 @@ fn run_totp(path: &Path, input: &mut Input, name: &str, set: bool, remove: bool)
     Ok(())
 }
 
-fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult<()> {
-    use password_manager::sync::{self, Force, HttpStore, SyncOutcome, SyncState};
+fn save_totp(vault: &mut Vault, path: &Path, name: &str, secret: &str) -> AppResult<()> {
+    change(vault, path, |vault| {
+        let old = vault.find(name).ok_or_else(|| VaultError::Refused(not_found(name)))?;
+        let mut entry = old.clone();
+        entry.totp_secret = secret.to_string();
+        vault.replace_entry(name, entry);
+        Ok(())
+    })
+}
+
+// False if nothing was moved because the user has to choose first.
+fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult<bool> {
+    use password_manager::sync::{Force, HttpStore, SyncError, SyncOutcome, SyncState};
 
     if push && pull {
         return Err("use either --push or --pull, not both.".into());
@@ -571,8 +802,7 @@ fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult
 
     // The token (if the server needs one) comes from the environment, so it's
     // never saved to disk or shown in the list of running programs.
-    let token = std::env::var("PM_SYNC_TOKEN").ok().filter(|t| !t.is_empty());
-    let store = HttpStore::new(&state.url, token);
+    let store = HttpStore::new(&state.url, sync::client_token(""));
 
     let force = if push {
         Force::Push
@@ -582,32 +812,50 @@ fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult
         Force::Auto
     };
 
-    let outcome = sync::sync(&store, path, &mut state, force)?;
-    state.save(path)?;
+    let outcome = match sync::sync(&store, path, &mut state, force) {
+        // Another device uploaded while this one was about to.
+        Err(SyncError::Conflict { server_version }) => SyncOutcome::Conflict { server_version },
+        outcome => outcome?,
+    };
+    let notes = state.save(path);
 
-    match outcome {
+    let server = printable(&state.url);
+    match &outcome {
         SyncOutcome::UpToDate => {
-            println!("Already in sync (version {}).", state.last_synced_version);
+            println!("Already in sync with {server} (version {}).", state.last_synced_version);
         }
-        SyncOutcome::Pushed { version } => {
-            println!("Uploaded your vault. The server is now at version {version}.");
-        }
-        SyncOutcome::Pulled { version, backed_up } => {
-            println!("Downloaded the server's vault (version {version}).");
+        SyncOutcome::Pushed { version, backed_up } => {
+            println!("Uploaded your vault to {server}. It is now at version {version} there.");
             if let Some(backup) = backed_up {
-                println!("Your previous copy was saved to {}.", backup.display());
+                println!("The server's previous copy was saved to {}.", shown(backup));
             }
         }
-        SyncOutcome::Conflict { server_version } => {
-            println!(
-                "Both your copy and the server's (version {server_version}) changed since the last sync."
-            );
-            println!("Nothing was moved, so nothing is lost. Choose one:");
-            println!("  pm-cli sync --pull   keep the server's copy (yours is backed up first)");
-            println!("  pm-cli sync --push   keep your copy (the server's is backed up first)");
+        SyncOutcome::Pulled { version, backed_up } => {
+            println!("Downloaded the vault from {server} (version {version}).");
+            if let Some(backup) = backed_up {
+                println!("Your previous copy was saved to {}.", shown(backup));
+            }
+        }
+        question => {
+            println!("{}", printable(&question.question().unwrap_or_default()));
+            let kept = match question {
+                SyncOutcome::ServerEmpty => "",
+                _ => " (the server's is saved on this computer first)",
+            };
+            println!("  pm-cli sync --push   upload your copy{kept}");
+            if question.can_keep_server() {
+                println!(
+                    "  pm-cli sync --pull   take the server's copy (yours is backed up first)"
+                );
+            }
         }
     }
-    Ok(())
+    notes.map_err(|e| {
+        format!(
+            "{e}. That was only the note of this sync, so the next one may ask which copy to keep."
+        )
+    })?;
+    Ok(outcome.question().is_none())
 }
 
 fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
@@ -621,11 +869,77 @@ fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
     };
 
     println!("Re-locking your passwords with the new master password...");
+    let old = vault.clone();
     vault.change_master_password(&new_master, hardware_key.as_deref())?;
-    vault.save_to_file(path)?;
+    vault.save_to_file(path).map_err(not_saved)?;
+
+    // A key would have to be touched again, so with one this checks less.
+    let works = std::fs::read(path).is_ok_and(|saved| match hardware_key {
+        None => Vault::unlock(&saved, &new_master).is_ok(),
+        Some(_) => vault.opens(&saved),
+    });
+    if !works {
+        return Err(
+            "the file was saved but doesn't open with the new master password. Bring back \
+                    the one from before with: pm-cli restore"
+                .into(),
+        );
+    }
     vault.lock();
-    println!("Master password changed.");
+    println!("Master password changed. The file was read back and opens with it.");
+
+    offer_to_delete_old_backups(path, input, &old)?;
+    println!(
+        "\nAny other copy of the file, such as a .conflict file, opens with the old password."
+    );
+    if sync::SyncState::sidecar_path(path).exists() {
+        println!("So does the one on your sync server, until you run: pm-cli sync");
+    }
+    if BrowserConfig::sidecar_path(path).exists() {
+        println!("The browser extension needs the new token that pm or `pm-cli connect` shows.");
+    }
     Ok(())
+}
+
+fn offer_to_delete_old_backups(path: &Path, input: &mut Input, old: &Vault) -> AppResult<()> {
+    let found = backup::opened_by(old, path, &backup::default_dir());
+    let (elsewhere, here): (Vec<_>, Vec<_>) = found.into_iter().partition(|b| b.elsewhere);
+
+    if let (Some(newest), Some(oldest)) = (here.first(), here.last()) {
+        let made = match here.len() {
+            1 => backup::label(newest.made),
+            _ => format!("from {} to {}", backup::label(oldest.made), backup::label(newest.made)),
+        };
+        println!(
+            "\nThe old master password still opens {} of this file, made {made}.",
+            count(here.len(), "backup"),
+        );
+        println!("Without them you can't go back to how the file was before now.");
+        if input.confirm("Delete them? [y/N] ")? {
+            backup::delete(&here)
+                .map_err(|e| format!("the password was changed, but not every backup went: {e}"))?;
+            println!("Deleted {}.", count(here.len(), "backup"));
+        } else {
+            println!("Kept them.");
+        }
+    }
+    // They may be the only backups of a copied file that is still in use.
+    if !elsewhere.is_empty() {
+        println!(
+            "\nIt also opens {} from another location. Nothing there was deleted, because a copy \
+             of\nthis file that you still use may need it:",
+            count(elsewhere.len(), "backup"),
+        );
+        let folders: BTreeSet<&Path> = elsewhere.iter().filter_map(|b| b.path.parent()).collect();
+        for folder in folders {
+            println!("  {}", shown(folder));
+        }
+    }
+    Ok(())
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult<()> {
@@ -654,45 +968,45 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
         // "no more input" (for example when input is piped in and runs out).
     });
 
-    // A password we copied, and when to clear it.
-    let mut copied: Option<(Zeroizing<String>, Instant, arboard::Clipboard)> = None;
+    let mut copied: Option<CopiedSecret> = None;
+    let mut ask = true;
 
-    loop {
-        print!("pm> ");
-        io::stdout().flush()?;
-
-        // Wait for a line, but no longer than the idle time left, or the time
-        // until the clipboard should be cleared, whichever comes first.
-        let mut wait = session.idle_time_left();
-        if let Some((_, clear_at, _)) = &copied {
-            wait = wait.min(clear_at.saturating_duration_since(Instant::now()));
+    let ended = loop {
+        if ask {
+            print!("pm> ");
+            io::stdout().flush()?;
+            ask = false;
         }
 
+        // Waiting can stand still while the computer sleeps, so it's done in
+        // short steps, and the time that has passed is checked after each.
+        let mut wait = session.idle_time_left().min(LONGEST_WAIT);
+        if let Some(copied) = &copied {
+            wait = wait.min(copied.time_left());
+        }
         let line = match receiver.recv_timeout(wait) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => {
-                // Was it the clipboard timer? Clear it and keep waiting.
-                if let Some((password, clear_at, mut clipboard)) = copied.take() {
-                    if Instant::now() >= clear_at {
-                        clipboard::clear_if_still(&mut clipboard, &password);
-                        println!("\n(clipboard cleared)");
-                        continue;
-                    }
-                    copied = Some((password, clear_at, clipboard));
-                }
-                // Otherwise it was the idle timer: lock and stop.
-                session.lock();
-                println!(
-                    "\nLocked after {} idle. Run `pm-cli open` to unlock again.",
-                    describe(idle_timeout)
-                );
-                break;
-            }
+            Ok(line) => Some(line),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
                 println!();
-                break;
+                break Ok(());
             }
         };
+        if session.check_idle() {
+            println!(
+                "\nLocked after {} idle. Run `pm-cli open` to unlock again.",
+                describe(idle_timeout)
+            );
+            break Ok(());
+        }
+        if let Some(due) = copied.take_if(|c| c.time_left().is_zero()) {
+            println!("\n({})", clear_clipboard(due));
+            ask = true;
+        }
+        let Some(line) = line else {
+            continue;
+        };
+        ask = true;
 
         // Split "get My Bank" into the command "get" and the name "My Bank".
         let line = line.trim();
@@ -706,7 +1020,7 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
             "lock" | "quit" | "exit" => {
                 session.lock();
                 println!("Locked.");
-                break;
+                break Ok(());
             }
             "help" => println!("Commands: list, get NAME, show NAME, generate [LENGTH], lock"),
             "generate" => {
@@ -714,64 +1028,200 @@ fn run_open(path: &Path, input: &mut Input, idle_timeout: Duration) -> AppResult
                 println!("{}", generate_password(length).as_str());
             }
             "list" | "get" | "show" => {
-                // Using the vault resets the idle timer. If time already ran
-                // out, `vault()` locks and gives us `None`.
+                // Using the vault resets the idle timer.
                 let Some(vault) = session.vault() else {
-                    println!("Locked after {} idle.", describe(idle_timeout));
-                    break;
+                    continue;
                 };
+                match vault.reload_if_changed(path) {
+                    Ok(false) => {}
+                    Ok(true) => println!("(The password file was changed, so it was read again.)"),
+                    Err(VaultError::ChangedOnDisk) => {
+                        session.lock();
+                        break Err("the password file was replaced, or its master password was \
+                                   changed, so this was locked. Run `pm-cli open` again."
+                            .into());
+                    }
+                    Err(e) => print_error(&format!("Showing what was read earlier: {e}")),
+                }
                 match command {
                     "list" => {
                         for e in vault.entries() {
-                            println!("{}", e.name);
+                            println!("{}", printable(&e.name));
                         }
                         if vault.entries().is_empty() {
                             println!("(empty)");
                         }
                     }
                     "show" => match vault.find(rest) {
-                        Some(e) => println!("{}", e.password),
-                        None => println!("No login named \"{rest}\"."),
+                        Some(e) => {
+                            let on_screen = io::stdout().is_terminal();
+                            println!("{}", for_reading(&e.password, on_screen).as_str());
+                        }
+                        None => println!("No login named \"{}\".", printable(rest)),
                     },
                     _ => match vault.find(rest) {
                         Some(e) => {
-                            let password = Zeroizing::new(e.password.clone());
-                            match clipboard::copy_secret(&password) {
-                                Ok(clipboard) => {
+                            // First, or it would clear the same password copied again.
+                            if let Some(earlier) = copied.take() {
+                                let _ = earlier.clear();
+                            }
+                            match CopiedSecret::copy(&e.password, CLIPBOARD_CLEAR_AFTER) {
+                                Ok(now) => {
                                     println!(
                                         "Copied. The clipboard clears in {CLIPBOARD_SECONDS} seconds."
                                     );
-                                    let clear_at =
-                                        Instant::now() + Duration::from_secs(CLIPBOARD_SECONDS);
-                                    copied = Some((password, clear_at, clipboard));
+                                    copied = Some(now);
                                 }
                                 Err(e) => {
-                                    println!("Couldn't use the clipboard ({e}). Try: show {rest}")
+                                    println!(
+                                        "Couldn't use the clipboard ({e}). Try: show {}",
+                                        printable(rest)
+                                    )
                                 }
                             }
                         }
-                        None => println!("No login named \"{rest}\"."),
+                        None => println!("No login named \"{}\".", printable(rest)),
                     },
                 }
             }
-            other => println!("Unknown command \"{other}\". Type help to see the commands."),
+            other => {
+                println!("Unknown command \"{}\". Type help to see the commands.", printable(other))
+            }
         }
-    }
+    };
 
     // On the way out, don't leave a password sitting on the clipboard.
-    if let Some((password, _, mut clipboard)) = copied {
-        clipboard::clear_if_still(&mut clipboard, &password);
+    session.lock();
+    if let Some(copied) = copied {
+        println!("{}", clear_clipboard(copied));
     }
+    ended
+}
+
+fn run_connect(
+    path: &Path,
+    input: &mut Input,
+    idle_minutes: u64,
+    reset_token: bool,
+    port: Option<u16>,
+) -> AppResult<()> {
+    let mut vault = unlock(path, input)?;
+    let address = match port {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => browser::DEFAULT_ADDR.to_string(),
+    };
+    // Before a reset, so a connector that already runs here keeps its token.
+    let server = TcpListener::bind(&address).map_err(|e| {
+        format!(
+            "couldn't start the connector on {address}: {e}. It may already be running, here or \
+             in pm."
+        )
+    })?;
+    let config = match reset_token {
+        true => BrowserConfig::reset(path),
+        false => BrowserConfig::load_or_create(path),
+    }
+    .map_err(|e| format!("couldn't read or create the connector token: {e}"))?;
+
+    let token = config.token(&vault);
+    let records = take_logins(&mut vault);
+    let ready = count(records.len(), "login");
+    let mut state = browser::ConnectorState::new(token.clone());
+    state.logins = browser::LoginSnapshot::open(records);
+    if idle_minutes > 0 {
+        state.idle_limit = Some(Duration::from_secs(idle_minutes.saturating_mul(60)));
+    }
+
+    println!("The browser connector is running. Your vault stays on this computer.");
+    println!();
+    println!("In the extension's settings, paste this token:");
+    println!("  {}", token.as_str());
+    println!();
+    println!("{ready} ready. A password is only sent to the extension when you click Fill.");
+    if idle_minutes > 0 {
+        println!(
+            "It locks itself after {} without use; restart to use it again.",
+            describe(Duration::from_secs(idle_minutes.saturating_mul(60)))
+        );
+    }
+    println!("Press Ctrl-C to stop (this locks your vault).");
+
+    let state = Arc::new(Mutex::new(state));
+    let activity = Arc::new(AtomicU64::new(browser::now_millis()));
+    {
+        let (state, activity) = (Arc::clone(&state), Arc::clone(&activity));
+        let path = path.to_path_buf();
+        thread::spawn(move || {
+            let why = keep_current(&path, vault, config, &state, &activity);
+            state.lock().unwrap_or_else(|p| p.into_inner()).logins.clear();
+            println!("\nLocked {why} Restart `pm-cli connect` to use the extension again.");
+        });
+    }
+    browser::serve(server, state, activity);
     Ok(())
 }
 
-// Helpers shared by the commands
+// Watches the time and the file for as long as the connector is unlocked, and
+// returns why it has to lock.
+fn keep_current(
+    path: &Path,
+    mut vault: Vault,
+    mut config: BrowserConfig,
+    state: &Mutex<browser::ConnectorState>,
+    activity: &AtomicU64,
+) -> &'static str {
+    loop {
+        thread::sleep(LONGEST_WAIT);
+        {
+            let state = state.lock().unwrap_or_else(|p| p.into_inner());
+            let idle = state.idle_limit.is_some_and(|limit| browser::idle_for(activity, limit));
+            if idle || !state.logins.unlocked {
+                return "because nobody used it for a while.";
+            }
+        }
 
-fn run_connect(path: &Path, input: &mut Input, idle_minutes: u64) -> AppResult<()> {
-    let vault = unlock(path, input)?;
-    let config = browser::BrowserConfig::load_or_create(path)
-        .map_err(|e| format!("couldn't read or create the connector token: {e}"))?;
-    let records: Vec<browser::LoginRecord> = vault
+        match vault.reload_if_changed(path) {
+            Ok(true) => {
+                let records = take_logins(&mut vault);
+                say(format_args!(
+                    "The password file was changed. {} ready now.",
+                    count(records.len(), "login")
+                ));
+                let logins = browser::LoginSnapshot::open(records);
+                state.lock().unwrap_or_else(|p| p.into_inner()).logins = logins;
+            }
+            Err(VaultError::ChangedOnDisk) => {
+                return "because the password file was replaced or its master password was \
+                        changed.";
+            }
+            // A drive that is busy for a moment is no reason to stop.
+            Ok(false) | Err(_) => {}
+        }
+
+        // pm can make a new token while this runs.
+        if let Ok(current) = BrowserConfig::load_or_create(path)
+            && current != config
+        {
+            config = current;
+            let token = config.token(&vault);
+            say(format_args!(
+                "The token was reset. The extension needs this one now:\n  {}",
+                token.as_str()
+            ));
+            state.lock().unwrap_or_else(|p| p.into_inner()).token = token;
+        }
+    }
+}
+
+// println! would end the thread that locks the connector if the output is closed.
+fn say(text: std::fmt::Arguments) {
+    let _ = writeln!(io::stdout(), "{text}");
+}
+
+// Leaves the vault empty in memory. Its key stays, to read the file again when
+// it changes, but the notes and two-factor keys aren't needed here.
+fn take_logins(vault: &mut Vault) -> Vec<browser::LoginRecord> {
+    let records = vault
         .entries()
         .iter()
         .map(|e| browser::LoginRecord {
@@ -781,68 +1231,20 @@ fn run_connect(path: &Path, input: &mut Input, idle_minutes: u64) -> AppResult<(
             password: e.password.clone(),
         })
         .collect();
-    let count = records.len();
-    vault.lock(); // the snapshot now holds what we need; wipe the vault
-
-    let mut state = browser::ConnectorState::new(config.token.clone());
-    state.logins = browser::LoginSnapshot { unlocked: true, records };
-    let state = Arc::new(Mutex::new(state));
-
-    let server = tiny_http::Server::http(browser::DEFAULT_ADDR).map_err(|e| {
-        format!(
-            "couldn't start the connector on {}: {e}. It may already be running.",
-            browser::DEFAULT_ADDR
-        )
-    })?;
-
-    println!("The browser connector is running. Your vault stays on this computer.");
-    println!();
-    println!("In the extension's options, paste these two things:");
-    println!("  Server:  {}", browser::DEFAULT_URL);
-    println!("  Token:   {}", config.token);
-    println!();
-    println!(
-        "{count} logins are ready. Only the site you're on is ever sent, and only when you click."
-    );
-    if idle_minutes > 0 {
-        println!("It locks itself after {idle_minutes} idle minute(s); restart to use it again.");
+    while let Some(name) = vault.entries().last().map(|e| e.name.clone()) {
+        vault.remove_entry(&name);
     }
-    println!("Press Ctrl-C to stop (this locks your vault).");
-
-    // Watchdog: wipe the snapshot after a quiet spell, so the plain logins
-    // don't sit in memory longer than they're being used.
-    let activity = Arc::new(AtomicU64::new(browser::now_millis()));
-    if idle_minutes > 0 {
-        let state = Arc::clone(&state);
-        let activity = Arc::clone(&activity);
-        let timeout_ms = idle_minutes.saturating_mul(60_000);
-        thread::spawn(move || {
-            loop {
-                thread::sleep(Duration::from_secs(2));
-                let idle = browser::now_millis().saturating_sub(activity.load(Ordering::SeqCst));
-                if idle >= timeout_ms {
-                    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
-                    if st.logins.unlocked {
-                        st.logins.clear();
-                        println!(
-                            "\nLocked after {idle_minutes} idle minute(s). Restart `pm-cli connect` to use the extension again."
-                        );
-                    }
-                }
-            }
-        });
-    }
-
-    browser::serve(server, state, activity);
-    Ok(())
+    records
 }
+
+// Helpers shared by the commands
 
 fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
     let bytes = std::fs::read(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             missing_vault(path)
         } else {
-            format!("couldn't read {}: {e}", path.display())
+            format!("couldn't read {}: {e}", shown(path))
         }
     })?;
 
@@ -855,8 +1257,38 @@ fn unlock(path: &Path, input: &mut Input) -> AppResult<Vault> {
     Ok(Vault::unlock_with_key(&bytes, &master, hardware_key.as_deref())?)
 }
 
+// Saves an edit. It is made on the newest version of the file, so nothing that
+// another program saved since the unlock is lost. That's why the edit has to look
+// things up again.
+fn change<T>(
+    vault: &mut Vault,
+    path: &Path,
+    edit: impl FnOnce(&mut Vault) -> Result<T, VaultError>,
+) -> AppResult<T> {
+    let updated = vault.update_file(path, edit).map_err(not_saved)?;
+    warn_without_backup(updated.backup_failed.as_deref());
+    Ok(updated.value)
+}
+
+fn not_saved(error: VaultError) -> String {
+    match error {
+        VaultError::Refused(why) => why,
+        VaultError::ChangedOnDisk => "the password file was changed by another program while this \
+                                      command was running. Nothing was saved. Run the command \
+                                      again."
+            .to_string(),
+        other => format!("{other}. Nothing was saved."),
+    }
+}
+
+fn warn_without_backup(why: Option<&str>) {
+    if let Some(why) = why {
+        print_error(&format!("Warning: {why}. Your change itself was saved."));
+    }
+}
+
 fn missing_vault(path: &Path) -> String {
-    let start = format!("there's no password file at {}.", path.display());
+    let start = format!("there's no password file at {}.", shown(path));
     if !backup::list(path, &backup::default_dir()).is_empty() {
         format!("{start} There are backups of it. Bring one back with: pm-cli restore")
     } else if Path::new(location::VAULT_FILE_NAME).is_file() {
@@ -866,8 +1298,15 @@ fn missing_vault(path: &Path) -> String {
     }
 }
 
-fn not_found(name: &str) -> Box<dyn Error> {
-    format!("there's no login named \"{name}\". Use `pm-cli list` to see the names.").into()
+fn not_found(name: &str) -> String {
+    format!("there's no login named \"{}\". Use `pm-cli list` to see the names.", printable(name))
+}
+
+// A name the way it has to be typed in a command.
+fn as_typed(name: &str) -> String {
+    let shown = printable(name);
+    let plain = |c: char| c.is_alphanumeric() || "-_.@".contains(c);
+    if shown.chars().all(plain) { shown } else { format!("\"{shown}\"") }
 }
 
 fn describe(d: Duration) -> String {
@@ -919,5 +1358,63 @@ impl Input {
             }
         }
         Ok(first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn every_command_and_option_has_a_help_text() {
+        fn check(command: &clap::Command, missing: &mut Vec<String>) {
+            if command.get_about().is_none_or(|about| about.to_string().trim().is_empty()) {
+                missing.push(command.get_name().to_string());
+            }
+            for arg in command.get_arguments() {
+                if arg.get_help().is_none_or(|help| help.to_string().trim().is_empty()) {
+                    missing.push(format!("{} {}", command.get_name(), arg.get_id()));
+                }
+            }
+            command.get_subcommands().for_each(|sub| check(sub, missing));
+        }
+        let mut missing = Vec::new();
+        let mut cli = Cli::command();
+        cli.build();
+        check(&cli, &mut missing);
+        assert!(missing.is_empty(), "no help text for {missing:?}");
+    }
+
+    #[test]
+    fn a_shown_password_is_exact_unless_a_terminal_reads_it() {
+        let tricky = "a\x1b]52;c;aGk=\x07b\r\n";
+        assert_eq!(*for_reading(tricky, false), tricky);
+        assert_eq!(*for_reading(tricky, true), printable(tricky));
+        assert_eq!(*for_reading("pässword 1!", true), "pässword 1!");
+    }
+
+    #[test]
+    fn a_name_with_spaces_is_quoted_in_a_command() {
+        assert_eq!(as_typed("Email"), "Email");
+        assert_eq!(as_typed("My Bank"), "\"My Bank\"");
+    }
+
+    #[test]
+    fn a_breach_check_without_answers_is_not_good_news() {
+        let clean = health::HealthSummary { total: 3, ..Default::default() };
+        let said = |unchecked, weak, asked| {
+            let summary = health::HealthSummary { unchecked, weak, ..clean };
+            health_headline(&summary, asked).join("\n")
+        };
+        assert!(said(0, 0, true).contains("Everything looks good"));
+        assert!(said(3, 0, false).contains("Everything looks good"));
+
+        let offline = said(3, 0, true);
+        assert!(offline.contains("Couldn't get an answer") && !offline.contains("looks good"));
+        let partly = said(1, 0, true);
+        assert!(partly.contains("(1 login couldn't") && !partly.contains("looks good"));
+        assert!(said(3, 2, true).contains("2 weak"));
     }
 }
