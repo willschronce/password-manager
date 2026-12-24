@@ -1,56 +1,65 @@
 # pm browser extension
 
-A Manifest V3 extension for Chrome, Edge and Firefox that fills logins from your
-self-hosted `pm` vault. Your vault stays on your own computer: the extension
-talks to the app through a connector that listens only on `127.0.0.1`, needs a
-token the app generates, and only returns a login for an exact host match,
-filled on a click.
+Fills logins from pm into websites in Chrome, Edge and Firefox (128 or newer). It
+talks to the app through a connector that accepts connections from your own computer
+only, so your password file stays there.
 
-## Install (one time)
+## Install
 
-The extension is built into the desktop app, so there's nothing to download
-separately. In pm, open **Browser extension** and click **Save for Chrome
-or Edge** or **Save for Firefox**; the app writes the folder next to
-`pm.exe` and tells you the path. (This `extension/` folder is the same
-source, if you're working from the repository.)
+The extension is built into the desktop app. This folder is its source.
 
-**Chrome or Edge:**
-
-1. Open `chrome://extensions` (Edge: `edge://extensions`), turn on **Developer
-   mode**, and click **Load unpacked**.
-2. Pick the `pm-extension-chrome` folder the app saved (or this `extension/`
-   folder if you have the source).
-
-**Firefox:**
-
-1. Open `about:debugging`, click **This Firefox**, then **Load Temporary
-   Add-on**.
-2. Pick the `manifest.json` inside the `pm-extension-firefox` folder the app
-   saved. (Firefox clears a temporary add-on when it closes, so you load it
-   again next time. A signed, permanent build is a later step.)
-
-**Then, in both:**
-
-3. In the app, open **Browser extension** in pm and click **Turn on**, then
-   **Copy token**. (Or run `pm-cli connect` from a terminal.)
-4. Click the **pm** icon in the browser, then **Settings**, paste the token,
+1. In pm, click **Browser extension**, then **Save for Chrome or Edge** or **Save for
+   Firefox**. pm shows where it saved the files, in `%APPDATA%\pm` on Windows.
+2. Load the folder:
+   - **Chrome or Edge:** open `chrome://extensions` or `edge://extensions`, turn on
+     **Developer mode**, click **Load unpacked** and pick `pm-extension-chrome`. You can
+     also pick this `extension/` folder.
+   - **Firefox:** open `about:debugging`, click **This Firefox**, then **Load Temporary
+     Add-on**, and pick `manifest.json` inside `pm-extension-firefox`. Firefox removes it
+     when it closes, so you load it again next time.
+3. In pm, click **Turn on**, then **Copy token**. From a terminal, `pm-cli connect` does
+   the same and prints the token.
+4. Click the **pm** icon in the browser, then **Settings**. Paste the token, click
    **Save**, then **Test connection**.
 
-Full, step-by-step instructions are in the project's
-[main README](../README.md#browser-extension-optional).
+After you update pm, save the files again and reload the extension. The two are made
+to match, and the popup tells you if they don't.
 
-## What's here
+The [main README](../README.md#browser-extension) covers everyday use.
+
+## How it works
+
+- **Which logins it shows.** Only ones saved for the site you're on: the same host, port
+  and `https`. A `www.` in front makes no difference. A login saved for `https` is never
+  offered on an `http` page.
+- **What it gets.** The popup lists names and usernames. It gets a password only when
+  you click **Fill**, and only that one.
+- **The token.** pm makes it from your unlocked password file and doesn't save it. The
+  extension keeps the one you paste in the browser's own storage, unencrypted. It
+  changes when you click **Reset token** or change your master password.
+- **Checking the app.** Before it sends the token, the extension makes the app prove that
+  it already knows it. Another program that listens on the same port gets nothing.
+- **Filling.** Hidden boxes are skipped. If there are several password boxes, click the
+  one you want first. An `https` page whose form sends to plain `http` is refused, and a
+  form that sends to another site asks you first.
+
+## Permissions
+
+- `storage`, to remember the token.
+- `activeTab` and `scripting`, to see the address of the current tab when you click the
+  icon and to fill it when you click **Fill**. It can't read other tabs.
+- `http://127.0.0.1:8765/`, the connector.
+
+## Files
 
 | File | What it does |
 |---|---|
-| `manifest.json` | Extension manifest for Chrome and Edge (Manifest V3) |
-| `manifest.firefox.json` | Same manifest with the add-on id Firefox needs; **Save for Firefox** writes it out as `manifest.json` |
-| `popup.html` / `popup.js` | The toolbar popup: lists matching logins and fills one on click |
-| `options.html` / `options.js` | Settings: the connector's address and token |
-| `connector.js` | Shared code that calls the local connector |
-| `icons/` | Toolbar icons (the pm logo) |
+| `manifest.json` | Manifest for Chrome and Edge (Manifest V3) |
+| `manifest.firefox.json` | The same with the add-on id Firefox needs. **Save for Firefox** writes it as `manifest.json` |
+| `popup.html`, `popup.js` | The popup that lists logins and fills one |
+| `options.html`, `options.js` | The settings page, for the token |
+| `connector.js` | Talks to the connector |
+| `icons/` | The pm logo |
 
-The extension asks for the narrowest permissions it can: `storage` (to remember
-the address and token), `activeTab` + `scripting` (to fill the current tab only
-when you click), and access to `http://127.0.0.1:8765/` (the local connector).
-It has no access to the pages you visit until you click **Fill**.
+`node --test tests/extension/extension.test.mjs`, run from the project folder, tests
+these scripts against a stand-in browser.

@@ -9,37 +9,142 @@ fixes bump the last.
 
 ## [Unreleased]
 
+### After you update
+
+- Update every device that syncs, and `pm-server`. A device still on 0.10.0 can
+  drop another device's logins after a server was reset.
+- If you ever changed your master password because someone knew it, change it once
+  more. Until now the old password could still be used to open newer copies of the
+  file. Then change the site passwords that person could have seen.
+- For the browser extension, click **Browser extension** and save the files again.
+  They now go to `%APPDATA%\pm`, so remove the extension you loaded from the folder
+  next to `pm.exe` and load the new one. Then paste the new token.
+- A `pm-server` that other devices can reach now needs an access token. Set
+  `PM_SERVER_TOKEN` before you start it, and enter the same token in **Sync**.
+
 ### Added
-- Import logins from another password manager. `pm-cli import FILE` and a new
-  **Import** button in the desktop app read the CSV export from Chrome or Edge,
-  Firefox or Bitwarden, picking the format from the header row. Before anything
-  is saved it asks, for example, "Import 42 logins, skip 3 duplicates?". Exact
-  duplicates (same site, username and password) are skipped, and a login that
-  shares a name with a different one is renamed rather than replacing it. The
-  export holds your passwords unencrypted, so after an import the app tells you
-  to delete it. The file is only read: nothing from it is copied or logged.
-- Automatic backups. Before every save, the password file is copied to
-  `%APPDATA%\pm\backups\`. The newest 10 copies are kept, plus the newest one
-  of each day for 30 days.
-- Each password file keeps its backups in its own folder, and only ever prunes
-  there. Starting a new file at the same path leaves the old file's backups
-  alone, and a moved file still finds its backups.
-- **Restore from backup** in the desktop app and `pm-cli restore` in the
-  terminal. Your current file is backed up before anything is restored.
-- If your password file is missing but backups exist, the app warns you and
-  offers to restore one instead of creating a new, empty file.
+
+- Backups. Before every change, the password file is copied to
+  `%APPDATA%\pm\backups`. **Restore from backup** or `pm-cli restore` brings a copy
+  back. If the password file is missing, the app offers its backups first.
+- Import from Chrome, Edge, Firefox and Bitwarden, and from the CSV files of LastPass,
+  1Password, KeePassXC and Dashlane, with the **Import** button or `pm-cli import FILE`. It lists what it can't import before
+  it asks. A duplicate only adds what the saved login lacks, such as a two-factor key.
+- **Change master password** in the app. The app and `pm-cli passwd` offer to delete
+  the backups that the old password still opens.
+- An access token box in the **Sync** window.
+- **Reset token** for the browser extension, and `pm-cli connect --reset-token`.
+- Two-factor links that use SHA-256, SHA-512, 7 or 8 digits, or another period.
+- `pm.exe` and the command line tools carry a build attestation, so you can check
+  that this repository's workflow built them. The README shows how.
 
 ### Changed
-- The password file now lives at `%APPDATA%\pm\my-passwords.pmv` by default. A
-  file next to the program is moved there on first run, and you are told where it
-  went.
-- `pm-cli` no longer looks for `my-passwords.pmv` in the current folder. Use
-  `--file my-passwords.pmv` if yours is there.
+
+- The password file now lives in `%APPDATA%\pm`. A file next to `pm.exe` is moved
+  there the first time you start the app. Files in other old places are left alone,
+  and the app offers to open them.
+- `pm-cli` no longer looks in the current folder. Use `--file my-passwords.pmv` for a
+  file there.
+- `pm-cli add` no longer replaces a login with the same name. Add `--replace`, which
+  keeps what you don't give. Before, the login lost its two-factor key and notes.
+- `pm-cli sync` exits with 3, not 0, when you have to choose which copy to keep.
+- Sync doesn't follow redirects. Enter the final address, such as the `https` one.
+- `pm-server` keeps its data in a new file, `vault.store`. Version 0.10.0 can't read
+  it, so going back means uploading again.
+- The extension's server address setting is gone. The app only ever used one address.
+- "Updated" on a login is now "Password saved".
+- On Windows the app opens as the small window by the clock. **Open full app** shows
+  the rest.
+- Version 0.10.0 can still open the file. If you go back to it, start it with
+  `--file %APPDATA%\pm\my-passwords.pmv` (`pm-cli`), or copy the file next to `pm.exe`.
 
 ### Fixed
-- The browser extension's messages no longer tell you to run `pm connect`,
-  which is now the desktop app. They point to **Browser extension** then
-  **Turn on** in pm, with `pm-cli connect` as the terminal option.
+
+- pm and `pm-cli` no longer overwrite each other's changes to the same file.
+- Sync no longer drops a login when the server was reset or replaced, or when you
+  save something during a sync. It asks before an older copy replaces a newer one.
+- An upload or download that is cut off is refused, and sync gives up after 60
+  seconds instead of waiting forever.
+- A password file made with 0.1.0 opens again after a later version saved it.
+- Two-factor links with settings pm doesn't support are refused. Before, they gave
+  wrong codes.
+- Editing a login's notes or two-factor key no longer makes its password look new.
+- A login you're still typing isn't dropped when you click on another one, and stays
+  open if saving fails.
+- Closing the window or a sync that just finished no longer drops a login you're
+  typing without a word.
+- Sync refuses to upload a damaged password file over the server's good copy, and asks
+  before a newly made file replaces the one on the server.
+- Long addresses and notes no longer push the buttons out of the window.
+- If the clipboard can't be cleared, pm tries again and tells you if that fails too.
+- `pm-cli open` and `pm-cli connect` pick up changes made by the app, and lock when
+  the master password changes.
+- On Linux and macOS, time asleep counts toward the automatic lock.
+- The Windows programs no longer need the Visual C++ runtime.
+- The browser extension's messages name the right buttons and commands.
+
+### Security
+
+These problems are in 0.10.0 and older. Each line says what could happen and which
+version it started in.
+
+Vault and app:
+
+- After pm locked itself, Ctrl+Z in the password box could bring back the master
+  password you had typed. Someone at your computer could then unlock your logins.
+  Since 0.1.0.
+- Changing the master password kept the same key inside the file. Someone with the
+  old password and an old copy of the file could open any later copy they got.
+  Since 0.1.0.
+- Closing the window while pm was unlocking didn't stop the unlock, so your logins
+  stayed open behind the tray icon until the five idle minutes were over. A master
+  password you had typed but not entered also stayed in the box. Since 0.2.0.
+- pm looked for some Windows system files in its own folder first. A harmful file
+  downloaded next to `pm.exe` could have run with it. Since 0.1.0.
+- Two-factor codes (since 0.4.0), the extension's token (since 0.7.0) and passwords
+  copied with Ctrl+C were never cleared from the clipboard, and could end up in the
+  Windows clipboard history.
+- A breach check that got no answers could still end with "Everything looks good".
+  It also kept your passwords in memory if pm locked while it ran. Since 0.6.0.
+- On Linux and macOS, other users of the computer could read the encrypted file.
+  Since 0.1.0.
+- A login name or a sync server's error message could send control codes to your
+  terminal and change what it showed. Since 0.1.0.
+
+Browser extension:
+
+- A login saved for an `https` site was also offered on that site's unencrypted
+  `http` page and on other ports. Someone on your network could fake such a page and
+  get the password if you clicked **Fill**. Since 0.7.0.
+- Some addresses, such as one with a second address inside it, were offered on the
+  wrong site. Since 0.7.0.
+- The extension's token was stored as plain text next to the password file, and pm
+  accepted one that another program had put there. That program could then ask for
+  any login while the connector was on. Since 0.7.0.
+- The extension sent its token to any program that answered in pm's place. The app
+  now proves first that it knows the token. Since 0.7.0.
+- Opening the popup fetched the passwords of every login for the site. Now it gets
+  one password, when you click **Fill**. Since 0.7.0.
+- **Fill** could use an invisible password box, or a form that sent the password to
+  another site. Hidden boxes are now skipped, and it asks about other sites. Since
+  0.7.0.
+- A web page could keep `pm-cli connect` from locking itself. It got no logins, but
+  they stayed available for longer. Since 0.7.0.
+
+Sync:
+
+- Sync didn't check what the server sent before replacing your password file, and
+  kept no copy. A hostile or broken server could destroy it on every device. Since
+  0.5.0.
+- A server could send an older copy of your file, which undid later changes and
+  brought back an old master password. pm now asks if it has had that copy before.
+  Since 0.5.0.
+- `pm-server` started without a token on a network address. Anyone on the network
+  could download the encrypted file or replace it. Since 0.5.0.
+- `pm-server` without a token didn't turn away requests from web pages, so a page
+  open in your browser might have been able to reach it. Since 0.5.0.
+- One bad request, sent without the token, could stop `pm-server` (since 0.5.0) or
+  the app while its connector was on (since 0.8.0). It gave no access to logins.
 
 ## [0.10.0] - 2026-12-16
 
@@ -291,6 +396,15 @@ fixes bump the last.
 - A password generator, clipboard copy that clears itself after 20 seconds, and
   automatic locking after five idle minutes.
 
+[Unreleased]: https://github.com/willschronce/password-manager/compare/v0.10.0...main
+[0.10.0]: https://github.com/willschronce/password-manager/releases/tag/v0.10.0
+[0.9.0]: https://github.com/willschronce/password-manager/releases/tag/v0.9.0
+[0.8.5]: https://github.com/willschronce/password-manager/releases/tag/v0.8.5
+[0.8.4]: https://github.com/willschronce/password-manager/releases/tag/v0.8.4
+[0.8.3]: https://github.com/willschronce/password-manager/releases/tag/v0.8.3
+[0.8.2]: https://github.com/willschronce/password-manager/releases/tag/v0.8.2
+[0.8.1]: https://github.com/willschronce/password-manager/releases/tag/v0.8.1
+[0.8.0]: https://github.com/willschronce/password-manager/releases/tag/v0.8.0
 [0.7.2]: https://github.com/willschronce/password-manager/releases/tag/v0.7.2
 [0.7.1]: https://github.com/willschronce/password-manager/releases/tag/v0.7.1
 [0.7.0]: https://github.com/willschronce/password-manager/releases/tag/v0.7.0

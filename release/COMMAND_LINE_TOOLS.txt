@@ -1,21 +1,24 @@
 pm command line tools
 =====================
 
-These are optional. The desktop app (pm.exe) does everything most people
-need, including the browser extension. You only need these if you want to
-work from a terminal.
+These are optional. The desktop app, pm.exe, is all most people need.
 
 pm-cli.exe
-  The command line version of the password manager. Run "pm-cli --help"
-  to see what it can do: add, get, list, generate, health, sync and more.
+  pm in a terminal. It uses the same password file as the app.
+  To see every command, open PowerShell in this folder and run:
+
+    .\pm-cli --help
 
 pm-server.exe
-  The optional sync server. Run it on one computer you control to sync
-  your vault to your other devices over your own network. See the Sync
-  section of the README for setup.
+  The sync server. Run it on one of your own computers to sync your password
+  file between your devices. It stores only the encrypted file. Other devices
+  can reach it only if you set an access token. The Sync section of the README
+  has the steps:
 
-Both use the same vault file as the desktop app. Nothing here phones
-home; your data stays on your own computers.
+    https://github.com/willschronce/password-manager#sync
 
-Prefer to build from source? The full instructions are in the project
-README under "Building from source".
+When do they use the network?
+  "pm-cli sync" talks to the server you set. "pm-cli health --check-breaches"
+  sends the first five characters of each password's SHA-1 hash to Have I Been
+  Pwned. "pm-cli connect" and pm-server wait for connections: connect from this
+  computer only, pm-server from the address you give it.
