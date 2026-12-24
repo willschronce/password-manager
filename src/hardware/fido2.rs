@@ -1,4 +1,3 @@
-
 use ctap_hid_fido2::fidokey::get_assertion::get_assertion_params::{
     Extension as GetExtension, GetAssertionArgsBuilder,
 };
@@ -25,7 +24,7 @@ impl Fido2Key {
 }
 
 fn open_device() -> Result<FidoKeyHid, VaultError> {
-    let cfg = LibCfg::init();
+    let cfg = LibCfg::init().with_keep_alive_msg_to_stderr(true);
     FidoKeyHidFactory::create(&cfg).map_err(|e| {
         VaultError::HardwareKey(format!(
             "couldn't reach a FIDO2 security key ({e}). Make sure exactly one is plugged in. \
@@ -47,7 +46,7 @@ impl HardwareKey for Fido2Key {
             .extensions(&[MakeExtension::HmacSecret(Some(true))])
             .build();
 
-        println!("Touch your security key if it's blinking...");
+        eprintln!("Touch your security key if it's blinking...");
         let attestation = device.make_credential_with_args(&args).map_err(|e| {
             VaultError::HardwareKey(format!(
                 "the security key couldn't set up a credential ({e}). It must support FIDO2 \
@@ -83,7 +82,7 @@ impl HardwareKey for Fido2Key {
             .extensions(&[GetExtension::HmacSecret(Some(salt))])
             .build();
 
-        println!("Touch your security key if it's blinking...");
+        eprintln!("Touch your security key if it's blinking...");
         let assertions = device.get_assertion_with_args(&args).map_err(|e| {
             VaultError::HardwareKey(format!(
                 "the security key couldn't answer ({e}). Make sure it's the same key the \
@@ -101,8 +100,8 @@ impl HardwareKey for Fido2Key {
             })
             .ok_or_else(|| {
                 VaultError::HardwareKey(
-                    "the security key didn't return an hmac-secret answer. The vault may have \
-                     been made with a different key."
+                    "the security key didn't return an hmac-secret answer. It must support that \
+                     feature, and be the key the vault was created with."
                         .into(),
                 )
             })?;

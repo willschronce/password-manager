@@ -1,4 +1,3 @@
-
 use std::thread;
 use std::time::Duration;
 
@@ -221,6 +220,51 @@ fn changing_the_master_password_keeps_the_entries() {
     // ...the new one does, and the entry is still there.
     let opened = Vault::unlock(&file, "a brand new master password").unwrap();
     assert_eq!(opened.entries()[0].password, "hunter2-but-longer");
+}
+
+#[test]
+fn an_old_copy_no_longer_reads_what_is_saved_after_a_password_change() {
+    let mut vault = vault_with_one_entry();
+    let old_copy = Vault::unlock(&vault.to_bytes().unwrap(), MASTER).unwrap();
+
+    vault.change_master_password("a brand new master password", None).unwrap();
+    vault.add_entry(Entry::new("Bank", "alex", "added later"));
+    let file = vault.to_bytes().unwrap();
+
+    assert_eq!(old_copy.count_entries_in(&file), None, "the old vault key still works");
+    assert_eq!(vault.count_entries_in(&file), Some(2));
+}
+
+#[test]
+fn a_password_change_that_fails_leaves_the_old_password_working() {
+    struct Unplugged;
+    impl HardwareKey for Unplugged {
+        fn method(&self) -> HardwareMethod {
+            HardwareMethod::Fido2
+        }
+        fn respond(&self, _: &[u8], _: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+            Err(VaultError::HardwareKey("unplugged".into()))
+        }
+    }
+
+    let key = FakeKey::fido2(42);
+    let mut vault =
+        Vault::create_with_key(MASTER, KdfParams::fast_for_tests(), Some(&key)).unwrap();
+    vault.add_entry(Entry::new("Email", "alex", "hunter2-but-longer"));
+    let before = vault.to_bytes().unwrap();
+
+    let new_master = "a brand new master password";
+    assert!(vault.change_master_password(new_master, None).is_err());
+    assert!(vault.change_master_password(new_master, Some(&Unplugged)).is_err());
+
+    assert_eq!(vault.count_entries_in(&before), Some(1));
+    let after = vault.to_bytes().unwrap();
+    assert!(Vault::unlock_with_key(&after, MASTER, Some(&key)).is_ok());
+
+    vault.change_master_password(new_master, Some(&key)).unwrap();
+    assert_eq!(vault.count_entries_in(&before), None);
+    let after = vault.to_bytes().unwrap();
+    assert!(Vault::unlock_with_key(&after, new_master, Some(&key)).is_ok());
 }
 
 // ----- Finding, replacing and removing entries -----

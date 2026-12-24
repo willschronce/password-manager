@@ -1,4 +1,3 @@
-
 use std::fmt;
 
 #[derive(Debug)]
@@ -16,6 +15,10 @@ pub enum VaultError {
     HardwareKeyRequired,
 
     HardwareKey(String),
+
+    ChangedOnDisk,
+
+    Refused(String),
 
     Io(std::io::Error),
 
@@ -36,6 +39,10 @@ impl fmt::Display for VaultError {
                 write!(f, "this vault needs its hardware key as well as the master password")
             }
             VaultError::HardwareKey(why) => write!(f, "hardware key problem: {why}"),
+            VaultError::ChangedOnDisk => {
+                write!(f, "the password file was changed by another program")
+            }
+            VaultError::Refused(why) => write!(f, "{why}"),
             VaultError::Io(e) => write!(f, "could not read or write the file: {e}"),
             VaultError::Internal(what) => write!(f, "internal error: {what}"),
         }

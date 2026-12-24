@@ -1,10 +1,9 @@
-
 use crate::error::VaultError;
 
 pub const MAGIC: &[u8; 4] = b"PWVT";
 
 pub const FORMAT_VERSION: u16 = 3;
-const VERSION_2: u16 = 2;
+pub const VERSION_2: u16 = 2;
 
 pub const FLAG_HARDWARE_KEY: u16 = 0b0000_0000_0000_0001;
 
@@ -25,7 +24,7 @@ pub const WRAPPED_KEY_LEN: usize = KEY_LEN + TAG_LEN; // 48
 const KDF_LEN: usize = 12;
 
 // Where each field starts. Each one begins where the previous one ends.
-const VERSION_AT: usize = 4;
+pub const VERSION_AT: usize = 4;
 const FLAGS_AT: usize = VERSION_AT + 2; // 6
 const KDF_AT: usize = FLAGS_AT + 2; // 8
 const SALT_AT: usize = KDF_AT + KDF_LEN; // 20

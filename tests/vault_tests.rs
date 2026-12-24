@@ -60,6 +60,7 @@ fn create_writes_a_vault_file_with_no_plain_secrets() {
 
     // Clean up after ourselves.
     std::fs::remove_file(&path).ok();
+    std::fs::remove_file(path.with_extension("vault.lock")).ok();
 }
 
 #[test]

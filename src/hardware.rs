@@ -1,4 +1,3 @@
-
 use zeroize::Zeroizing;
 
 use crate::error::VaultError;
@@ -105,7 +104,7 @@ mod challenge_response_key {
                 .set_mode(Mode::Sha1)
                 .set_slot(Slot::Slot2);
 
-            println!("Touch your YubiKey if it's blinking...");
+            eprintln!("Touch your YubiKey if it's blinking...");
             let hmac = cr.challenge_response_hmac(challenge, config).map_err(|e| {
                 VaultError::HardwareKey(format!("the YubiKey didn't answer: {e:?}"))
             })?;
