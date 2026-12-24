@@ -1,4 +1,3 @@
-
 const GREEN: [u8; 3] = [0x16, 0xA3, 0x4A];
 const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
 const CIRCLE_RADIUS: f32 = 0.46;
@@ -123,8 +122,11 @@ mod tests {
     fn there_are_white_letter_pixels() {
         let size = 128;
         let pixels = rgba(size);
-        let white =
-            pixels.chunks_exact(4).any(|p| p[0] > 240 && p[1] > 240 && p[2] > 240 && p[3] == 255);
+        let white = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] > 240 && p[1] > 240 && p[2] > 240 && p[3] == 255);
         assert!(white, "the white 'pm' should be drawn");
     }
 }

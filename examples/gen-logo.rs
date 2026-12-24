@@ -1,4 +1,3 @@
-
 fn main() {
     let size = 256;
     let rgba = password_manager::logo::rgba(size);
