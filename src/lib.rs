@@ -6,9 +6,11 @@ mod format;
 mod generator;
 mod hardware;
 pub mod health;
+mod http;
 pub mod import;
 pub mod location;
 pub mod logo;
+pub mod printable;
 mod session;
 pub mod sync;
 pub mod totp;
@@ -22,4 +24,4 @@ pub use hardware::{
     default_hardware_method,
 };
 pub use session::{DEFAULT_IDLE_TIMEOUT, Session};
-pub use vault::{Entry, Vault};
+pub use vault::{Entry, Updated, Vault};

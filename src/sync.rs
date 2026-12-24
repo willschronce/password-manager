@@ -1,14 +1,26 @@
-use crate::{backup, location};
+use crate::{Vault, backup, http, location};
 use std::fs;
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const VERSION_HEADER: &str = "X-Vault-Version";
 pub const BASE_VERSION_HEADER: &str = "X-Vault-Base-Version";
+
+const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
+const KEEP_FINGERPRINTS: usize = 100;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+const SERVER_LIMITS: http::Limits = http::Limits {
+    connections: 64,
+    head: Duration::from_secs(10),
+    transfer: Duration::from_secs(60),
+};
 
 // Errors
 
@@ -57,9 +69,43 @@ pub struct SyncState {
     pub last_synced_version: u64,
     #[serde(default)]
     pub last_synced_fingerprint: String,
+    // The address the two values above belong to. `url` may already be a new one.
+    #[serde(default)]
+    pub synced_url: String,
+    // Fingerprints of server copies this device has already moved past.
+    #[serde(default)]
+    pub earlier_fingerprints: Vec<String>,
 }
 
 impl SyncState {
+    fn synced_before(&self) -> bool {
+        self.last_synced_version > 0 || !self.last_synced_fingerprint.is_empty()
+    }
+
+    // Version numbers from two servers can't be compared.
+    fn version_known(&self) -> bool {
+        self.synced_before() && self.synced_url == self.url
+    }
+
+    fn agreed(&mut self, version: u64, fingerprint: String) {
+        if self.last_synced_fingerprint != fingerprint {
+            self.moved_past(self.last_synced_fingerprint.clone());
+        }
+        self.earlier_fingerprints.retain(|earlier| *earlier != fingerprint);
+        self.last_synced_version = version;
+        self.last_synced_fingerprint = fingerprint;
+        self.synced_url = self.url.clone();
+    }
+
+    fn moved_past(&mut self, fingerprint: String) {
+        if fingerprint.is_empty() || self.earlier_fingerprints.contains(&fingerprint) {
+            return;
+        }
+        self.earlier_fingerprints.push(fingerprint);
+        let extra = self.earlier_fingerprints.len().saturating_sub(KEEP_FINGERPRINTS);
+        self.earlier_fingerprints.drain(..extra);
+    }
+
     pub fn sidecar_path(vault_path: &Path) -> PathBuf {
         let mut name = vault_path.as_os_str().to_os_string();
         name.push(".sync.json");
@@ -70,8 +116,12 @@ impl SyncState {
         let path = Self::sidecar_path(vault_path);
         match fs::read(&path) {
             Ok(bytes) => {
-                let state = serde_json::from_slice(&bytes)
+                let mut state: SyncState = serde_json::from_slice(&bytes)
                     .map_err(|e| SyncError::Io(format!("the sync notes are unreadable: {e}")))?;
+                // Notes from v0.10.0 and older.
+                if state.synced_url.is_empty() && state.synced_before() {
+                    state.synced_url = state.url.clone();
+                }
                 Ok(Some(state))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -83,7 +133,7 @@ impl SyncState {
         let path = Self::sidecar_path(vault_path);
         let text = serde_json::to_vec_pretty(self)
             .map_err(|e| SyncError::Io(format!("couldn't write the sync notes: {e}")))?;
-        fs::write(&path, text).map_err(|e| SyncError::Io(e.to_string()))
+        location::write_private(&path, &text).map_err(|e| SyncError::Io(e.to_string()))
     }
 }
 
@@ -92,28 +142,43 @@ impl SyncState {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     UpToDate,
-    Pull { server_version: u64 },
+    Pull,
     Push,
-    Conflict { server_version: u64 },
+    Conflict,
+    ServerChanged,
+    ServerEmpty,
+    OlderCopy,
 }
 
-pub fn decide(
-    local_changed: bool,
-    last_synced_version: u64,
-    server_version: Option<u64>,
-) -> Decision {
-    match server_version {
-        // The server has nothing: our copy is the only one, so push it up.
-        None => Decision::Push,
-        Some(server_version) => {
-            let server_moved = server_version > last_synced_version;
-            match (local_changed, server_moved) {
-                (false, false) => Decision::UpToDate,
-                (false, true) => Decision::Pull { server_version },
-                (true, false) => Decision::Push,
-                (true, true) => Decision::Conflict { server_version },
-            }
+// Compares contents, not version numbers: a server that was reset, restored or
+// swapped for another one starts counting again. `local` and `server` are
+// fingerprints, `None` where there is no vault.
+pub fn decide(state: &SyncState, local: Option<&str>, server: Option<(&str, u64)>) -> Decision {
+    let older = server.is_some_and(|(s, _)| state.earlier_fingerprints.iter().any(|e| e == s));
+    if older && server.map(|(s, _)| s) != local {
+        return Decision::OlderCopy;
+    }
+    let Some(local) = local else {
+        return Decision::Pull;
+    };
+    let Some((server, server_version)) = server else {
+        return match state.version_known() {
+            true => Decision::ServerEmpty,
+            false => Decision::Push,
+        };
+    };
+    if local == server {
+        return Decision::UpToDate;
+    }
+    let local_changed = local != state.last_synced_fingerprint;
+    let server_changed = server != state.last_synced_fingerprint;
+    match (local_changed, server_changed) {
+        (true, true) => Decision::Conflict,
+        (true, false) => Decision::Push,
+        (false, _) if state.version_known() && server_version > state.last_synced_version => {
+            Decision::Pull
         }
+        (false, _) => Decision::ServerChanged,
     }
 }
 
@@ -125,13 +190,25 @@ pub trait VaultStore {
 }
 
 pub struct HttpStore {
+    agent: ureq::Agent,
     base_url: String,
     token: Option<String>,
 }
 
 impl HttpStore {
     pub fn new(url: &str, token: Option<String>) -> HttpStore {
-        HttpStore { base_url: url.trim_end_matches('/').to_string(), token }
+        HttpStore::with_timeout(url, token, SYNC_TIMEOUT)
+    }
+
+    fn with_timeout(url: &str, token: Option<String>, timeout: Duration) -> HttpStore {
+        // pm-server never redirects. ureq turns a redirected upload into a
+        // download, which would then look like an upload that worked.
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout(timeout)
+            .build();
+        HttpStore { agent, base_url: url.trim_end_matches('/').to_string(), token }
     }
 
     fn vault_url(&self) -> String {
@@ -139,11 +216,23 @@ impl HttpStore {
     }
 
     fn auth(&self, req: ureq::Request) -> ureq::Request {
+        // Asks pm-server 0.10.0 for a length where it would send chunks.
+        let req = req.set("TE", "identity");
         match &self.token {
             Some(t) => req.set("Authorization", &format!("Bearer {t}")),
             None => req,
         }
     }
+}
+
+// A token typed into the app wins over the one in the environment.
+pub fn client_token(typed: &str) -> Option<String> {
+    let from_env = std::env::var("PM_SYNC_TOKEN").ok();
+    [Some(typed.to_string()), from_env]
+        .into_iter()
+        .flatten()
+        .map(|token| token.trim().to_string())
+        .find(|token| !token.is_empty())
 }
 
 fn parse_version(header: Option<&str>) -> Result<u64, SyncError> {
@@ -153,44 +242,87 @@ fn parse_version(header: Option<&str>) -> Result<u64, SyncError> {
         .map_err(|_| SyncError::Protocol(format!("{VERSION_HEADER} wasn't a number")))
 }
 
+// These texts end up on a terminal, where control characters can do more than
+// show, and part of them may come from the server.
+fn network(error: impl std::fmt::Display) -> SyncError {
+    let shown = |c: char| match c {
+        '\u{061c}' | '\u{200e}' | '\u{200f}' => '?',
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '?',
+        c if c.is_control() => '?',
+        c => c,
+    };
+    SyncError::Network(error.to_string().chars().take(300).map(shown).collect())
+}
+
+fn refused(code: u16) -> SyncError {
+    SyncError::Server(match code {
+        401 => "401, it needs an access token and got none or a different one".into(),
+        403 => "403, without an access token it only answers to its IP address or localhost".into(),
+        413 => "413, your password file is too large for it".into(),
+        300..=399 => {
+            format!("{code}, this address redirects to another one, so enter that one instead")
+        }
+        _ => format!("status {code}"),
+    })
+}
+
+fn read_vault(resp: ureq::Response) -> Result<Vec<u8>, SyncError> {
+    // Without a length, a download that was cut off looks like a whole one.
+    let declared = resp
+        .header("Content-Length")
+        .and_then(|h| h.trim().parse::<usize>().ok())
+        .ok_or_else(|| SyncError::Protocol("it didn't say how long the vault is".into()))?;
+    let mut blob = Vec::new();
+    resp.into_reader().take(MAX_VAULT_BYTES as u64 + 1).read_to_end(&mut blob).map_err(network)?;
+    if blob.len() > MAX_VAULT_BYTES {
+        return Err(SyncError::Server("its copy is too large to be a vault".into()));
+    }
+    if declared != blob.len() {
+        return Err(SyncError::Network("the download was cut off".into()));
+    }
+    Ok(blob)
+}
+
 impl VaultStore for HttpStore {
     fn get(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError> {
-        match self.auth(ureq::get(&self.vault_url())).call() {
-            Ok(resp) => {
+        match self.auth(self.agent.get(&self.vault_url())).call() {
+            Ok(resp) if resp.status() == 200 => {
                 let version = parse_version(resp.header(VERSION_HEADER))?;
-                let mut blob = Vec::new();
-                resp.into_reader()
-                    .read_to_end(&mut blob)
-                    .map_err(|e| SyncError::Network(e.to_string()))?;
-                Ok(Some((blob, version)))
+                Ok(Some((read_vault(resp)?, version)))
             }
             Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(ureq::Error::Status(code, resp)) => {
-                Err(SyncError::Server(format!("{code} {}", resp.status_text())))
-            }
-            Err(ureq::Error::Transport(t)) => Err(SyncError::Network(t.to_string())),
+            Ok(resp) | Err(ureq::Error::Status(_, resp)) => Err(refused(resp.status())),
+            Err(ureq::Error::Transport(t)) => Err(network(t)),
         }
     }
 
     fn put(&self, base_version: u64, blob: &[u8]) -> Result<u64, SyncError> {
         let req = self
-            .auth(ureq::put(&self.vault_url()))
+            .auth(self.agent.put(&self.vault_url()))
             .set(BASE_VERSION_HEADER, &base_version.to_string());
         match req.send_bytes(blob) {
-            Ok(resp) => parse_version(resp.header(VERSION_HEADER)),
+            Ok(resp) if resp.status() == 200 => parse_version(resp.header(VERSION_HEADER)),
             Err(ureq::Error::Status(409, resp)) => {
                 let server_version = parse_version(resp.header(VERSION_HEADER)).unwrap_or(0);
                 Err(SyncError::Conflict { server_version })
             }
-            Err(ureq::Error::Status(code, resp)) => {
-                Err(SyncError::Server(format!("{code} {}", resp.status_text())))
-            }
-            Err(ureq::Error::Transport(t)) => Err(SyncError::Network(t.to_string())),
+            Ok(resp) | Err(ureq::Error::Status(_, resp)) => Err(refused(resp.status())),
+            Err(ureq::Error::Transport(t)) => Err(network(t)),
         }
     }
 }
 
-// The server's side: storing the blob and its version on disk
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, SyncError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(SyncError::Io(e.to_string())),
+    }
+}
+
+// The server's side: one file holding a line with the version, then the vault
+
+const STORE_TAG: &str = "pm-sync-1 ";
 
 pub struct ServerStorage {
     dir: PathBuf,
@@ -201,55 +333,75 @@ impl ServerStorage {
         ServerStorage { dir: dir.into() }
     }
 
-    fn blob_path(&self) -> PathBuf {
+    fn store_path(&self) -> PathBuf {
+        self.dir.join("vault.store")
+    }
+
+    // Up to v0.10.0 the vault and its version were two files.
+    fn old_blob_path(&self) -> PathBuf {
         self.dir.join("vault.blob")
     }
 
-    fn version_path(&self) -> PathBuf {
+    fn old_version_path(&self) -> PathBuf {
         self.dir.join("vault.version")
     }
 
     pub fn read(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError> {
-        let blob = match fs::read(self.blob_path()) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(SyncError::Io(e.to_string())),
+        let Some(bytes) = read_if_present(&self.store_path())? else {
+            return self.read_old_pair();
         };
-        let version = self.current_version()?;
+        let damaged = || SyncError::Protocol("the stored vault is damaged".into());
+        let line_end = bytes.iter().position(|b| *b == b'\n').ok_or_else(damaged)?;
+        let version = std::str::from_utf8(&bytes[..line_end])
+            .ok()
+            .and_then(|line| line.strip_prefix(STORE_TAG)?.parse().ok())
+            .ok_or_else(damaged)?;
+        Ok(Some((bytes[line_end + 1..].to_vec(), version)))
+    }
+
+    fn read_old_pair(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError> {
+        // Without the vault a leftover version means nothing. Counting on from
+        // it would refuse every upload, since clients see an empty server.
+        let Some(blob) = read_if_present(&self.old_blob_path())? else {
+            return Ok(None);
+        };
+        let version = match read_if_present(&self.old_version_path())? {
+            Some(text) => String::from_utf8_lossy(&text)
+                .trim()
+                .parse()
+                .map_err(|_| SyncError::Protocol("stored version is not a number".into()))?,
+            None => 0,
+        };
         Ok(Some((blob, version)))
     }
 
-    fn current_version(&self) -> Result<u64, SyncError> {
-        match fs::read_to_string(self.version_path()) {
-            Ok(text) => text
-                .trim()
-                .parse()
-                .map_err(|_| SyncError::Protocol("stored version is not a number".into())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(e) => Err(SyncError::Io(e.to_string())),
-        }
-    }
-
     pub fn write(&self, base_version: u64, blob: &[u8]) -> Result<u64, SyncError> {
-        fs::create_dir_all(&self.dir).map_err(|e| SyncError::Io(e.to_string()))?;
-        let current = self.current_version()?;
+        // Another pm-server may use the same folder. Windows even lets a second
+        // one have the port, if only one of them listens beyond this computer.
+        let _lock =
+            location::lock_vault(&self.store_path()).map_err(|e| SyncError::Io(e.to_string()))?;
+        let current = self.read()?.map_or(0, |(_, version)| version);
         if base_version != current {
             return Err(SyncError::Conflict { server_version: current });
         }
         let next = current + 1;
-        fs::write(self.blob_path(), blob).map_err(|e| SyncError::Io(e.to_string()))?;
-        fs::write(self.version_path(), next.to_string())
+        let mut bytes = format!("{STORE_TAG}{next}\n").into_bytes();
+        bytes.extend_from_slice(blob);
+        location::write_atomic(&self.store_path(), &bytes)
             .map_err(|e| SyncError::Io(e.to_string()))?;
+        // An older pm-server started here later must not serve the old pair.
+        let _ = fs::remove_file(self.old_blob_path());
+        let _ = fs::remove_file(self.old_version_path());
         Ok(next)
     }
 }
 
-// The request handler, shared by the server binary and the tests
+// The request handler
 
-pub struct ServerResponse {
-    pub status: u16,
-    pub version: Option<u64>,
-    pub body: Vec<u8>,
+struct ServerResponse {
+    status: u16,
+    version: Option<u64>,
+    body: Vec<u8>,
 }
 
 impl ServerResponse {
@@ -258,54 +410,161 @@ impl ServerResponse {
     }
 }
 
-pub fn handle(
-    storage: &ServerStorage,
-    expected_token: Option<&str>,
-    method: &str,
-    path: &str,
-    auth_header: Option<&str>,
-    base_version_header: Option<&str>,
-    body: &[u8],
-) -> ServerResponse {
-    // Check the token first, if one is required.
+#[derive(Default)]
+struct RequestHead {
+    method: String,
+    path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    authorization: Option<String>,
+    base_version: Option<String>,
+    body_length: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wanted {
+    Download,
+    Upload { base_version: u64 },
+}
+
+// Everything that can be refused without reading the body.
+fn check(head: &RequestHead, expected_token: Option<&str>) -> Result<Wanted, ServerResponse> {
+    // Only browsers send Origin, and no web page has business here.
+    if head.origin.is_some() {
+        return Err(ServerResponse::status(403, "web pages can't use this server"));
+    }
+
     if let Some(expected) = expected_token {
-        let ok = auth_header.and_then(|h| h.strip_prefix("Bearer ")).is_some_and(|t| t == expected);
-        if !ok {
-            return ServerResponse::status(401, "unauthorized");
+        let sent = head.authorization.as_deref().and_then(|h| h.strip_prefix("Bearer "));
+        if sent != Some(expected) {
+            return Err(ServerResponse::status(401, "unauthorized"));
         }
+    } else if !head.host.as_deref().is_some_and(is_address_or_localhost) {
+        return Err(ServerResponse::status(
+            403,
+            "without an access token, use this server's IP address or localhost",
+        ));
     }
 
-    if path != "/vault" {
-        return ServerResponse::status(404, "not found");
+    if head.path != "/vault" {
+        return Err(ServerResponse::status(404, "not found"));
     }
 
-    match method {
-        "GET" => match storage.read() {
-            Ok(Some((blob, version))) => {
-                ServerResponse { status: 200, version: Some(version), body: blob }
-            }
-            Ok(None) => ServerResponse::status(404, "no vault stored yet"),
-            Err(e) => ServerResponse::status(500, &e.to_string()),
-        },
+    match head.method.as_str() {
+        "GET" => Ok(Wanted::Download),
         "PUT" => {
-            let base_version = match base_version_header.map(|h| h.trim().parse::<u64>()) {
-                Some(Ok(v)) => v,
-                _ => return ServerResponse::status(400, "missing or bad base-version header"),
-            };
-            match storage.write(base_version, body) {
-                Ok(version) => {
-                    ServerResponse { status: 200, version: Some(version), body: Vec::new() }
+            let base_version =
+                head.base_version.as_deref().and_then(|h| h.trim().parse().ok()).ok_or_else(
+                    || ServerResponse::status(400, "missing or bad base-version header"),
+                )?;
+            match head.body_length {
+                None => Err(ServerResponse::status(411, "the length of the vault is missing")),
+                Some(n) if n > MAX_VAULT_BYTES => {
+                    Err(ServerResponse::status(413, "the vault is too large"))
                 }
-                Err(SyncError::Conflict { server_version }) => ServerResponse {
-                    status: 409,
-                    version: Some(server_version),
-                    body: b"version conflict".to_vec(),
-                },
-                Err(e) => ServerResponse::status(500, &e.to_string()),
+                Some(_) => Ok(Wanted::Upload { base_version }),
             }
         }
-        _ => ServerResponse::status(405, "method not allowed"),
+        _ => Err(ServerResponse::status(405, "method not allowed")),
     }
+}
+
+// A web page can point its own domain name at this server and then count as the
+// same site. It can't do that with a plain address.
+fn is_address_or_localhost(host: &str) -> bool {
+    let host = host.trim();
+    let name = host.split(':').next().unwrap_or_default();
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    name.eq_ignore_ascii_case("localhost")
+        || host.parse::<SocketAddr>().is_ok()
+        || unbracketed.parse::<IpAddr>().is_ok()
+}
+
+fn download(storage: &ServerStorage) -> ServerResponse {
+    match storage.read() {
+        Ok(Some((blob, version))) => {
+            ServerResponse { status: 200, version: Some(version), body: blob }
+        }
+        Ok(None) => ServerResponse::status(404, "no vault stored yet"),
+        Err(e) => ServerResponse::status(500, &e.to_string()),
+    }
+}
+
+fn upload(storage: &ServerStorage, base_version: u64, body: &[u8]) -> ServerResponse {
+    match storage.write(base_version, body) {
+        Ok(version) => ServerResponse { status: 200, version: Some(version), body: Vec::new() },
+        Err(SyncError::Conflict { server_version }) => ServerResponse {
+            status: 409,
+            version: Some(server_version),
+            body: b"version conflict".to_vec(),
+        },
+        Err(e) => ServerResponse::status(500, &e.to_string()),
+    }
+}
+
+pub fn listen(addr: &str, has_token: bool, allow_no_token: bool) -> Result<TcpListener, String> {
+    let addrs: Vec<SocketAddr> = addr.to_socket_addrs().map_err(|e| e.to_string())?.collect();
+    if !has_token && !allow_no_token && !only_this_computer(&addrs) {
+        return Err("other devices could reach this address, and anyone who can would be able to \
+             read or replace the stored vault. Set an access token in PM_SERVER_TOKEN first, or \
+             add --allow-no-token to run without one"
+            .into());
+    }
+    // Bind what was checked, so a name can't resolve to something else now.
+    TcpListener::bind(&addrs[..]).map_err(|e| e.to_string())
+}
+
+fn only_this_computer(addrs: &[SocketAddr]) -> bool {
+    addrs.iter().all(|addr| addr.ip().to_canonical().is_loopback())
+}
+
+// The server's loop. It runs for as long as the program does.
+pub fn serve(listener: TcpListener, storage: ServerStorage, token: Option<String>) {
+    let storage = Mutex::new(storage);
+    http::Server::new(SERVER_LIMITS)
+        .run(listener, move |request, client| answer(request, client, &storage, token.as_deref()));
+}
+
+fn answer(
+    request: &http::Request,
+    client: &mut http::Client,
+    storage: &Mutex<ServerStorage>,
+    token: Option<&str>,
+) -> http::Response {
+    let header = |name: &str| request.header(name).map(str::to_string);
+    let head = RequestHead {
+        method: request.method.clone(),
+        path: request.target.clone(),
+        host: header("Host"),
+        origin: header("Origin"),
+        authorization: header("Authorization"),
+        base_version: header(BASE_VERSION_HEADER),
+        body_length: request.body_length,
+    };
+
+    let result = check(&head, token).and_then(|wanted| {
+        client.admit();
+        match wanted {
+            Wanted::Download => Ok(download(&locked(storage))),
+            Wanted::Upload { base_version } => {
+                let body = client
+                    .read_body(MAX_VAULT_BYTES)
+                    .map_err(|_| ServerResponse::status(400, "the upload was cut off"))?;
+                Ok(upload(&locked(storage), base_version, &body))
+            }
+        }
+    });
+    let result = result.unwrap_or_else(|refused| refused);
+
+    let mut response = http::Response::new(result.status, result.body);
+    if let Some(version) = result.version {
+        response.headers.push((VERSION_HEADER, version.to_string()));
+    }
+    response
+}
+
+fn locked(storage: &Mutex<ServerStorage>) -> MutexGuard<'_, ServerStorage> {
+    storage.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // Putting it together: one sync
@@ -321,8 +580,57 @@ pub enum Force {
 pub enum SyncOutcome {
     UpToDate,
     Pulled { version: u64, backed_up: Option<PathBuf> },
-    Pushed { version: u64 },
+    Pushed { version: u64, backed_up: Option<PathBuf> },
     Conflict { server_version: u64 },
+    ServerChanged { server_version: u64 },
+    ServerEmpty,
+    OlderCopy { server_version: u64 },
+    UnusableServerCopy { server_version: u64, why: String },
+}
+
+impl SyncOutcome {
+    // What to tell the user when nothing was moved and they have to choose.
+    pub fn question(&self) -> Option<String> {
+        match self {
+            SyncOutcome::UpToDate | SyncOutcome::Pulled { .. } | SyncOutcome::Pushed { .. } => None,
+            SyncOutcome::Conflict { .. } => Some(
+                "Your copy and the server's are different, and each may have changes the other \
+                 doesn't. Nothing was moved. Pick which copy to keep."
+                    .into(),
+            ),
+            SyncOutcome::ServerChanged { .. } => Some(
+                "The server has a different copy, and it isn't an update of the one this device \
+                 synced last. The server may have been reset, restored or replaced. Nothing was \
+                 moved. Pick which copy to keep."
+                    .into(),
+            ),
+            SyncOutcome::ServerEmpty => Some(
+                "The server has no vault, though this device synced with it before. Was it \
+                 started from a different folder? Nothing was moved. You can upload your copy."
+                    .into(),
+            ),
+            SyncOutcome::OlderCopy { .. } => Some(
+                "The server has gone back to an older copy that this device already had. Logins \
+                 added or changed since then may be missing from it. Nothing was moved. Pick \
+                 which copy to keep."
+                    .into(),
+            ),
+            SyncOutcome::UnusableServerCopy { why, .. } => Some(format!(
+                "The server's copy can't be used: {why}. Your copy was left alone. You can upload \
+                 it to replace the server's."
+            )),
+        }
+    }
+
+    // Whether taking the server's copy is one of the choices.
+    pub fn can_keep_server(&self) -> bool {
+        matches!(
+            self,
+            SyncOutcome::Conflict { .. }
+                | SyncOutcome::ServerChanged { .. }
+                | SyncOutcome::OlderCopy { .. }
+        )
+    }
 }
 
 pub fn sync(
@@ -331,90 +639,140 @@ pub fn sync(
     state: &mut SyncState,
     force: Force,
 ) -> Result<SyncOutcome, SyncError> {
-    // A brand-new device may have no vault yet. In that case there's nothing to
-    // push or compare, so the only sensible move is to pull the server's copy.
-    if !vault_path.exists() {
-        return match store.get()? {
-            Some((blob, version)) => {
-                write_local(vault_path, &blob)?;
-                state.last_synced_version = version;
-                state.last_synced_fingerprint = fingerprint(&blob);
-                Ok(SyncOutcome::Pulled { version, backed_up: None })
-            }
-            None => Err(SyncError::Server(
-                "there's no vault here yet and nothing on the server to pull".into(),
-            )),
-        };
-    }
-
-    let local = fs::read(vault_path).map_err(|e| SyncError::Io(e.to_string()))?;
-    let local_fingerprint = fingerprint(&local);
-    // "Never synced" counts as changed: we have something to upload.
-    let local_changed = state.last_synced_fingerprint.is_empty()
-        || local_fingerprint != state.last_synced_fingerprint;
-
+    let local = read_if_present(vault_path)?;
+    let local_print = local.as_deref().map(fingerprint);
     let server = store.get()?;
-    let server_version = server.as_ref().map(|(_, v)| *v);
+    let server_print = server.as_ref().map(|(blob, version)| (fingerprint(blob), *version));
+    let server_version = server.as_ref().map_or(0, |(_, version)| *version);
 
-    match force {
-        Force::Pull => {
+    let decision = decide(
+        state,
+        local_print.as_deref(),
+        server_print.as_ref().map(|(print, version)| (print.as_str(), *version)),
+    );
+    let decision = match (force, decision) {
+        (_, Decision::UpToDate) => Decision::UpToDate,
+        (Force::Pull, _) => Decision::Pull,
+        (Force::Push, _) if local.is_some() => Decision::Push,
+        (_, decision) => decision,
+    };
+
+    match decision {
+        Decision::UpToDate => {
+            state.agreed(server_version, local_print.unwrap_or_default());
+            Ok(SyncOutcome::UpToDate)
+        }
+        Decision::Pull => {
             let Some((blob, version)) = server else {
                 return Err(SyncError::Server("there's nothing on the server to pull".into()));
             };
-            let backed_up =
-                if local_changed { Some(backup_local(vault_path, &local)?) } else { None };
-            write_local(vault_path, &blob)?;
-            state.last_synced_version = version;
-            state.last_synced_fingerprint = fingerprint(&blob);
-            Ok(SyncOutcome::Pulled { version, backed_up })
+            let gave_up_ours = force == Force::Pull
+                && local_print.as_ref() != Some(&state.last_synced_fingerprint);
+            take_server_copy(vault_path, state, &blob, version, local.as_deref(), gave_up_ours)
         }
-        Force::Push => {
-            // Before overwriting the server, keep its copy as a local backup.
-            if let Some((blob, _)) = &server {
-                backup_local(vault_path, blob)?;
+        Decision::Push => {
+            let (Some(local), Some(local_print)) = (local, local_print) else {
+                return Err(SyncError::Io("there's no vault here to upload".into()));
+            };
+            // The server keeps one copy, so a damaged file must not take its place.
+            if let Err(e) = Vault::check_file(&local) {
+                return Err(SyncError::Io(format!(
+                    "the password file here can't be used ({e}), so it was not uploaded. Restore \
+                     a backup, or take the server's copy with pm-cli sync --pull"
+                )));
             }
-            let version = store.put(server_version.unwrap_or(0), &local)?;
-            state.last_synced_version = version;
-            state.last_synced_fingerprint = local_fingerprint;
-            Ok(SyncOutcome::Pushed { version })
+            // Before overwriting a copy the user gave up on, keep it.
+            let backed_up = match &server {
+                Some((blob, _)) if force == Force::Push => Some(backup_local(vault_path, blob)?),
+                _ => None,
+            };
+            let version = upload_ours(store, server.map(|(_, version)| version), &local)?;
+            if let Some((replaced, _)) = server_print {
+                state.moved_past(replaced);
+            }
+            state.agreed(version, local_print);
+            Ok(SyncOutcome::Pushed { version, backed_up })
         }
-        Force::Auto => match decide(local_changed, state.last_synced_version, server_version) {
-            Decision::UpToDate => Ok(SyncOutcome::UpToDate),
-            Decision::Pull { server_version } => {
-                // decide() only returns Pull when the server had a copy, so this
-                // is belt and braces rather than a path we expect to hit.
-                let Some((blob, _)) = server else {
-                    return Err(SyncError::Server("there's nothing on the server to pull".into()));
-                };
-                write_local(vault_path, &blob)?;
-                state.last_synced_version = server_version;
-                state.last_synced_fingerprint = fingerprint(&blob);
-                Ok(SyncOutcome::Pulled { version: server_version, backed_up: None })
-            }
-            Decision::Push => {
-                let version = store.put(server_version.unwrap_or(0), &local)?;
-                state.last_synced_version = version;
-                state.last_synced_fingerprint = local_fingerprint;
-                Ok(SyncOutcome::Pushed { version })
-            }
-            Decision::Conflict { server_version } => Ok(SyncOutcome::Conflict { server_version }),
-        },
+        Decision::Conflict => Ok(SyncOutcome::Conflict { server_version }),
+        Decision::ServerChanged => Ok(SyncOutcome::ServerChanged { server_version }),
+        Decision::ServerEmpty => Ok(SyncOutcome::ServerEmpty),
+        Decision::OlderCopy => Ok(SyncOutcome::OlderCopy { server_version }),
     }
 }
 
-fn write_local(vault_path: &Path, blob: &[u8]) -> Result<(), SyncError> {
-    backup::back_up(vault_path, &backup::default_dir(), SystemTime::now())
-        .and_then(|_| location::write_atomic(vault_path, blob))
-        .map_err(|e| SyncError::Io(e.to_string()))
+fn upload_ours(
+    store: &dyn VaultStore,
+    server_version: Option<u64>,
+    ours: &[u8],
+) -> Result<u64, SyncError> {
+    match (store.put(server_version.unwrap_or(0), ours), server_version) {
+        // A v0.10.0 server that lost its vault but not the version next to it
+        // says it is empty and then refuses version 0 for good.
+        (Err(SyncError::Conflict { server_version }), None) if server_version > 0 => {
+            match store.get()? {
+                None => store.put(server_version, ours),
+                Some(_) => Err(SyncError::Conflict { server_version }),
+            }
+        }
+        (answer, _) => answer,
+    }
 }
 
-fn backup_local(vault_path: &Path, bytes: &[u8]) -> Result<PathBuf, SyncError> {
+// The only place a sync replaces the vault. `seen` is our file as it was when
+// the sync started. When the user chose the server's copy over their own
+// changes, ours is kept next to the vault as well as in the backups.
+fn take_server_copy(
+    vault_path: &Path,
+    state: &mut SyncState,
+    blob: &[u8],
+    server_version: u64,
+    seen: Option<&[u8]>,
+    gave_up_ours: bool,
+) -> Result<SyncOutcome, SyncError> {
+    if let Err(e) = Vault::check_file(blob) {
+        return Ok(SyncOutcome::UnusableServerCopy { server_version, why: e.to_string() });
+    }
+
+    let io_error = |e: std::io::Error| SyncError::Io(e.to_string());
+    let _lock = location::lock_vault(vault_path).map_err(io_error)?;
+    // Something was saved while we talked to the server, so nobody has decided
+    // about these bytes yet.
+    if read_if_present(vault_path)?.as_deref() != seen {
+        return Ok(SyncOutcome::Conflict { server_version });
+    }
+    let mut backed_up =
+        backup::back_up(vault_path, &backup::default_dir(), SystemTime::now()).map_err(io_error)?;
+    if let Some(bytes) = seen.filter(|_| gave_up_ours) {
+        backed_up = Some(backup_local(vault_path, bytes)?);
+    }
+    location::write_atomic(vault_path, blob).map_err(io_error)?;
+
+    state.agreed(server_version, fingerprint(blob));
+    Ok(SyncOutcome::Pulled { version: server_version, backed_up })
+}
+
+// Beside the vault, for a version of it that would be lost otherwise.
+pub fn backup_local(vault_path: &Path, bytes: &[u8]) -> Result<PathBuf, SyncError> {
     let stamp =
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
     let mut name = vault_path.as_os_str().to_os_string();
     name.push(format!(".conflict-{stamp}"));
-    let path = PathBuf::from(name);
-    fs::write(&path, bytes).map_err(|e| SyncError::Io(e.to_string()))?;
+    let mut path = PathBuf::from(&name);
+    let mut count = 1;
+    // Creating the file claims its name, so a copy never replaces another one.
+    while let Err(e) = fs::File::create_new(&path) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(SyncError::Io(e.to_string()));
+        }
+        count += 1;
+        let mut next = name.clone();
+        next.push(format!("-{count}"));
+        path = PathBuf::from(next);
+    }
+    location::write_private(&path, bytes).map_err(|e| {
+        let _ = fs::remove_file(&path);
+        SyncError::Io(e.to_string())
+    })?;
     Ok(path)
 }
 
@@ -422,20 +780,49 @@ fn backup_local(vault_path: &Path, bytes: &[u8]) -> Result<PathBuf, SyncError> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn synced_at(version: u64, contents: &[u8]) -> SyncState {
+        let mut state = SyncState { url: "http://one".into(), ..Default::default() };
+        state.agreed(version, fingerprint(contents));
+        state
+    }
 
     #[test]
-    fn decide_covers_the_four_cases() {
-        // Server empty -> push ours.
-        assert_eq!(decide(false, 0, None), Decision::Push);
-        assert_eq!(decide(true, 0, None), Decision::Push);
-        // In step.
-        assert_eq!(decide(false, 3, Some(3)), Decision::UpToDate);
-        // Server moved, we didn't -> pull.
-        assert_eq!(decide(false, 3, Some(5)), Decision::Pull { server_version: 5 });
-        // We changed, server didn't -> push.
-        assert_eq!(decide(true, 3, Some(3)), Decision::Push);
-        // Both changed -> conflict.
-        assert_eq!(decide(true, 3, Some(5)), Decision::Conflict { server_version: 5 });
+    fn decide_compares_contents_before_version_numbers() {
+        let new = SyncState { url: "http://one".into(), ..Default::default() };
+        let known = SyncState { last_synced_fingerprint: "base".into(), ..synced_at(5, b"") };
+        let moved = SyncState { url: "http://two".into(), ..known.clone() };
+
+        // No vault here yet: the server's is the only one.
+        assert_eq!(decide(&new, None, Some(("theirs", 1))), Decision::Pull);
+        // Empty server: fine for a first upload, odd for one we synced with.
+        assert_eq!(decide(&new, Some("ours"), None), Decision::Push);
+        assert_eq!(decide(&moved, Some("base"), None), Decision::Push);
+        assert_eq!(decide(&known, Some("base"), None), Decision::ServerEmpty);
+        assert_eq!(decide(&known, Some("ours"), None), Decision::ServerEmpty);
+
+        for version in [0, 5, 6, u64::MAX] {
+            for state in [&new, &known, &moved] {
+                let same = decide(state, Some("same"), Some(("same", version)));
+                assert_eq!(same, Decision::UpToDate);
+                let both = decide(state, Some("ours"), Some(("theirs", version)));
+                assert_eq!(both, Decision::Conflict);
+            }
+            for state in [&known, &moved] {
+                let ours = decide(state, Some("ours"), Some(("base", version)));
+                assert_eq!(ours, Decision::Push);
+            }
+        }
+
+        // Only the server's copy differs: an update only if the count went up on
+        // the same server.
+        let theirs = |state, version| decide(state, Some("base"), Some(("theirs", version)));
+        assert_eq!(theirs(&known, 6), Decision::Pull);
+        assert_eq!(theirs(&known, 5), Decision::ServerChanged);
+        assert_eq!(theirs(&known, 1), Decision::ServerChanged);
+        assert_eq!(theirs(&moved, 6), Decision::ServerChanged);
     }
 
     #[test]
@@ -448,6 +835,8 @@ mod tests {
             url: "http://127.0.0.1:8080".into(),
             last_synced_version: 7,
             last_synced_fingerprint: "abc".into(),
+            synced_url: "http://127.0.0.1:9090".into(),
+            earlier_fingerprints: vec!["older".into(), "old".into()],
         };
         state.save(&vault).unwrap();
         assert_eq!(SyncState::load(&vault).unwrap(), Some(state));
@@ -461,6 +850,7 @@ mod tests {
         let loaded = SyncState::load(&vault).unwrap().unwrap();
         assert_eq!(loaded.last_synced_version, 2);
         assert_eq!(loaded.last_synced_fingerprint, "");
+        assert!(loaded.version_known(), "they belong to the address in the notes");
 
         fs::remove_dir_all(&dir).ok();
     }
@@ -487,6 +877,272 @@ mod tests {
         assert_eq!(store.read().unwrap(), Some((b"blob-two".to_vec(), 2)));
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn server_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pm-sync-{tag}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_stored_vault_and_its_version_are_one_file() {
+        let dir = server_dir("onefile");
+        let store = ServerStorage::new(&dir);
+        store.write(0, b"line one\nline two").unwrap();
+
+        let mut files: Vec<_> =
+            fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["vault.store", "vault.store.lock"]);
+        assert_eq!(store.read().unwrap(), Some((b"line one\nline two".to_vec(), 1)));
+
+        for damaged in [&b""[..], b"pm-sync-1 3", b"pm-sync-1 x\nvault", b"PWVT\nvault"] {
+            fs::write(dir.join("vault.store"), damaged).unwrap();
+            assert!(store.read().is_err());
+            assert!(store.write(0, b"new").is_err(), "a damaged store is not an empty one");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_servers_on_one_folder_never_both_take_an_upload() {
+        let dir = server_dir("shared");
+        let stored: Vec<u64> = thread::scope(|scope| {
+            let servers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let store = ServerStorage::new(&dir);
+                        let mut stored = Vec::new();
+                        for _ in 0..50 {
+                            let version = store.read().unwrap().map_or(0, |(_, version)| version);
+                            match store.write(version, b"vault") {
+                                Ok(version) => stored.push(version),
+                                Err(SyncError::Conflict { .. }) => {}
+                                Err(e) => panic!("{e}"),
+                            }
+                        }
+                        stored
+                    })
+                })
+                .collect();
+            servers.into_iter().flat_map(|server| server.join().unwrap()).collect()
+        });
+        let different: std::collections::BTreeSet<_> = stored.iter().collect();
+        assert_eq!(different.len(), stored.len(), "a version was given out twice");
+        assert_eq!(ServerStorage::new(&dir).read().unwrap().unwrap().1, stored.len() as u64);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn files_from_an_older_server_are_carried_over_then_removed() {
+        let dir = server_dir("oldpair");
+        fs::write(dir.join("vault.blob"), b"old").unwrap();
+        fs::write(dir.join("vault.version"), "7").unwrap();
+        let store = ServerStorage::new(&dir);
+
+        assert_eq!(store.read().unwrap(), Some((b"old".to_vec(), 7)));
+        assert!(matches!(store.write(6, b"x"), Err(SyncError::Conflict { server_version: 7 })));
+        assert!(dir.join("vault.blob").exists(), "a refused upload changes nothing");
+
+        assert_eq!(store.write(7, b"new").unwrap(), 8);
+        assert!(!dir.join("vault.blob").exists());
+        assert!(!dir.join("vault.version").exists());
+        assert_eq!(store.read().unwrap(), Some((b"new".to_vec(), 8)));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_leftover_version_without_a_vault_counts_as_empty() {
+        let dir = server_dir("leftover");
+        fs::write(dir.join("vault.version"), "7").unwrap();
+        let store = ServerStorage::new(&dir);
+
+        assert_eq!(store.read().unwrap(), None);
+        assert_eq!(store.write(0, b"mine").unwrap(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_loopback_addresses_may_go_without_a_token() {
+        let only_local = |addr: &str| only_this_computer(&[addr.parse().unwrap()]);
+        for local in ["127.0.0.1:8080", "127.0.1.1:80", "[::1]:8080", "[::ffff:127.0.0.1]:1"] {
+            assert!(only_local(local), "{local}");
+        }
+        for open in ["0.0.0.0:8080", "[::]:8080", "192.168.1.5:8080", "[fe80::1]:8080"] {
+            assert!(!only_local(open), "{open}");
+        }
+        let mixed = ["127.0.0.1:1".parse().unwrap(), "10.0.0.2:1".parse().unwrap()];
+        assert!(!only_this_computer(&mixed));
+
+        assert!(listen("0.0.0.0:0", false, false).is_err());
+        assert!(listen("127.0.0.1:0", false, false).is_ok());
+        assert!(listen("localhost:0", false, false).is_ok());
+    }
+
+    #[test]
+    fn a_typed_token_is_trimmed_and_wins() {
+        assert_eq!(client_token("  typed \n").as_deref(), Some("typed"));
+    }
+
+    fn upload_head(length: Option<usize>) -> RequestHead {
+        RequestHead {
+            method: "PUT".into(),
+            path: "/vault".into(),
+            host: Some("127.0.0.1:8080".into()),
+            base_version: Some("0".into()),
+            body_length: length,
+            ..Default::default()
+        }
+    }
+
+    fn refusal(head: &RequestHead, token: Option<&str>) -> Option<u16> {
+        check(head, token).err().map(|response| response.status)
+    }
+
+    #[test]
+    fn requests_are_refused_before_their_body_is_read() {
+        assert_eq!(refusal(&upload_head(Some(5000)), None), None);
+        assert_eq!(refusal(&upload_head(Some(5000)), Some("secret")), Some(401));
+        assert_eq!(refusal(&upload_head(None), None), Some(411));
+        assert_eq!(refusal(&upload_head(Some(MAX_VAULT_BYTES)), None), None);
+        assert_eq!(refusal(&upload_head(Some(MAX_VAULT_BYTES + 1)), None), Some(413));
+
+        let head = RequestHead { path: "/other".into(), ..upload_head(Some(5)) };
+        assert_eq!(refusal(&head, None), Some(404));
+        let head = RequestHead { method: "POST".into(), ..upload_head(Some(5)) };
+        assert_eq!(refusal(&head, None), Some(405));
+        let head = RequestHead { base_version: None, ..upload_head(Some(5)) };
+        assert_eq!(refusal(&head, None), Some(400));
+    }
+
+    #[test]
+    fn without_a_token_only_plain_addresses_are_answered() {
+        let download = |host: Option<&str>| RequestHead {
+            method: "GET".into(),
+            path: "/vault".into(),
+            host: host.map(Into::into),
+            ..Default::default()
+        };
+        for host in [
+            "127.0.0.1:8080",
+            "192.168.1.5:8080",
+            "10.0.0.2",
+            "[::1]:8080",
+            "[::1]",
+            "LocalHost:80",
+        ] {
+            assert_eq!(refusal(&download(Some(host)), None), None, "{host}");
+        }
+        for host in [
+            "evil.example:8080",
+            "evil.example",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "",
+        ] {
+            assert_eq!(refusal(&download(Some(host)), None), Some(403), "{host}");
+        }
+        assert_eq!(refusal(&download(None), None), Some(403));
+
+        // A page can't know the token, so any name is fine with one.
+        let mut named = download(Some("vault.home.example"));
+        named.authorization = Some("Bearer secret".into());
+        assert_eq!(refusal(&named, Some("secret")), None);
+        named.origin = Some("http://evil.example".into());
+        assert_eq!(refusal(&named, Some("secret")), Some(403));
+    }
+
+    // Answers one connection with these bytes, then stays quiet until the
+    // client gives up.
+    fn canned_server(answer: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = std::io::Write::write_all(&mut stream, &answer);
+            let mut rest = [0; 1024];
+            while matches!(stream.read(&mut rest), Ok(n) if n > 0) {}
+        });
+        url
+    }
+
+    #[test]
+    fn a_silent_server_times_out() {
+        let url = canned_server(
+            b"HTTP/1.1 200 OK\r\nX-Vault-Version: 1\r\nContent-Length: 100\r\n\r\nhalf".to_vec(),
+        );
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let store = HttpStore::with_timeout(&url, None, Duration::from_millis(300));
+            let _ = sender.send(store.get());
+        });
+        let answer = receiver.recv_timeout(Duration::from_secs(5)).expect("it should give up");
+        assert!(matches!(answer, Err(SyncError::Network(_))), "got {answer:?}");
+    }
+
+    #[test]
+    fn a_download_that_was_cut_off_is_not_a_vault() {
+        for rest in [
+            "Content-Length: 100\r\n\r\nhalf",
+            "Transfer-Encoding: chunked\r\n\r\n64\r\nhalf",
+            "Content-Length: 100\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhalf\r\n0\r\n\r\n",
+            "\r\nhalf",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let answer = format!("HTTP/1.1 200 OK\r\nX-Vault-Version: 1\r\n{rest}");
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let length = stream.read(&mut request).unwrap();
+                std::io::Write::write_all(&mut stream, answer.as_bytes()).unwrap();
+                String::from_utf8_lossy(&request[..length]).into_owned()
+            });
+            let got = HttpStore::new(&url, None).get();
+            assert!(got.is_err(), "{rest:?} gave {got:?}");
+            assert!(server.join().unwrap().contains("\r\nTE: identity\r\n"));
+        }
+    }
+
+    #[test]
+    fn an_endless_download_is_cut_short() {
+        let mut answer =
+            b"HTTP/1.1 200 OK\r\nX-Vault-Version: 1\r\nContent-Length: 99000000\r\n\r\n".to_vec();
+        answer.resize(answer.len() + MAX_VAULT_BYTES + 10_000, b'x');
+        let store = HttpStore::new(&canned_server(answer), None);
+        assert!(matches!(store.get(), Err(SyncError::Server(_))));
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let answer = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/vault\r\nContent-Length: 0\r\n\r\n",
+            elsewhere.local_addr().unwrap()
+        );
+        let store = HttpStore::with_timeout(
+            &canned_server(answer.into_bytes()),
+            Some("secret".into()),
+            Duration::from_secs(2),
+        );
+        let error = store.get().unwrap_err().to_string();
+        assert!(error.contains("redirects"), "got: {error}");
+        assert!(elsewhere.accept().is_err(), "nothing should have connected");
+    }
+
+    #[test]
+    fn text_from_the_server_never_reaches_the_terminal_raw() {
+        let answer = b"HTTP/1.1 500 \x1b]0;x\x07boom\r\nContent-Length: 0\r\n\r\n";
+        let store = HttpStore::new(&canned_server(answer.to_vec()), None);
+        let error = store.get().unwrap_err().to_string();
+        assert!(error.contains("500"), "got: {error:?}");
+        assert!(!error.contains("boom") && !error.contains('\x1b'), "got: {error:?}");
+
+        let error = network("a\x1b[2Jb\nc\u{202e}d").to_string();
+        assert!(error.contains("a?[2Jb?c?d"), "got: {error:?}");
     }
 
     struct FakeStore {
@@ -528,104 +1184,366 @@ mod tests {
         path
     }
 
+    fn vault_bytes() -> Vec<u8> {
+        Vault::create("test", crate::KdfParams::fast_for_tests()).unwrap().to_bytes().unwrap()
+    }
+
+    // The newest backup made of this vault, which is then cleaned up.
+    fn take_backup(vault: &Path) -> Vec<u8> {
+        let backups = backup::list(vault, &backup::default_dir());
+        let bytes = fs::read(&backups[0].path).unwrap();
+        for backup in backups {
+            fs::remove_file(backup.path).ok();
+        }
+        bytes
+    }
+
     #[test]
     fn first_sync_pushes_the_local_vault_up() {
-        let vault = temp_vault("push", b"local-v1");
+        let ours = vault_bytes();
+        let vault = temp_vault("push", &ours);
         let store = FakeStore::empty();
         let mut state = SyncState::default();
 
         let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
-        assert_eq!(outcome, SyncOutcome::Pushed { version: 1 });
+        assert_eq!(outcome, SyncOutcome::Pushed { version: 1, backed_up: None });
         assert_eq!(state.last_synced_version, 1);
-        assert_eq!(store.get().unwrap(), Some((b"local-v1".to_vec(), 1)));
+        assert_eq!(store.get().unwrap(), Some((ours, 1)));
 
         // Running it again with nothing changed does nothing.
+        assert_eq!(sync(&store, &vault, &mut state, Force::Auto).unwrap(), SyncOutcome::UpToDate);
+
+        // An edit replaces a copy this device has had, so that isn't kept again.
+        fs::write(&vault, vault_bytes()).unwrap();
+        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        assert_eq!(outcome, SyncOutcome::Pushed { version: 2, backed_up: None });
+
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_newer_server_copy_is_pulled_down_and_the_old_one_kept() {
+        let (old, new) = (vault_bytes(), vault_bytes());
+        let vault = temp_vault("pull", &old);
+        let store = FakeStore::with(&new, 4);
+        let mut state = synced_at(3, &old);
+
+        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        assert!(matches!(outcome, SyncOutcome::Pulled { version: 4, backed_up: Some(_) }));
+        assert_eq!(fs::read(&vault).unwrap(), new);
+        assert_eq!(state.last_synced_version, 4);
+        assert_eq!(take_backup(&vault), old);
+
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_server_copy_that_is_not_a_vault_never_replaces_ours() {
+        let old = vault_bytes();
+        let vault = temp_vault("junk", &old);
+        let before = synced_at(3, &old);
+        let cut_short = &vault_bytes()[..60];
+        for junk in [&b""[..], b"<html>busy</html>", cut_short] {
+            for force in [Force::Auto, Force::Pull] {
+                let mut state = before.clone();
+                let store = FakeStore::with(junk, 4);
+                let outcome = sync(&store, &vault, &mut state, force).unwrap();
+                assert!(
+                    matches!(outcome, SyncOutcome::UnusableServerCopy { server_version: 4, .. }),
+                    "got {outcome:?}"
+                );
+                assert_eq!(fs::read(&vault).unwrap(), old);
+                assert_eq!(state, before);
+            }
+        }
+
+        // A device with no vault yet doesn't start out with junk either.
+        fs::remove_file(&vault).unwrap();
+        let store = FakeStore::with(b"", 4);
+        let outcome = sync(&store, &vault, &mut SyncState::default(), Force::Auto).unwrap();
+        assert!(matches!(outcome, SyncOutcome::UnusableServerCopy { .. }), "got {outcome:?}");
+        assert!(!vault.exists());
+
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_damaged_file_here_is_not_uploaded() {
+        let good = vault_bytes();
+        for damaged in [&b""[..], &[0; 500], &good[..60]] {
+            let vault = temp_vault("damaged", damaged);
+            let store = FakeStore::with(&good, 3);
+            let mut state = synced_at(3, &good);
+            for force in [Force::Auto, Force::Push] {
+                let error = sync(&store, &vault, &mut state, force).unwrap_err().to_string();
+                assert!(error.contains("not uploaded"), "got: {error}");
+                assert_eq!(store.get().unwrap(), Some((good.clone(), 3)));
+            }
+
+            let outcome = sync(&store, &vault, &mut state, Force::Pull).unwrap();
+            assert!(matches!(outcome, SyncOutcome::Pulled { backed_up: Some(_), .. }));
+            assert_eq!(fs::read(&vault).unwrap(), good);
+            fs::remove_dir_all(vault.parent().unwrap()).ok();
+        }
+    }
+
+    #[test]
+    fn both_changed_is_a_conflict_that_moves_nothing() {
+        let (ours, theirs) = (vault_bytes(), vault_bytes());
+        let vault = temp_vault("conflict", &ours);
+        let store = FakeStore::with(&theirs, 5);
+        let mut state = synced_at(3, b"something-older");
+
+        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        assert_eq!(outcome, SyncOutcome::Conflict { server_version: 5 });
+        // Nothing moved.
+        assert_eq!(fs::read(&vault).unwrap(), ours);
+        assert_eq!(store.get().unwrap(), Some((theirs.clone(), 5)));
+
+        // --pull resolves it: the server wins, our copy is backed up.
+        let outcome = sync(&store, &vault, &mut state, Force::Pull).unwrap();
+        match outcome {
+            SyncOutcome::Pulled { version: 5, backed_up: Some(path) } => {
+                assert_eq!(path.parent(), vault.parent(), "kept next to the vault");
+                assert_eq!(fs::read(&path).unwrap(), ours, "old local was saved");
+            }
+            other => panic!("expected a pull with a backup, got {other:?}"),
+        }
+        assert_eq!(fs::read(&vault).unwrap(), theirs);
+        assert_eq!(take_backup(&vault), ours);
+
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_chosen_pull_keeps_a_copy_even_when_ours_had_not_changed() {
+        let (old, new) = (vault_bytes(), vault_bytes());
+        let vault = temp_vault("chosenpull", &old);
+        let store = FakeStore::with(&new, 4);
+        let mut state = synced_at(3, &old);
+
+        let outcome = sync(&store, &vault, &mut state, Force::Pull).unwrap();
+        assert!(matches!(outcome, SyncOutcome::Pulled { backed_up: Some(_), .. }));
+        assert_eq!(take_backup(&vault), old);
+
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_reset_server_never_swallows_an_edit() {
+        let (base, theirs, ours) = (vault_bytes(), vault_bytes(), vault_bytes());
+        let vault = temp_vault("reset", &base);
+
+        // The server was reset and another device got there first: version 1.
+        let store = FakeStore::with(&theirs, 1);
+        let mut state = synced_at(5, &base);
+        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        assert_eq!(outcome, SyncOutcome::ServerChanged { server_version: 1 });
+        assert_eq!(state, synced_at(5, &base), "asking again gives the same answer");
+
+        fs::write(&vault, &ours).unwrap();
+        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        assert_eq!(outcome, SyncOutcome::Conflict { server_version: 1 });
+        assert_eq!(store.get().unwrap(), Some((theirs, 1)));
+
+        // Whatever the user picks settles it.
+        sync(&store, &vault, &mut state, Force::Push).unwrap();
         assert_eq!(sync(&store, &vault, &mut state, Force::Auto).unwrap(), SyncOutcome::UpToDate);
 
         fs::remove_dir_all(vault.parent().unwrap()).ok();
     }
 
     #[test]
-    fn a_newer_server_copy_is_pulled_down() {
-        let vault = temp_vault("pull", b"old-local");
-        let store = FakeStore::with(b"server-v4", 4);
-        // We last synced at version 4 with these exact local bytes, then the
-        // server moved to 4... set up: local unchanged since v4, server now 4.
-        let mut state = SyncState {
-            url: "x".into(),
-            last_synced_version: 3,
-            last_synced_fingerprint: fingerprint(b"old-local"),
-        };
+    fn an_emptied_server_asks_before_uploading() {
+        let base = vault_bytes();
+        let vault = temp_vault("emptied", &base);
+        let store = FakeStore::empty();
+        let mut state = synced_at(5, &base);
 
         let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
-        assert_eq!(outcome, SyncOutcome::Pulled { version: 4, backed_up: None });
-        assert_eq!(fs::read(&vault).unwrap(), b"server-v4");
-        assert_eq!(state.last_synced_version, 4);
+        assert_eq!(outcome, SyncOutcome::ServerEmpty);
+        assert!(outcome.question().is_some() && !outcome.can_keep_server());
+        assert_eq!(store.get().unwrap(), None);
+
+        let outcome = sync(&store, &vault, &mut state, Force::Push).unwrap();
+        assert_eq!(outcome, SyncOutcome::Pushed { version: 1, backed_up: None });
+        assert_eq!(sync(&store, &vault, &mut state, Force::Auto).unwrap(), SyncOutcome::UpToDate);
 
         fs::remove_dir_all(vault.parent().unwrap()).ok();
     }
 
     #[test]
-    fn both_changed_is_a_conflict_that_moves_nothing() {
-        let vault = temp_vault("conflict", b"local-changed");
-        let store = FakeStore::with(b"server-changed", 5);
-        let mut state = SyncState {
-            url: "x".into(),
-            last_synced_version: 3,
-            last_synced_fingerprint: fingerprint(b"something-older"),
-        };
+    fn a_new_address_is_remembered_until_the_question_is_settled() {
+        let (base, theirs) = (vault_bytes(), vault_bytes());
+        let vault = temp_vault("newaddress", &base);
+        let store = FakeStore::with(&theirs, 9);
 
-        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
-        assert_eq!(outcome, SyncOutcome::Conflict { server_version: 5 });
-        // Nothing moved.
-        assert_eq!(fs::read(&vault).unwrap(), b"local-changed");
-        assert_eq!(store.get().unwrap(), Some((b"server-changed".to_vec(), 5)));
-
-        // --pull resolves it: the server wins, our copy is backed up.
-        let outcome = sync(&store, &vault, &mut state, Force::Pull).unwrap();
-        match outcome {
-            SyncOutcome::Pulled { version: 5, backed_up: Some(path) } => {
-                assert_eq!(fs::read(&path).unwrap(), b"local-changed", "old local was saved");
-            }
-            other => panic!("expected a pull with a backup, got {other:?}"),
+        // The notes are saved after a question too, and loaded again next time.
+        for _ in 0..2 {
+            let mut state = SyncState::load(&vault).unwrap().unwrap_or(synced_at(5, &base));
+            state.url = "http://two".into();
+            let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+            assert_eq!(outcome, SyncOutcome::ServerChanged { server_version: 9 });
+            state.save(&vault).unwrap();
         }
-        assert_eq!(fs::read(&vault).unwrap(), b"server-changed");
+
+        let mut state = SyncState::load(&vault).unwrap().unwrap();
+        sync(&store, &vault, &mut state, Force::Pull).unwrap();
+        assert!(state.version_known());
+        assert_eq!(take_backup(&vault), base);
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn an_upload_works_on_a_v0_10_server_that_lost_only_its_vault() {
+        struct LostVault(RefCell<Option<Vec<u8>>>);
+        impl VaultStore for LostVault {
+            fn get(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError> {
+                Ok(self.0.borrow().clone().map(|blob| (blob, 8)))
+            }
+            fn put(&self, base_version: u64, blob: &[u8]) -> Result<u64, SyncError> {
+                if base_version != 7 {
+                    return Err(SyncError::Conflict { server_version: 7 });
+                }
+                *self.0.borrow_mut() = Some(blob.to_vec());
+                Ok(8)
+            }
+        }
+        let ours = vault_bytes();
+        let vault = temp_vault("lostblob", &ours);
+        let store = LostVault(RefCell::new(None));
+
+        let outcome = sync(&store, &vault, &mut synced_at(7, &ours), Force::Push).unwrap();
+        assert_eq!(outcome, SyncOutcome::Pushed { version: 8, backed_up: None });
+        assert_eq!(store.get().unwrap(), Some((ours, 8)));
 
         fs::remove_dir_all(vault.parent().unwrap()).ok();
     }
 
     #[test]
-    fn a_pull_backs_up_the_vault_it_replaces() {
-        let vault = temp_vault("pullbackup", b"old-local");
-        let store = FakeStore::with(b"server-v4", 4);
-        let mut state = SyncState {
-            url: "x".into(),
-            last_synced_version: 3,
-            last_synced_fingerprint: fingerprint(b"old-local"),
-        };
+    fn an_older_server_copy_is_not_taken_without_asking() {
+        let copies = [vault_bytes(), vault_bytes(), vault_bytes()];
+        let vault = temp_vault("rollback", &copies[0]);
+        let mut state = synced_at(1, &copies[0]);
+        for (at, copy) in [(2, &copies[1]), (3, &copies[2])] {
+            let outcome = sync(&FakeStore::with(copy, at), &vault, &mut state, Force::Auto);
+            assert!(matches!(outcome, Ok(SyncOutcome::Pulled { .. })));
+        }
 
-        sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        // The first copy comes back as if it were new.
+        let store = FakeStore::with(&copies[0], 4);
+        for _ in 0..2 {
+            let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+            assert_eq!(outcome, SyncOutcome::OlderCopy { server_version: 4 });
+            assert_eq!(fs::read(&vault).unwrap(), copies[2]);
+        }
 
-        let backups = crate::backup::list(&vault, &crate::backup::default_dir());
-        assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read(&backups[0].path).unwrap(), b"old-local");
-        fs::remove_file(&backups[0].path).ok();
+        // Taking it anyway settles it, and the copy it replaced is now the old one.
+        sync(&store, &vault, &mut state, Force::Pull).unwrap();
+        assert_eq!(sync(&store, &vault, &mut state, Force::Auto).unwrap(), SyncOutcome::UpToDate);
+        let back = FakeStore::with(&copies[2], 5);
+        let outcome = sync(&back, &vault, &mut state, Force::Auto).unwrap();
+        assert_eq!(outcome, SyncOutcome::OlderCopy { server_version: 5 });
+        // An edit of the copy that was taken is an ordinary one.
+        fs::write(&vault, vault_bytes()).unwrap();
+        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        assert!(matches!(outcome, SyncOutcome::Pushed { .. }), "got {outcome:?}");
+
+        take_backup(&vault);
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_server_copy_the_user_replaced_does_not_come_back_on_its_own() {
+        let (base, ours, theirs) = (vault_bytes(), vault_bytes(), vault_bytes());
+        let vault = temp_vault("comeback", &ours);
+        let mut state = synced_at(1, &base);
+        sync(&FakeStore::with(&theirs, 2), &vault, &mut state, Force::Push).unwrap();
+
+        let store = FakeStore::with(&theirs, 9);
+        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        assert_eq!(outcome, SyncOutcome::OlderCopy { server_version: 9 });
+
+        // With the same old copy on both sides there is nothing to ask.
+        fs::write(&vault, &theirs).unwrap();
+        let outcome = sync(&store, &vault, &mut state, Force::Auto).unwrap();
+        assert_eq!(outcome, SyncOutcome::UpToDate);
+
+        fs::remove_dir_all(vault.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_list_of_earlier_copies_stays_short() {
+        let mut state = SyncState::default();
+        for n in 0..(KEEP_FINGERPRINTS as u64 + 50) {
+            state.agreed(n, format!("copy {n}"));
+        }
+        assert_eq!(state.earlier_fingerprints.len(), KEEP_FINGERPRINTS);
+        assert_eq!(state.earlier_fingerprints.last().unwrap(), "copy 148");
+    }
+
+    // Saves the vault while the sync is waiting for the server.
+    struct SavesMeanwhile<'a> {
+        store: FakeStore,
+        vault: &'a Path,
+        saved: &'a [u8],
+    }
+    impl VaultStore for SavesMeanwhile<'_> {
+        fn get(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError> {
+            fs::write(self.vault, self.saved).unwrap();
+            self.store.get()
+        }
+        fn put(&self, base_version: u64, blob: &[u8]) -> Result<u64, SyncError> {
+            self.store.put(base_version, blob)
+        }
+    }
+
+    #[test]
+    fn a_save_made_during_a_sync_is_not_overwritten() {
+        let (old, new, saved) = (vault_bytes(), vault_bytes(), vault_bytes());
+        for (force, existed) in
+            [(Force::Auto, true), (Force::Pull, true), (Force::Auto, false), (Force::Pull, false)]
+        {
+            let vault = temp_vault("race", &old);
+            if !existed {
+                fs::remove_file(&vault).unwrap();
+            }
+            let store =
+                SavesMeanwhile { store: FakeStore::with(&new, 4), vault: &vault, saved: &saved };
+            let before = synced_at(3, &old);
+            let mut state = before.clone();
+
+            let outcome = sync(&store, &vault, &mut state, force).unwrap();
+            assert_eq!(outcome, SyncOutcome::Conflict { server_version: 4 });
+            assert_eq!(fs::read(&vault).unwrap(), saved);
+            assert_eq!(state, before);
+            fs::remove_dir_all(vault.parent().unwrap()).ok();
+        }
+    }
+
+    #[test]
+    fn copies_made_in_the_same_second_are_all_kept() {
+        let vault = temp_vault("samesecond", b"vault");
+        let copies: Vec<_> = (0..5u8).map(|n| (n, backup_local(&vault, &[n]).unwrap())).collect();
+        for (n, path) in copies {
+            assert_eq!(fs::read(path).unwrap(), [n]);
+        }
         fs::remove_dir_all(vault.parent().unwrap()).ok();
     }
 
     #[test]
     fn force_push_overwrites_the_server_and_backs_its_copy_up() {
-        let vault = temp_vault("forcepush", b"mine-wins");
+        let ours = vault_bytes();
+        let vault = temp_vault("forcepush", &ours);
         let store = FakeStore::with(b"theirs", 2);
-        let mut state = SyncState {
-            url: "x".into(),
-            last_synced_version: 1,
-            last_synced_fingerprint: fingerprint(b"older"),
-        };
+        let mut state = synced_at(1, b"older");
 
         let outcome = sync(&store, &vault, &mut state, Force::Push).unwrap();
-        assert_eq!(outcome, SyncOutcome::Pushed { version: 3 });
-        assert_eq!(store.get().unwrap(), Some((b"mine-wins".to_vec(), 3)));
+        let SyncOutcome::Pushed { version: 3, backed_up: Some(copy) } = outcome else {
+            panic!("expected a push that names the saved copy, got {outcome:?}");
+        };
+        assert_eq!(fs::read(copy).unwrap(), b"theirs");
+        assert_eq!(store.get().unwrap(), Some((ours, 3)));
 
         fs::remove_dir_all(vault.parent().unwrap()).ok();
     }

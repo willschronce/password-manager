@@ -1,12 +1,15 @@
-
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use password_manager::sync::{
-    self, Force, HttpStore, ServerStorage, SyncError, SyncOutcome, SyncState, VERSION_HEADER,
-    VaultStore, handle,
+    self, Force, HttpStore, ServerStorage, SyncError, SyncOutcome, SyncState, VaultStore, serve,
 };
-use tiny_http::{Header, Response, Server};
+use password_manager::{KdfParams, Vault};
 
 fn start_server(token: Option<String>) -> (String, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
@@ -17,48 +20,27 @@ fn start_server(token: Option<String>) -> (String, PathBuf) {
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let server = Server::http("127.0.0.1:0").expect("bind a free port");
-    let port = server.server_addr().to_ip().unwrap().port();
-    let storage = ServerStorage::new(dir.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    let port = listener.local_addr().unwrap().port();
+    let data = dir.clone();
 
-    thread::spawn(move || {
-        for mut request in server.incoming_requests() {
-            let method = request.method().as_str().to_string();
-            let url = request.url().to_string();
-            let auth = header(&request, "Authorization");
-            let base = header(&request, "X-Vault-Base-Version");
-            let mut body = Vec::new();
-            request.as_reader().read_to_end(&mut body).unwrap();
-
-            let out = handle(
-                &storage,
-                token.as_deref(),
-                &method,
-                &url,
-                auth.as_deref(),
-                base.as_deref(),
-                &body,
-            );
-            let mut resp = Response::from_data(out.body).with_status_code(out.status);
-            if let Some(v) = out.version {
-                resp.add_header(
-                    Header::from_bytes(VERSION_HEADER.as_bytes(), v.to_string().as_bytes())
-                        .unwrap(),
-                );
-            }
-            let _ = request.respond(resp);
-        }
-    });
+    thread::spawn(move || serve(listener, ServerStorage::new(data), token));
 
     (format!("http://127.0.0.1:{port}"), dir)
 }
 
-fn header(request: &tiny_http::Request, name: &str) -> Option<String> {
-    request
-        .headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
+fn send_raw(url: &str, request: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream
+}
+
+fn status_line(stream: TcpStream) -> String {
+    let mut line = String::new();
+    // A server that hangs up instead of answering leaves this empty.
+    let _ = BufReader::new(stream).read_line(&mut line);
+    line
 }
 
 #[test]
@@ -89,12 +71,13 @@ fn two_devices_sync_through_the_server() {
     let a_dir = std::env::temp_dir().join(format!("pm-dev-a-{}", std::process::id()));
     std::fs::create_dir_all(&a_dir).unwrap();
     let a_vault = a_dir.join("v.pmv");
-    std::fs::write(&a_vault, b"vault-from-A").unwrap();
+    let from_a = Vault::create("test", KdfParams::fast_for_tests()).unwrap().to_bytes().unwrap();
+    std::fs::write(&a_vault, &from_a).unwrap();
     let mut a_state = SyncState { url: url.clone(), ..Default::default() };
     let store_a = HttpStore::new(&url, None);
     assert_eq!(
         sync::sync(&store_a, &a_vault, &mut a_state, Force::Auto).unwrap(),
-        SyncOutcome::Pushed { version: 1 }
+        SyncOutcome::Pushed { version: 1, backed_up: None }
     );
 
     // Device B: brand new, no vault yet. A plain sync pulls A's copy down.
@@ -105,7 +88,7 @@ fn two_devices_sync_through_the_server() {
     let store_b = HttpStore::new(&url, None);
     let outcome = sync::sync(&store_b, &b_vault, &mut b_state, Force::Auto).unwrap();
     assert_eq!(outcome, SyncOutcome::Pulled { version: 1, backed_up: None });
-    assert_eq!(std::fs::read(&b_vault).unwrap(), b"vault-from-A");
+    assert_eq!(std::fs::read(&b_vault).unwrap(), from_a);
 
     std::fs::remove_dir_all(&a_dir).ok();
     std::fs::remove_dir_all(&b_dir).ok();
@@ -117,10 +100,134 @@ fn a_token_keeps_strangers_out() {
 
     // Wrong/no token: the server refuses.
     let no_token = HttpStore::new(&url, None);
-    assert!(matches!(no_token.get(), Err(SyncError::Server(_))));
+    assert!(matches!(no_token.get(), Err(SyncError::Server(m)) if m.contains("access token")));
 
     // Right token: it works.
     let with_token = HttpStore::new(&url, Some("the-secret".into()));
     assert_eq!(with_token.get().unwrap(), None);
     assert_eq!(with_token.put(0, b"secret-blob").unwrap(), 1);
+}
+
+#[test]
+fn the_server_wont_open_to_the_network_without_a_token() {
+    let mut server = Command::new(env!("CARGO_BIN_EXE_pm-server"))
+        .args(["--addr", "0.0.0.0:0"])
+        .env_remove("PM_SERVER_TOKEN")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break Some(status);
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            server.kill().unwrap();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut error = String::new();
+    server.stderr.take().unwrap().read_to_string(&mut error).unwrap();
+
+    assert!(status.is_some_and(|s| !s.success()), "it should refuse to start");
+    assert!(error.contains("PM_SERVER_TOKEN"), "got: {error}");
+}
+
+#[test]
+fn an_upload_that_never_arrives_does_not_block_the_server() {
+    let (url, _dir) = start_server(Some("the-secret".into()));
+    let stalled = |auth: &str| {
+        send_raw(
+            &url,
+            &format!(
+                "PUT /vault HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}X-Vault-Base-Version: 0\r\n\
+                 Content-Length: 1000000\r\n\r\n"
+            ),
+        )
+    };
+    let _stranger = stalled("");
+    let _member = stalled("Authorization: Bearer the-secret\r\n");
+    thread::sleep(Duration::from_millis(200));
+
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        sender.send(HttpStore::new(&url, Some("the-secret".into())).get().unwrap()).unwrap();
+    });
+    let answer = receiver.recv_timeout(Duration::from_secs(2));
+    assert_eq!(answer.expect("the server should still answer"), None);
+}
+
+#[test]
+fn an_oversized_upload_is_refused_without_being_sent() {
+    let (url, _dir) = start_server(None);
+    let request = "PUT /vault HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Vault-Base-Version: 0\r\n\
+                   Content-Length: 20000000\r\n\r\n";
+    assert!(status_line(send_raw(&url, request)).contains(" 413 "));
+}
+
+#[test]
+fn a_cut_off_upload_is_not_stored() {
+    let (url, _dir) = start_server(None);
+    let store = HttpStore::new(&url, None);
+    store.put(0, b"whole").unwrap();
+
+    let part = "x".repeat(2000);
+    let request = format!(
+        "PUT /vault HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Vault-Base-Version: 1\r\n\
+         Content-Length: 5000\r\n\r\n{part}"
+    );
+    let stream = send_raw(&url, &request);
+    stream.shutdown(Shutdown::Write).unwrap();
+    // The answer, or the closed connection, means the server is done with it.
+    let answer = status_line(stream);
+
+    assert!(!answer.contains(" 200 "), "got: {answer}");
+    assert_eq!(store.get().unwrap(), Some((b"whole".to_vec(), 1)));
+}
+
+#[test]
+fn a_web_page_cannot_reach_a_server_without_a_token() {
+    let (url, _dir) = start_server(None);
+    let get = |host: &str, extra: &str| {
+        status_line(send_raw(&url, &format!("GET /vault HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n")))
+    };
+    assert!(get("evil.example:8080", "").contains(" 403 "));
+    assert!(get("127.0.0.1", "Origin: http://evil.example\r\n").contains(" 403 "));
+    assert!(get("127.0.0.1", "").contains(" 404 "));
+}
+
+// What pm-cli v0.10.0 puts on the wire.
+#[test]
+fn a_v0_10_client_can_still_sync() {
+    let (url, _dir) = start_server(Some("the-secret".into()));
+    let host = url.strip_prefix("http://").unwrap();
+    let common = format!(
+        "Host: {host}\r\nUser-Agent: ureq/2.12.1\r\nAccept: */*\r\n\
+         Authorization: Bearer the-secret\r\n"
+    );
+    let get = || status_line(send_raw(&url, &format!("GET /vault HTTP/1.1\r\n{common}\r\n")));
+    let put = |base: u64| {
+        let request = format!(
+            "PUT /vault HTTP/1.1\r\n{common}X-Vault-Base-Version: {base}\r\n\
+             Content-Length: 5\r\n\r\nvault"
+        );
+        let mut stream = send_raw(&url, &request);
+        let mut answer = String::new();
+        while !answer.contains("\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            answer.push(byte[0].into());
+        }
+        answer.to_lowercase()
+    };
+
+    assert!(get().contains(" 404 "));
+    let first = put(0);
+    assert!(first.contains(" 200 ") && first.contains("x-vault-version: 1\r\n"), "{first}");
+    let stale = put(0);
+    assert!(stale.contains(" 409 ") && stale.contains("x-vault-version: 1\r\n"), "{stale}");
+    assert!(put(1).contains("x-vault-version: 2\r\n"));
+    assert!(get().contains(" 200 "));
 }

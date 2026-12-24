@@ -2,6 +2,7 @@
 name = "password-manager"
 version = "0.10.0"
 edition = "2024"
+rust-version = "1.89"
 # `cargo run` starts the CLI, which needs no display; `cargo run --bin pm`
 # starts the desktop app.
 default-run = "pm-cli"
@@ -35,9 +36,8 @@ rpassword = "7"
 # Clipboard with a timed clear, used by both apps.
 arboard = "3"
 
-# Sync: a small blocking server and client. TLS is enabled for the breach
-# check, which talks HTTPS; sync itself works over plain HTTP.
-tiny_http = "0.12"
+# The client side of sync. TLS is enabled for the breach check, which talks
+# HTTPS; sync itself works over plain HTTP.
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
 
 # YubiKey challenge-response, behind `--features yubikey`.
@@ -52,12 +52,14 @@ include_dir = "0.7"
 # FIDO2 hmac-secret over USB HID, behind `--features fido2`.
 ctap-hid-fido2 = { version = "3", optional = true }
 
-# File picker for the Import button (src/gui.rs).
-rfd = { version = "0.18", default-features = false }
-
 # System tray icon and menu, Windows only.
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
+
+# The file picker behind Import. On Linux it needs a desktop toolkit chosen at
+# build time, so there the import runs from pm-cli instead.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rfd = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 # Only for `cargo run --example gen-logo`.
@@ -83,3 +85,11 @@ path = "src/server.rs"
 # Argon2 is slow on purpose; optimize it even in debug builds so tests stay fast.
 [profile.dev.package.argon2]
 opt-level = 3
+
+# Stop on integer overflow in this project's own code instead of wrapping.
+# Dependencies keep their defaults, so Argon2 stays as fast as before.
+[profile.release]
+overflow-checks = true
+
+[profile.release.package."*"]
+overflow-checks = false
