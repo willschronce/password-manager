@@ -6,6 +6,7 @@ mod format;
 mod generator;
 mod hardware;
 pub mod health;
+pub mod import;
 pub mod location;
 pub mod logo;
 mod session;

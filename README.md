@@ -159,6 +159,10 @@ to the clipboard (cleared automatically after 20 seconds), and lock the vault.
 It auto-locks after five idle minutes. A login that has a two-factor secret
 shows its current 6-digit code with a countdown and a **Copy** button.
 
+The **Import** button brings in logins from another password manager. Pick the
+CSV file you exported, check the question it asks ("Import 42 logins, skip 3
+duplicates?"), and confirm. See [Import from another password manager](#import-from-another-password-manager).
+
 The **Sync** button syncs your vault with a server you run, in one click,
 without the command line. Enter the server's address once, then **Sync now**.
 If both your copy and the server's changed since the last sync, it asks which
@@ -202,6 +206,7 @@ pm-cli totp Email --set             # add a two-factor secret to a login
 pm-cli totp Email                   # show its current 6-digit code
 pm-cli health                       # flag weak, reused or old passwords
 pm-cli health --check-breaches      # also check against known breaches (opt-in)
+pm-cli import passwords.csv         # bring in logins from a Chrome, Firefox or Bitwarden export
 pm-cli sync --url http://host:8080  # set a sync server and sync (see "Sync" below)
 pm-cli passwd                       # change the master password
 pm-cli remove Bank                  # delete a login
@@ -225,6 +230,7 @@ appears in the other.
 | `pm-cli get NAME` | Copy the password to the clipboard for 20 seconds (`--show` prints it) |
 | `pm-cli totp NAME` | Show the login's two-factor code (`--set` adds a secret, `--remove` clears it) |
 | `pm-cli health` | Flag weak, reused or old passwords (`--check-breaches` also checks Have I Been Pwned) |
+| `pm-cli import FILE` | Import a Chrome/Edge, Firefox or Bitwarden CSV export (`--yes` skips the question) |
 | `pm-cli sync` | Sync with your server (`--url` sets it; `--push` / `--pull` resolve a conflict) |
 | `pm-cli remove NAME` | Delete a login |
 | `pm-cli restore` | List backups by date and restore the one you pick |
@@ -269,6 +275,29 @@ Things to know:
 - The backups are on the same disk as the password file. They protect against
   mistakes, not against a lost or broken computer. Keep a copy somewhere else for
   that.
+
+## Import from another password manager
+
+Export your logins from the other manager as a CSV file, then import it with the
+**Import** button in the desktop app or `pm-cli import FILE`. These exports are
+recognised from their header row:
+
+| From | How to export | Notes |
+|---|---|---|
+| Chrome and Edge | Settings, Passwords, Export passwords | Name, address, username, password and note |
+| Firefox | Passwords page, menu, Export passwords | Named after the site, since Firefox has no name |
+| Bitwarden | Tools, Export vault, format `.csv` | Logins only; notes, cards and identities are skipped. A two-factor secret is kept |
+
+Before anything is saved, you're asked a question such as "Import 42 logins,
+skip 3 duplicates?". A login counts as a duplicate when its site, username and
+password all match one already in the vault, or one earlier in the same file.
+Rows with no password are skipped too. If an imported login has the same name as
+a different one you already have, it's saved as "Name (username)" or "Name (2)"
+so nothing is replaced.
+
+The export file holds your passwords unencrypted, so **delete it as soon as the
+import finishes** (and empty the Recycle Bin). Import only reads the file: it
+isn't copied, and its contents are never logged or shown in an error message.
 
 ## Password health
 
@@ -475,6 +504,7 @@ password-manager/
 │   ├── generator.rs        random password generation
 │   ├── totp.rs             two-factor (TOTP) code generation
 │   ├── health.rs           weak/reused/old checks and the breach lookup
+│   ├── import.rs           CSV import from Chrome/Edge, Firefox and Bitwarden
 │   ├── browser.rs          the local connector the browser extension talks to
 │   ├── sync.rs             sync protocol, client, server storage
 │   ├── clipboard.rs        copy with timed clear
@@ -492,7 +522,8 @@ password-manager/
 │   ├── protection_tests.rs auto-lock, hardware key, password change
 │   ├── sync_tests.rs       end-to-end sync over real HTTP
 │   ├── backup_tests.rs     backups, pruning, restore and moving an old file
-│   └── cli_tests.rs        end-to-end tests of the pm-cli binary
+│   ├── cli_tests.rs        end-to-end tests of the pm-cli binary
+│   └── fixtures/           small fake CSV exports used by the import tests
 ├── examples/
 │   ├── demo.rs             a short end-to-end example
 │   └── gen-logo.rs         writes docs/logo.png from the app's logo code
@@ -508,7 +539,6 @@ command line).
 
 - **Expanded security tests:** per-field tamper tests and a fuzz test for the
   file parser.
-- **Import:** read CSV exports from other password managers.
 - **HTTPS for hosted sync:** the sync server speaks plain HTTP today, which is
   fine on your own machine. Add TLS so it can be run safely on the open
   internet.

@@ -52,6 +52,9 @@ include_dir = "0.7"
 # FIDO2 hmac-secret over USB HID, behind `--features fido2`.
 ctap-hid-fido2 = { version = "3", optional = true }
 
+# File picker for the Import button (src/gui.rs).
+rfd = { version = "0.18", default-features = false }
+
 # System tray icon and menu, Windows only.
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"

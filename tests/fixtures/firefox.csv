@@ -1,0 +1,3 @@
+"url","username","password","httpRealm","formActionOrigin","guid","timeCreated","timeLastUsed","timePasswordChanged"
+"https://mail.example.com","bob@example.com","fake-firefox-pass-1","","https://mail.example.com","{00000000-0000-0000-0000-000000000001}","1700000000000","1700000000000","1700000000000"
+"https://www.chat.example.net","bob","fake-firefox-pass-2","","https://www.chat.example.net","{00000000-0000-0000-0000-000000000002}","1700000000000","1700000000000","1700000000000"
