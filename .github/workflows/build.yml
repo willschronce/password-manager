@@ -14,80 +14,121 @@ permissions:
   contents: read
 
 jobs:
+  # Dependencies run their own code while building, so this job gets a read-only
+  # token and leaves no copy of it on disk.
   windows:
     name: Build and test on Windows
     runs-on: windows-latest
 
     steps:
       - name: Get the code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # fido2 is included so that code is compiled and tested on Windows too.
-      - name: Run the tests
-        run: cargo test --release --features fido2
+      - name: Show the compiler version
+        run: rustc -Vv
 
-      - name: Build the apps
-        run: cargo build --release --features fido2 --bin pm --bin pm-cli --bin pm-server
+      # This also builds the three programs, and the command line tests run
+      # pm-cli.exe itself. There is no second build, so the files published below
+      # are the ones tested here. fido2 is included because the download has it.
+      - name: Build the apps and run the tests
+        run: cargo test --release --locked --features fido2
 
-      - name: Save the .exe files
-        uses: actions/upload-artifact@v4
+      - name: Check how the .exe files were linked
+        run: python .github/workflows/check_exe.py target/release/pm.exe target/release/pm-cli.exe target/release/pm-server.exe
+
+      - name: Collect the release files
+        shell: pwsh
+        run: |
+          $tools = "dist/pm-command-line-tools"
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          Copy-Item target/release/pm.exe        dist
+          Copy-Item target/release/pm-cli.exe    $tools
+          Copy-Item target/release/pm-server.exe $tools
+          Copy-Item release/COMMAND_LINE_TOOLS.txt "$tools/README.txt"
+          Compress-Archive -Path $tools -DestinationPath dist/pm-command-line-tools.zip -Force
+
+      - name: Save the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: password-manager-windows
           path: |
-            target/release/pm.exe
-            target/release/pm-cli.exe
-            target/release/pm-server.exe
+            dist/pm.exe
+            dist/pm-command-line-tools.zip
+          if-no-files-found: error
 
+  # This job can write to the repository, so it only handles the finished files:
+  # no cargo, and nothing from the build is run here.
   release:
     name: Publish a release when the version changes
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [windows]
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Get the code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read the version
         id: version
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
-          if gh release view "v$version" > /dev/null 2>&1; then
-            echo "new=false" >> "$GITHUB_OUTPUT"
-            echo "v$version is already released; nothing to do."
-          else
-            echo "new=true" >> "$GITHUB_OUTPUT"
-            echo "v$version has no release yet; will publish one."
+          version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The version in Cargo.toml must look like 1.2.3."
+            exit 1
           fi
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "$tag is already released; nothing to do."
+            exit 0
+          fi
+          # A release reuses an existing tag, even one on different code.
+          if tagged=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha 2> /dev/null) && [[ "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $tag already exists on another commit."
+            exit 1
+          fi
+          echo "new=true" >> "$GITHUB_OUTPUT"
+          echo "$tag has no release yet; will publish one."
 
       # The remaining steps only run for a version that has no release yet.
-      - name: Build the apps
+      - name: Get the tested files
         if: steps.version.outputs.new == 'true'
-        run: cargo build --release --features fido2 --bin pm --bin pm-cli --bin pm-server
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: password-manager-windows
+          path: dist
 
-      - name: Build the optional tools zip
+      - name: Record where the files were built
         if: steps.version.outputs.new == 'true'
-        shell: pwsh
-        run: |
-          $tools = "pm-command-line-tools"
-          New-Item -ItemType Directory -Force -Path $tools | Out-Null
-          Copy-Item target/release/pm-cli.exe    $tools
-          Copy-Item target/release/pm-server.exe $tools
-          Copy-Item release/COMMAND_LINE_TOOLS.txt "$tools/README.txt"
-          Compress-Archive -Path $tools -DestinationPath pm-command-line-tools.zip -Force
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/pm.exe
+            dist/pm-command-line-tools.zip
 
       - name: Publish the release
         if: steps.version.outputs.new == 'true'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: >
-          gh release create "${{ steps.version.outputs.tag }}"
-          target/release/pm.exe
-          pm-command-line-tools.zip
+          gh release create "$TAG"
+          dist/pm.exe
+          dist/pm-command-line-tools.zip
           --target "$GITHUB_SHA"
-          --title "pm ${{ steps.version.outputs.tag }}"
+          --title "pm $TAG"
           --notes "Main download: pm.exe. Double-click it to run, no installer and nothing to unzip. The browser extension is built in: open the app, click Browser extension, and use Save to write the extension folder out for Chrome, Edge or Firefox. Optional, for people who want the terminal tools: pm-command-line-tools.zip holds pm-cli.exe (the command line) and pm-server.exe (the sync server). Most people don't need it. The two Source code links below are added by GitHub. See CHANGELOG.md for what changed."

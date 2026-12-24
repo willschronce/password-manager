@@ -1,6 +1,14 @@
 /target
+# Password files, and the token, sync, lock and conflict files beside them.
 *.vault
-*.vault.tmp
+*.vault.*
 *.pmv
-*.pmv.tmp
+*.pmv.*
 *.conflict-*
+# What pm-server stores, and the extension folders the app writes out.
+pm-server-data/
+vault-data/
+pm-extension-*/
+# Password exports from browsers and other managers.
+*.csv
+!/tests/fixtures/*.csv

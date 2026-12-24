@@ -1,0 +1,8 @@
+# The Windows programs must not take DLLs from the folder they sit in, because
+# that is often Downloads. crt-static builds the C runtime in, so there is no
+# VCRUNTIME140.dll to find. The linker flag makes Windows 10 1607 and later look
+# for the remaining linked DLLs in System32 only.
+#
+# A RUSTFLAGS environment variable replaces these flags instead of adding to them.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
