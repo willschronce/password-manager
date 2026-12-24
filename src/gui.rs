@@ -3,25 +3,41 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
+use std::rc::Rc;
+#[cfg(any(windows, target_os = "macos"))]
+use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
+#[cfg(any(windows, target_os = "macos"))]
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui;
 use include_dir::{Dir, include_dir};
 use zeroize::Zeroizing;
 
+use password_manager::backup::{Backup, Listing};
+use password_manager::clipboard::{Clearing, CopiedSecret};
+use password_manager::import::{self, ImportError, ImportPlan, Outcome, ParsedCsv};
+use password_manager::printable::printable;
+use password_manager::sync::{self, Force, HttpStore, SyncError, SyncOutcome, SyncState};
 use password_manager::{
     DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, KdfParams,
-    PasswordOptions, Session, Vault, VaultError, backup, browser, clipboard, connect_hardware_key,
-    default_hardware_method, generate_password_with, health, location,
+    PasswordOptions, Session, Updated, Vault, VaultError, backup, browser, clipboard,
+    connect_hardware_key, default_hardware_method, generate_password_with, health, location, totp,
 };
 
 const MIN_MASTER_LENGTH: usize = 12;
 
 const HIDDEN: &str = "••••••••••••";
 
-const VALUE_WIDTH: f32 = 240.0;
+// The top bar and the browser extension pop-up just fit in this.
+const FULL_MIN_SIZE: [f32; 2] = [760.0, 520.0];
+
+const LAST_TRY: Duration = Duration::from_secs(3);
+
+// On Linux a file picker needs a desktop toolkit chosen at build time.
+const HAS_FILE_PICKER: bool = cfg!(any(windows, target_os = "macos"));
 
 static EXTENSION_FILES: Dir = include_dir!("$CARGO_MANIFEST_DIR/extension");
 
@@ -36,6 +52,19 @@ impl ExtensionFlavor {
         match self {
             ExtensionFlavor::Chromium => "pm-extension-chrome",
             ExtensionFlavor::Firefox => "pm-extension-firefox",
+        }
+    }
+
+    fn how_to_load(self) -> &'static str {
+        match self {
+            ExtensionFlavor::Chromium => {
+                "In Chrome or Edge, open the extensions page, turn on Developer mode, and use Load \
+                 unpacked to pick that folder."
+            }
+            ExtensionFlavor::Firefox => {
+                "In Firefox, open about:debugging, choose This Firefox, then Load Temporary \
+                 Add-on, and pick manifest.json in that folder."
+            }
         }
     }
 }
@@ -77,20 +106,12 @@ fn embedded_files<'a>(dir: &'a Dir<'a>) -> Vec<&'a include_dir::File<'a>> {
     files
 }
 
-fn extension_save_parent() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 // The Windows system tray.
 //
 // On Windows the app lives in the tray (the little icons next to the clock)
-// instead of sitting in the taskbar all the time. The window starts hidden;
-// a left-click on the tray icon opens it, closing the window hides it back to
-// the tray (and locks the vault), and a right-click menu has Show and Quit.
+// instead of sitting in the taskbar all the time. A left-click on the tray icon
+// opens the window, closing it hides it back to the tray (and locks the vault),
+// and a right-click menu has Show and Quit.
 //
 // All of this is Windows-only. On macOS and Linux the app is an ordinary
 // window: nothing in this module is compiled there, so those builds need no
@@ -172,37 +193,32 @@ mod tray {
 }
 
 fn main() -> eframe::Result {
+    location::load_dlls_from_system32_only();
+
     // An optional file name after the program name picks the vault file.
     let startup = location::startup(std::env::args_os().nth(1).map(PathBuf::from));
     let vault_path = startup.vault.display().to_string();
 
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_title("Password Manager")
         .with_inner_size([860.0, 560.0])
-        .with_min_inner_size([600.0, 420.0])
+        .with_min_inner_size(FULL_MIN_SIZE)
         .with_icon(egui::IconData {
             rgba: password_manager::logo::rgba(256),
             width: 256,
             height: 256,
         });
 
-    // On Windows the app starts hidden in the system tray; the tray icon
-    // opens the window. Everywhere else it opens as a normal window.
-    #[cfg(windows)]
-    {
-        viewport = viewport.with_visible(false);
-    }
-
     let options = eframe::NativeOptions { viewport, ..Default::default() };
 
     eframe::run_native(
         "Password Manager",
         options,
-        Box::new(move |_creation_context| {
+        Box::new(move |creation| {
             #[cfg_attr(not(windows), allow(unused_mut))]
-            let mut app = App::new(vault_path);
+            let mut app = App::new(creation.egui_ctx.clone(), vault_path);
             app.moved_notice = startup.message;
+            app.others = startup.others;
             // The tray icon has to be made on the window's own thread.
             #[cfg(windows)]
             {
@@ -216,25 +232,43 @@ fn main() -> eframe::Result {
 // The app's state: everything the window needs to remember between redraws.
 
 struct App {
+    ctx: egui::Context,
     vault_path: String,
     backup_dir: PathBuf,
+    data_dir: PathBuf,
+    // Why the last save has no backup. Stays until a save has one.
+    backup_warning: Option<String>,
     moved_notice: Option<String>,
+    // Password files in places older versions used.
+    others: Vec<PathBuf>,
     start_new: bool,
     show_restore: bool,
+    locked_backups: Option<LockedBackups>,
     session: Option<Session>,
     lock_screen: LockScreen,
     main_screen: MainScreen,
     working: Option<Working>,
-    copied: Option<Copied>,
+    copied: Option<CopiedSecret>,
+    clearing: Option<Clearing>,
+    // Never written to disk. It outlives a lock, because a sync that downloads
+    // the vault locks it.
+    sync_token: Zeroizing<String>,
     connector: Option<browser::ConnectorServer>,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
     #[cfg(windows)]
-    visible: bool,
+    started: bool,
     #[cfg(windows)]
     quitting: bool,
     #[cfg(windows)]
     compact: bool,
+}
+
+// Kept as long as the lock screen is about the same file.
+struct LockedBackups {
+    path: String,
+    exists: bool,
+    listing: Rc<Listing>,
 }
 
 #[derive(Default)]
@@ -255,20 +289,67 @@ struct MainScreen {
     editor: Option<Editor>,
     confirm_delete: Option<String>,
     message: Option<(String, bool)>,
-    unsaved: bool,
+    replaced: Option<Replaced>,
+    change_master: Option<ChangeMaster>,
     health: Option<HealthView>,
     connector_panel: bool,
-    restore_panel: bool,
+    extension_saved: Option<(ExtensionFlavor, PathBuf)>,
+    // Counting the logins decrypts every backup, so this is made once, when the
+    // pop-up opens.
+    restore_panel: Option<Listing>,
     sync_panel: bool,
     sync: SyncView,
-    /// `Some` while the import pop-up is open.
     import: Option<ImportView>,
 }
 
-/// The import pop-up: the question before importing, then a reminder after.
+// The password file is gone, or is one this window's key can't open. Nothing can
+// be saved to it, and this window may hold the only good copy.
+#[derive(Default)]
+struct Replaced {
+    result: Option<(String, bool)>,
+}
+
+#[derive(Default)]
+struct ChangeMaster {
+    current: Zeroizing<String>,
+    new: Zeroizing<String>,
+    confirm: Zeroizing<String>,
+    has_focus: bool,
+    error: Option<String>,
+    step: ChangeStep,
+}
+
+#[derive(Default)]
+enum ChangeStep {
+    #[default]
+    Asking,
+    Running(Working),
+    Changed(OldCopies),
+}
+
+// What the old master password still opens after a change.
+#[derive(Default)]
+struct OldCopies {
+    backups: Vec<Backup>,
+    elsewhere: usize,
+    // Whether the saved file opened again.
+    checked: bool,
+    synced: bool,
+    connected: bool,
+    result: Option<(String, bool)>,
+}
+
 enum ImportView {
-    Preview { file: String, plan: password_manager::import::ImportPlan },
-    Done { file: String, added: usize },
+    Picking(mpsc::Receiver<Option<PickedCsv>>),
+    // `details` is one line for each thing left out or already known.
+    Preview { file: String, plan: ImportPlan, details: String, error: Option<String> },
+    Nothing { text: String, details: String },
+    Done { file: String, outcome: Outcome },
+}
+
+struct PickedCsv {
+    file: String,
+    parsed: Result<ParsedCsv, ImportError>,
 }
 
 #[derive(Default)]
@@ -283,13 +364,17 @@ enum SyncStatus {
     Idle,
     Running(mpsc::Receiver<SyncReply>),
     Done(String),
-    Conflict,
+    Question {
+        text: String,
+        can_keep_server: bool,
+    },
     Failed(String),
 }
 
+#[derive(Debug)]
 enum SyncReply {
     Done { line: String, relock: bool },
-    Conflict,
+    Question { text: String, can_keep_server: bool },
     Failed(String),
 }
 
@@ -303,7 +388,7 @@ struct HealthView {
 enum BreachStatus {
     #[default]
     Idle,
-    Running(mpsc::Receiver<Result<Vec<(String, u64)>, String>>),
+    Running(health::BreachCheck),
     Done {
         checked: usize,
         breached: usize,
@@ -313,13 +398,17 @@ enum BreachStatus {
 }
 
 struct Editor {
-    original_name: Option<String>,
+    // The login as it was when it was opened here. None for a new one.
+    original: Option<Entry>,
     entry: Entry,
     show_password: bool,
     generate_length: usize,
     gen_digits: bool,
     gen_symbols: bool,
     error: Option<String>,
+    // What a save that failed tried to write. It gets one more try before the
+    // idle lock.
+    failed: Option<Entry>,
     focus_name: bool,
 }
 
@@ -328,15 +417,31 @@ struct Working {
     message: &'static str,
 }
 
-struct Copied {
-    clipboard: arboard::Clipboard,
-    secret: Zeroizing<String>,
-    clear_at: Instant,
-}
+impl Working {
+    fn start(
+        ctx: &egui::Context,
+        message: &'static str,
+        work: impl FnOnce() -> Result<Vault, VaultError> + Send + 'static,
+    ) -> Working {
+        let (sender, result) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = work().map_err(|e| sentence(&e.to_string()));
+            let _ = sender.send(result);
+            ctx.request_repaint(); // wake the window up to show the result
+        });
+        Working { result, message }
+    }
 
-impl Drop for Copied {
-    fn drop(&mut self) {
-        clipboard::clear_if_still(&mut self.clipboard, &self.secret);
+    // None while it is still busy.
+    fn finished(&self) -> Option<Result<Vault, String>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("Something went wrong. Please try again.".into()))
+            }
+        }
     }
 }
 
@@ -350,9 +455,15 @@ enum Action {
     CopyPassword(String),
     CopyUsername(String),
     CopyTotp(String),
+    CopyTyped(Zeroizing<String>),
     SaveEditor,
     CancelEditor,
-    SaveAgain,
+    SaveSeparately,
+    GoBack,
+    ShowChangeMaster,
+    HideChangeMaster,
+    ChangeMaster,
+    DeleteOldBackups,
     ShowRestorePanel,
     HideRestorePanel,
     Restore(PathBuf),
@@ -364,8 +475,9 @@ enum Action {
     StartConnector,
     StopConnector,
     CopyConnectorToken,
-    SaveExtensionChrome,
-    SaveExtensionFirefox,
+    ResetConnectorToken,
+    SaveExtension(ExtensionFlavor),
+    CopyExtensionPath,
     Import,
     ConfirmImport,
     CloseImport,
@@ -391,28 +503,51 @@ fn flyout_position(monitor: egui::Vec2, window: egui::Vec2) -> egui::Pos2 {
 }
 
 impl App {
-    fn new(vault_path: String) -> App {
+    fn new(ctx: egui::Context, vault_path: String) -> App {
         App {
+            ctx,
             vault_path,
             backup_dir: backup::default_dir(),
+            data_dir: location::data_dir(),
+            backup_warning: None,
             moved_notice: None,
+            others: Vec::new(),
             start_new: false,
             show_restore: false,
+            locked_backups: None,
             session: None,
             lock_screen: LockScreen { focus_password: true, ..LockScreen::default() },
             main_screen: MainScreen::default(),
             working: None,
             copied: None,
+            clearing: None,
+            sync_token: Zeroizing::new(std::env::var("PM_SYNC_TOKEN").unwrap_or_default()),
             connector: None,
             #[cfg(windows)]
             tray: None,
             #[cfg(windows)]
-            visible: false,
+            started: false,
             #[cfg(windows)]
             quitting: false,
             #[cfg(windows)]
             compact: true,
         }
+    }
+
+    fn locked_backups(&mut self) -> Rc<Listing> {
+        let path = self.path();
+        let exists = path.is_file();
+        let current = self
+            .locked_backups
+            .as_ref()
+            .filter(|known| known.path == self.vault_path && known.exists == exists);
+        if let Some(known) = current {
+            return known.listing.clone();
+        }
+        let listing = Rc::new(backup::listing(&path, &self.backup_dir, None));
+        self.locked_backups =
+            Some(LockedBackups { path: self.vault_path.clone(), exists, listing: listing.clone() });
+        listing
     }
 
     fn restore(&mut self, chosen: &std::path::Path) {
@@ -422,24 +557,47 @@ impl App {
             .find(|b| b.path == chosen)
             .map(|b| backup::label(b.made))
             .unwrap_or_default();
+        self.locked_backups = None;
+        // The id changes with the master password.
+        let id = |file: &std::path::Path| {
+            std::fs::read(file).ok().and_then(|bytes| Vault::id_of(&bytes).ok())
+        };
+        let other_password = id(&path).is_some_and(|now| Some(now) != id(chosen));
         match backup::restore(&path, &self.backup_dir, chosen) {
             Ok(()) => {
-                self.lock_screen.error = None;
-                self.lock(Some(format!(
+                let mut notice = format!(
                     "Restored the backup from {when}. Unlock it with the master password you \
                      had then."
-                )));
+                );
+                if other_password {
+                    notice.push_str(
+                        " If you changed that one because someone may know it, change it again now.",
+                    );
+                }
+                self.lock(Some(notice));
             }
             Err(e) => {
                 let message = format!("Couldn't restore that backup: {}", sentence(&e.to_string()));
                 if self.session.is_some() {
-                    self.main_screen.restore_panel = false;
+                    self.main_screen.restore_panel = None;
                     self.main_screen.message = Some((message, true));
                 } else {
                     self.lock_screen.error = Some(message);
                 }
             }
         }
+    }
+
+    fn use_other_file(&mut self, other: PathBuf) {
+        let current = self.path();
+        self.others.retain(|path| *path != other);
+        if current.is_file() {
+            self.others.push(current);
+        }
+        self.vault_path = other.display().to_string();
+        // It names the file that was in use until now.
+        self.moved_notice = None;
+        self.lock(None);
     }
 
     fn path(&self) -> PathBuf {
@@ -450,15 +608,44 @@ impl App {
         if let Some(mut session) = self.session.take() {
             session.lock();
         }
+        // Anyone can read the lock screen, so it doesn't say which login.
+        let typing = self.main_screen.editor.as_ref().is_some_and(Editor::has_changes);
+        let lost = typing.then(|| "What you typed in the open login wasn't saved.".to_string());
+        let notice = [notice, lost].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let notice = Some(notice).filter(|text| !text.is_empty());
+        // An unlock that is still running would open the vault again.
+        self.working = None;
         self.main_screen = MainScreen::default();
         self.show_restore = false;
+        self.locked_backups = None;
         self.start_new = false;
-        self.copied = None;
+        self.clear_clipboard();
         // Dropping the connector stops its thread and wipes the login snapshot,
         // so nothing is served once the vault is locked.
         self.connector = None;
-        self.lock_screen.notice = notice;
-        self.lock_screen.focus_password = true;
+        self.lock_screen = LockScreen { notice, focus_password: true, ..LockScreen::default() };
+        self.forget_typed_text();
+    }
+
+    // What egui remembers about text boxes includes their earlier texts, for
+    // undo. That has notes in it, and boxes in the next editor share it.
+    fn forget_typed_text(&self) {
+        self.ctx.data_mut(|data| {
+            data.remove_by_type::<egui::text_edit::TextEditState>();
+        });
+    }
+
+    // Closing the window locks or quits, and what was typed would be gone. True
+    // the first time, so that closing it again does discard it.
+    fn typing_stops_a_close(&mut self) -> bool {
+        const WARNING: &str = "This login isn't saved yet. Save it, or close the window again to \
+                               discard what you typed.";
+        let editor = self.main_screen.editor.as_mut().filter(|editor| editor.has_changes());
+        let Some(editor) = editor.filter(|e| e.error.as_deref() != Some(WARNING)) else {
+            return false;
+        };
+        editor.error = Some(WARNING.into());
+        true
     }
 
     // The system tray (Windows only)
@@ -467,8 +654,10 @@ impl App {
     fn handle_tray(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
 
-        // No tray icon means there's nowhere to hide to, so show the window.
-        if self.tray.is_none() && !self.visible {
+        // eframe shows the window once it is drawn, even one that asks to start
+        // hidden, so it starts as the flyout.
+        if !self.started {
+            self.started = true;
             self.show_window(ctx);
         }
 
@@ -477,6 +666,7 @@ impl App {
         if let Some(action) = self.tray.as_ref().map(tray::Tray::poll) {
             match action {
                 tray::Action::Show => self.show_window(ctx),
+                tray::Action::Quit if self.typing_stops_a_close() => self.enter_full(ctx),
                 tray::Action::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -489,7 +679,11 @@ impl App {
         // unless the user chose Quit from the menu.
         if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.hide_window(ctx);
+            if !self.typing_stops_a_close() {
+                self.hide_window(ctx);
+            } else if self.compact {
+                self.enter_full(ctx);
+            }
         }
 
         // Keep getting woken while hidden so a tray click opens the window
@@ -500,7 +694,6 @@ impl App {
     #[cfg(windows)]
     fn show_window(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
-        self.visible = true;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         self.enter_compact(ctx);
     }
@@ -527,9 +720,10 @@ impl App {
     fn enter_full(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
         self.compact = false;
+        self.lock_screen.focus_password = true;
         let size = egui::Vec2::from(FULL_SIZE);
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal));
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(600.0, 420.0)));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(FULL_MIN_SIZE.into()));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
             let x = ((monitor.x - size.x) / 2.0).max(0.0);
@@ -542,7 +736,6 @@ impl App {
     #[cfg(windows)]
     fn hide_window(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
-        self.visible = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.lock(None);
     }
@@ -584,15 +777,10 @@ impl App {
 
     fn start_create(&mut self, ctx: &egui::Context) {
         let path = self.path();
+        let backups = self.backup_dir.clone();
         let screen = &mut self.lock_screen;
-        if screen.master.chars().count() < MIN_MASTER_LENGTH {
-            screen.error = Some(format!(
-                "Please use at least {MIN_MASTER_LENGTH} characters. A few random words work well."
-            ));
-            return;
-        }
-        if screen.master.as_str() != screen.confirm.as_str() {
-            screen.error = Some("The two passwords don't match.".to_string());
+        if let Some(problem) = new_master_problem(&screen.master, &screen.confirm) {
+            screen.error = Some(problem);
             return;
         }
 
@@ -607,13 +795,15 @@ impl App {
         self.run_in_background(ctx, message, move || {
             let key: Option<Box<dyn HardwareKey>> =
                 if use_key { Some(connect_hardware_key(default_hardware_method())?) } else { None };
-            let vault = Vault::create_with_key(&master, KdfParams::recommended(), key.as_deref())?;
-            // Check again right before saving, so we never replace a vault
-            // that appeared in the meantime.
-            if path.exists() {
-                return Err(VaultError::Internal("a file with that name already exists"));
-            }
-            vault.save_to_file(&path)?;
+            let mut vault =
+                Vault::create_with_key(&master, KdfParams::recommended(), key.as_deref())?;
+            // Fails if a password file appeared here in the meantime.
+            vault.save_in(&path, &backups).map_err(|e| match e {
+                VaultError::ChangedOnDisk => VaultError::Refused(
+                    "a password file appeared there in the meantime, so nothing was saved".into(),
+                ),
+                e => e,
+            })?;
             Ok(vault)
         });
     }
@@ -626,24 +816,12 @@ impl App {
     ) {
         self.lock_screen.error = None;
         self.lock_screen.notice = None;
-        let (sender, receiver) = mpsc::channel();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let result = work().map_err(|e| sentence(&e.to_string()));
-            let _ = sender.send(result);
-            ctx.request_repaint(); // wake the window up to show the result
-        });
-        self.working = Some(Working { result: receiver, message });
+        self.working = Some(Working::start(ctx, message, work));
     }
 
     fn check_background_work(&mut self) {
-        let Some(working) = &self.working else { return };
-        let result = match working.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return, // still busy
-            Err(TryRecvError::Disconnected) => {
-                Err("Something went wrong. Please try again.".into())
-            }
+        let Some(result) = self.working.as_ref().and_then(Working::finished) else {
+            return;
         };
         self.working = None;
         match result {
@@ -662,24 +840,18 @@ impl App {
         let Some(hv) = self.main_screen.health.as_mut() else {
             return;
         };
-        let BreachStatus::Running(receiver) = &hv.breach else {
+        let BreachStatus::Running(check) = &hv.breach else {
             return;
         };
-        match receiver.try_recv() {
-            Ok(Ok(results)) => {
-                let total = hv.report.len();
-                let counts: std::collections::HashMap<String, u64> = results.into_iter().collect();
-                let mut answered = 0;
-                for row in hv.report.iter_mut() {
-                    if let Some(&count) = counts.get(&row.name) {
-                        row.breached = Some(count);
-                        answered += 1;
-                    }
-                }
-                let breached =
-                    hv.report.iter().filter(|r| r.breached.is_some_and(|c| c > 0)).count();
-                hv.breach =
-                    BreachStatus::Done { checked: answered, breached, unchecked: total - answered };
+        match check.try_recv() {
+            Ok(Ok(answers)) => {
+                health::apply_breach_answers(&mut hv.report, &answers);
+                let summary = health::summarize(&hv.report);
+                hv.breach = BreachStatus::Done {
+                    checked: answers.len(),
+                    breached: summary.breached,
+                    unchecked: summary.unchecked,
+                };
             }
             Ok(Err(message)) => hv.breach = BreachStatus::Failed(message),
             Err(TryRecvError::Empty) => {} // still working
@@ -702,14 +874,71 @@ impl App {
         };
         match reply {
             SyncReply::Done { line, relock: false } => {
-                self.main_screen.sync.status = SyncStatus::Done(line);
+                self.show_sync_result(SyncStatus::Done(line));
             }
             SyncReply::Done { line, relock: true } => {
-                self.lock(Some(format!("{line} Unlock again to see the latest.")));
+                let typing = self.main_screen.editor.as_ref().is_some_and(Editor::has_changes);
+                if typing || self.main_screen.change_master.is_some() {
+                    self.load_download(line);
+                } else {
+                    self.lock(Some(format!("{line} Unlock again to see the latest.")));
+                }
             }
-            SyncReply::Conflict => self.main_screen.sync.status = SyncStatus::Conflict,
-            SyncReply::Failed(err) => self.main_screen.sync.status = SyncStatus::Failed(err),
+            SyncReply::Question { text, can_keep_server } => {
+                self.show_sync_result(SyncStatus::Question { text, can_keep_server });
+            }
+            SyncReply::Failed(err) => self.show_sync_result(SyncStatus::Failed(err)),
         }
+    }
+
+    // The pop-up starts afresh when it opens, so with it closed this would never
+    // be seen.
+    fn show_sync_result(&mut self, status: SyncStatus) {
+        let screen = &mut self.main_screen;
+        if !screen.sync_panel {
+            screen.message = match &status {
+                SyncStatus::Done(line) => Some((line.clone(), false)),
+                SyncStatus::Failed(why) => Some((why.clone(), true)),
+                SyncStatus::Question { .. } => {
+                    Some(("Not synced yet. Open Sync and press Sync now.".into(), true))
+                }
+                SyncStatus::Idle | SyncStatus::Running(_) => None,
+            };
+        }
+        screen.sync.status = status;
+    }
+
+    // Shows what a sync downloaded without a lock, which would throw away what
+    // was typed since the sync started.
+    fn load_download(&mut self, line: String) {
+        let path = self.path();
+        let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
+            return;
+        };
+        let screen = &mut self.main_screen;
+        if let Err(VaultError::ChangedOnDisk) = vault.reload_if_changed(&path) {
+            screen.replaced = Some(Replaced::default());
+        }
+        if let Some(server) = self.connector.as_ref() {
+            server.update_logins(Self::connector_records(vault));
+        }
+        self.show_sync_result(SyncStatus::Done(line));
+    }
+
+    fn check_import_work(&mut self) {
+        let Some(ImportView::Picking(receiver)) = &self.main_screen.import else {
+            return;
+        };
+        let picked = match receiver.try_recv() {
+            Ok(picked) => picked,
+            Err(TryRecvError::Empty) => return, // still choosing
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let vault = self.session.as_mut().and_then(|s| s.peek());
+        self.main_screen.import = match (picked, vault) {
+            (Some(picked), Some(vault)) => Some(import_view(vault, picked)),
+            _ => None,
+        };
     }
 
     // The lock screen
@@ -717,10 +946,11 @@ impl App {
     fn lock_screen_ui(&mut self, ui: &mut egui::Ui) {
         let busy = self.working.is_some();
         let exists = self.path().is_file();
-        let backups = backup::list(&self.path(), &self.backup_dir);
+        let backups = self.locked_backups();
         let mut restore_clicked = None;
         let mut unlock_clicked = false;
         let mut create_clicked = false;
+        let mut open_other = None;
 
         ui.add_space(48.0);
         ui.vertical_centered(|ui| {
@@ -749,16 +979,21 @@ impl App {
                 if let Some(moved) = &self.moved_notice {
                     ui.label(moved);
                 }
+                for other in &self.others {
+                    ui.add_space(4.0);
+                    // With just one, the notice above has its path.
+                    if self.moved_notice.is_none() || self.others.len() > 1 {
+                        ui.weak(format!("Also on this computer: {}", other.display()));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Open this one")).clicked() {
+                        open_other = Some(other.clone());
+                    }
+                }
                 ui.add_space(10.0);
 
                 if exists {
                     ui.label("Master password");
-                    let response = ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut *screen.master)
-                            .password(true)
-                            .desired_width(width),
-                    );
+                    let response = secret_box(ui, !busy, &mut screen.master, true, width, "");
                     if !busy && screen.focus_password {
                         response.request_focus();
                         screen.focus_password = false;
@@ -768,21 +1003,21 @@ impl App {
                     }
                     ui.add_space(10.0);
                     unlock_clicked |= big_button(ui, !busy, "Unlock");
-                    if !backups.is_empty() {
+                    if !backups.backups.is_empty() {
                         ui.add_space(6.0);
                         ui.toggle_value(&mut self.show_restore, "Restore from backup");
                         if self.show_restore {
-                            restore_clicked = backup_list(ui, &backups, None, !busy);
+                            restore_clicked = backup_list(ui, &backups, !busy);
                         }
                     }
-                } else if !backups.is_empty() && !self.start_new {
+                } else if !backups.backups.is_empty() && !self.start_new {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
                         "Your password file is missing from this location, but there are backups \
                          of it. Restore one instead of starting over.",
                     );
                     ui.add_space(8.0);
-                    restore_clicked = backup_list(ui, &backups, None, !busy);
+                    restore_clicked = backup_list(ui, &backups, !busy);
                     ui.add_space(12.0);
                     if ui.button("Start a new, empty password file instead").clicked() {
                         self.start_new = true;
@@ -791,23 +1026,13 @@ impl App {
                     ui.label("There's no password file here yet, so you'll set up a new one.");
                     ui.add_space(6.0);
                     ui.label("Choose a master password");
-                    let response = ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut *screen.master)
-                            .password(true)
-                            .desired_width(width),
-                    );
+                    let response = secret_box(ui, !busy, &mut screen.master, true, width, "");
                     if !busy && screen.focus_password {
                         response.request_focus();
                         screen.focus_password = false;
                     }
                     ui.label("Type it again");
-                    let response = ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut *screen.confirm)
-                            .password(true)
-                            .desired_width(width),
-                    );
+                    let response = secret_box(ui, !busy, &mut screen.confirm, true, width, "");
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         create_clicked = true;
                     }
@@ -824,12 +1049,10 @@ impl App {
                             ),
                         );
                     } else {
-                        // This build has no security-key support, so don't offer
-                        // a box that can't work. Say how to get a build that does.
                         screen.use_hardware_key = false;
                         ui.weak(
-                            "Security-key support isn't in this build. To add it, rebuild with \
-                             cargo build --release --features fido2.",
+                            "This build can't use a security key. The README says how to \
+                             build one that can.",
                         );
                     }
                     ui.add_space(10.0);
@@ -858,6 +1081,9 @@ impl App {
         if !busy && create_clicked {
             self.start_create(ui.ctx());
         }
+        if let Some(other) = open_other {
+            self.use_other_file(other);
+        }
         if let Some(chosen) = restore_clicked {
             self.restore(&chosen);
         }
@@ -871,17 +1097,19 @@ impl App {
         let mut actions: Vec<Action> = Vec::new();
         let mut open_full = false;
         let mut unlock = false;
+        let has_backups = self.session.is_none() && !self.locked_backups().backups.is_empty();
 
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            let busy = self.working.is_some();
+            let working = self.working.as_ref().map(|working| working.message);
+            let busy = working.is_some();
             let App {
                 session,
                 main_screen: screen,
                 lock_screen,
                 copied,
                 vault_path,
-                backup_dir,
                 moved_notice,
+                others,
                 ..
             } = self;
 
@@ -904,6 +1132,20 @@ impl App {
                 // Unlocked: search and a list of logins with copy buttons.
                 let Some(vault) = session.peek() else { return };
 
+                // Before the list, which takes all the room that is left.
+                let line = match (copied, &screen.message) {
+                    (Some(copied), _) => {
+                        let left = copied.time_left().as_secs() + 1;
+                        Some((format!("Copied. Clipboard clears in {left} s."), false))
+                    }
+                    (None, message) => message.clone(),
+                };
+                if let Some((message, is_error)) = line {
+                    egui::Panel::bottom("flyout_status").show(ui, |ui| {
+                        show_message(ui, &message, is_error);
+                    });
+                }
+
                 ui.add(
                     egui::TextEdit::singleline(&mut screen.search)
                         .hint_text("Search")
@@ -920,7 +1162,7 @@ impl App {
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for entry in logins {
-                            ui.label(egui::RichText::new(&entry.name).strong());
+                            ui.label(egui::RichText::new(printable(&entry.name)).strong());
                             ui.horizontal(|ui| {
                                 if ui.small_button("Username").clicked() {
                                     actions.push(Action::CopyUsername(entry.name.clone()));
@@ -939,19 +1181,12 @@ impl App {
                         }
                     });
                 }
-
-                // A short line so a copy is never silent.
-                if let Some(copied) = copied.as_ref() {
-                    let left = copied.clear_at.saturating_duration_since(Instant::now());
-                    ui.add_space(4.0);
-                    ui.weak(format!("Copied. Clipboard clears in {} s.", left.as_secs() + 1));
-                } else if let Some((message, _)) = &screen.message {
-                    ui.add_space(4.0);
-                    ui.weak(message.as_str());
-                }
             } else {
                 if let Some(moved) = moved_notice {
                     ui.weak(moved.as_str());
+                    if !others.is_empty() {
+                        ui.weak("Open the full app to use the other one.");
+                    }
                     ui.add_space(6.0);
                 }
                 // Locked: a quick unlock if a file is already here, otherwise a
@@ -959,12 +1194,8 @@ impl App {
                 let exists = std::path::Path::new(vault_path.trim()).is_file();
                 if exists {
                     ui.label("Master password");
-                    let response = ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut *lock_screen.master)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    );
+                    let response =
+                        secret_box(ui, !busy, &mut lock_screen.master, true, f32::INFINITY, "");
                     if !busy && lock_screen.focus_password {
                         response.request_focus();
                         lock_screen.focus_password = false;
@@ -974,10 +1205,10 @@ impl App {
                     }
                     ui.add_space(8.0);
                     unlock |= big_button(ui, !busy, "Unlock");
-                    if busy {
+                    if let Some(message) = working {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Unlocking...");
+                            ui.add(egui::Label::new(message).wrap());
                         });
                     }
                     if let Some(error) = &lock_screen.error {
@@ -988,9 +1219,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.weak(notice.as_str());
                     }
-                } else if !backup::list(std::path::Path::new(vault_path.trim()), backup_dir)
-                    .is_empty()
-                {
+                } else if has_backups {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
                         "Your password file is missing, but there are backups of it.",
@@ -1021,8 +1250,9 @@ impl App {
 
         // Split `self` into its parts, so we can use the vault and the screen
         // state at the same time.
-        let App { session, main_screen: screen, copied, connector, vault_path, backup_dir, .. } =
-            self;
+        let App {
+            session, main_screen: screen, copied, connector, backup_warning, sync_token, ..
+        } = self;
         let Some(session) = session.as_mut() else {
             return;
         };
@@ -1035,10 +1265,11 @@ impl App {
             ui.horizontal(|ui| {
                 ui.heading("Password Manager");
                 ui.add_space(16.0);
+                let room = ui.available_width() - 500.0; // without the buttons
                 ui.add(
                     egui::TextEdit::singleline(&mut screen.search)
                         .hint_text("Search")
-                        .desired_width(220.0),
+                        .desired_width(room.clamp(60.0, 170.0)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Lock").clicked() {
@@ -1074,7 +1305,7 @@ impl App {
                     if ui
                         .button("Import")
                         .on_hover_text(
-                            "Bring in logins from a Chrome, Edge, Firefox or Bitwarden CSV",
+                            "Bring in logins from a Chrome, Edge, Firefox or Bitwarden CSV file",
                         )
                         .clicked()
                     {
@@ -1087,33 +1318,36 @@ impl App {
 
         // Bottom bar: idle timer, clipboard timer and messages.
         egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Locks after {} idle", clock(time_left)));
                 if let Some(copied) = copied.as_ref() {
-                    let left = copied.clear_at.saturating_duration_since(Instant::now());
                     ui.separator();
-                    ui.label(format!("Clipboard clears in {} s", left.as_secs() + 1));
+                    ui.label(format!("Clipboard clears in {} s", copied.time_left().as_secs() + 1));
                 }
                 if let Some((message, is_error)) = &screen.message {
                     ui.separator();
-                    if *is_error {
-                        ui.colored_label(ui.visuals().error_fg_color, message);
-                    } else {
-                        ui.label(message);
-                    }
-                }
-                if screen.unsaved && ui.button("Save again").clicked() {
-                    actions.push(Action::SaveAgain);
+                    show_message(ui, message, *is_error);
                 }
             });
+            if let Some(why) = backup_warning {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Your last change was saved, but {why}"),
+                );
+            }
         });
 
         // Left: the list of logins, filtered by the search box.
         egui::Panel::left("login_list").resizable(true).default_size(240.0).show(ui, |ui| {
-            ui.add_space(6.0);
-            if ui.button("Restore from backup").clicked() {
-                actions.push(Action::ShowRestorePanel);
-            }
+            egui::Panel::bottom("file_buttons").show_separator_line(false).show(ui, |ui| {
+                if ui.button("Restore from backup").clicked() {
+                    actions.push(Action::ShowRestorePanel);
+                }
+                if ui.button("Change master password").clicked() {
+                    actions.push(Action::ShowChangeMaster);
+                }
+                ui.add_space(4.0);
+            });
             ui.add_space(6.0);
             let mut logins: Vec<&Entry> =
                 vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
@@ -1130,11 +1364,10 @@ impl App {
                         .selected
                         .as_deref()
                         .is_some_and(|s| s.eq_ignore_ascii_case(&entry.name));
-                    let text = if entry.username.is_empty() {
-                        egui::RichText::new(&entry.name)
-                    } else {
-                        egui::RichText::new(format!("{}\n{}", entry.name, entry.username))
-                    };
+                    let mut text = printable(&entry.name);
+                    if !entry.username.is_empty() {
+                        text = format!("{text}\n{}", printable(&entry.username));
+                    }
                     let row = egui::Button::selectable(selected, text)
                         .min_size(egui::vec2(ui.available_width(), 0.0));
                     if ui.add(row).clicked() {
@@ -1149,10 +1382,10 @@ impl App {
             if let Some(hv) = screen.health.as_ref() {
                 health_ui(ui, hv, &mut actions);
             } else if let Some(editor) = screen.editor.as_mut() {
-                editor_ui(ui, editor, &mut actions);
+                scrolled(ui, |ui| editor_ui(ui, editor, &mut actions));
             } else if let Some(entry) = screen.selected.as_deref().and_then(|name| vault.find(name))
             {
-                details_ui(ui, entry, &mut screen.show_password, &mut actions);
+                scrolled(ui, |ui| details_ui(ui, entry, &mut screen.show_password, &mut actions));
             } else {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| match vault.entries().len() {
@@ -1168,7 +1401,10 @@ impl App {
             let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ui.ctx(), |ui| {
                 ui.set_width(300.0);
                 ui.heading("Delete this login?");
-                ui.label(format!("\"{name}\" will be removed from your passwords for good."));
+                ui.label(format!(
+                    "\"{}\" will be removed from your passwords for good.",
+                    printable(&name)
+                ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Delete").clicked() {
@@ -1187,43 +1423,10 @@ impl App {
         // The import pop-up.
         if let Some(view) = &screen.import {
             let modal = egui::Modal::new(egui::Id::unique("import")).show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
+                ui.set_width(420.0);
                 ui.heading("Import logins");
                 ui.add_space(6.0);
-                match view {
-                    ImportView::Preview { file, plan } => {
-                        ui.label(format!("{file}: a {} export.", plan.format.label()));
-                        ui.add_space(6.0);
-                        ui.strong(plan.question());
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Import").clicked() {
-                                actions.push(Action::ConfirmImport);
-                            }
-                            if ui.button("Cancel").clicked() {
-                                actions.push(Action::CloseImport);
-                            }
-                        });
-                    }
-                    ImportView::Done { file, added } => {
-                        ui.label(format!(
-                            "Imported {added} login{}.",
-                            if *added == 1 { "" } else { "s" }
-                        ));
-                        ui.add_space(6.0);
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            format!(
-                                "Delete {file} now. It holds your passwords unencrypted, and \
-                                 anyone who finds it can read them."
-                            ),
-                        );
-                        ui.add_space(10.0);
-                        if ui.button("Close").clicked() {
-                            actions.push(Action::CloseImport);
-                        }
-                    }
-                }
+                import_ui(ui, view, &mut actions);
             });
             if modal.should_close() {
                 actions.push(Action::CloseImport);
@@ -1249,12 +1452,20 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.button("Save for Chrome or Edge").clicked() {
-                            actions.push(Action::SaveExtensionChrome);
+                            actions.push(Action::SaveExtension(ExtensionFlavor::Chromium));
                         }
                         if ui.button("Save for Firefox").clicked() {
-                            actions.push(Action::SaveExtensionFirefox);
+                            actions.push(Action::SaveExtension(ExtensionFlavor::Firefox));
                         }
                     });
+                    if let Some((flavor, folder)) = &screen.extension_saved {
+                        ui.add_space(4.0);
+                        ui.label(format!("Saved to {}", folder.display()));
+                        if ui.button("Copy folder path").clicked() {
+                            actions.push(Action::CopyExtensionPath);
+                        }
+                        ui.label(flavor.how_to_load());
+                    }
                     ui.add_space(12.0);
 
                     // Step 2: run the connector and hand over the token.
@@ -1272,16 +1483,21 @@ impl App {
                         Some(server) => {
                             ui.label("On.");
                             ui.add_space(4.0);
-                            let mut token = server.token().to_string();
-                            ui.add(
-                                egui::TextEdit::singleline(&mut token)
-                                    .desired_width(320.0)
-                                    .font(egui::TextStyle::Monospace),
-                            );
+                            // Not selectable, so it is copied with the button,
+                            // which clears the clipboard afterwards.
+                            let token = egui::RichText::new(server.token()).monospace();
+                            ui.add(egui::Label::new(token).selectable(false).wrap());
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if ui.button("Copy token").clicked() {
                                     actions.push(Action::CopyConnectorToken);
+                                }
+                                if ui
+                                    .button("Reset token")
+                                    .on_hover_text("Makes a new one. The old one stops working.")
+                                    .clicked()
+                                {
+                                    actions.push(Action::ResetConnectorToken);
                                 }
                                 if ui.button("Turn off").clicked() {
                                     actions.push(Action::StopConnector);
@@ -1294,9 +1510,10 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "The files save next to pm.exe. Loading the folder in your \
-                             browser is a one-time step you do yourself; the README on the \
-                             project page has the exact steps for each browser.",
+                            "After you update pm, save the files again, reload the extension in \
+                             your browser and paste the token once more. If you loaded it from a \
+                             folder next to pm.exe before, remove that one first. The README on \
+                             the project page has every step.",
                         )
                         .weak(),
                     );
@@ -1310,10 +1527,59 @@ impl App {
             }
         }
 
+        // The master password pop-up.
+        if let Some(change) = &mut screen.change_master {
+            let modal = egui::Modal::new(egui::Id::unique("change_master")).show(ui.ctx(), |ui| {
+                ui.set_width(380.0);
+                ui.heading("Change master password");
+                ui.add_space(6.0);
+                change_master_ui(ui, change, &mut actions);
+            });
+            if modal.should_close() {
+                actions.push(Action::HideChangeMaster);
+            }
+        }
+
+        // The "can't save to this file" pop-up.
+        if let Some(replaced) = &screen.replaced {
+            let modal = egui::Modal::new(egui::Id::unique("replaced")).show(ui.ctx(), |ui| {
+                ui.set_width(400.0);
+                ui.heading("The password file was replaced");
+                ui.add_space(4.0);
+                ui.label(
+                    "It was removed, or replaced by another program, or its master password was \
+                     changed. This window can't save to it, so nothing was saved.",
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    "Copy anything you need, or save your version as a separate file. It opens \
+                     with the master password you last used in this window.",
+                );
+                if let Some((message, is_error)) = &replaced.result {
+                    ui.add_space(6.0);
+                    show_message(ui, message, *is_error);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let saved = matches!(replaced.result, Some((_, false)));
+                    if !saved && ui.button("Save as separate file").clicked() {
+                        actions.push(Action::SaveSeparately);
+                    }
+                    if ui.button("Go back").clicked() {
+                        actions.push(Action::GoBack);
+                    }
+                    if ui.button("Lock").clicked() {
+                        actions.push(Action::Lock);
+                    }
+                });
+            });
+            if modal.should_close() {
+                screen.replaced = None;
+            }
+        }
+
         // The restore pop-up.
-        if screen.restore_panel {
-            let backups =
-                backup::list(std::path::Path::new(vault_path.trim()), backup_dir.as_path());
+        if let Some(backups) = &screen.restore_panel {
             let syncing = matches!(screen.sync.status, SyncStatus::Running(_));
             let modal = egui::Modal::new(egui::Id::unique("restore_panel")).show(ui.ctx(), |ui| {
                 ui.set_width(360.0);
@@ -1323,16 +1589,16 @@ impl App {
                     "A copy is saved before every change. Your current password file is backed \
                      up before a restore, and the app locks afterwards.",
                 );
-                if screen.unsaved {
+                if screen.editor.as_ref().is_some_and(Editor::has_changes) {
                     ui.colored_label(
                         ui.visuals().error_fg_color,
-                        "Your latest changes aren't saved. Restoring discards them.",
+                        "What you typed in the open login isn't saved. Restoring discards it.",
                     );
                 }
                 ui.add_space(8.0);
-                if backups.is_empty() {
+                if backups.backups.is_empty() {
                     ui.label("No backups yet.");
-                } else if let Some(chosen) = backup_list(ui, &backups, Some(&*vault), !syncing) {
+                } else if let Some(chosen) = backup_list(ui, backups, !syncing) {
                     actions.push(Action::Restore(chosen));
                 }
                 if syncing {
@@ -1344,7 +1610,7 @@ impl App {
                 }
             });
             if modal.should_close() {
-                screen.restore_panel = false;
+                screen.restore_panel = None;
             }
         }
 
@@ -1367,6 +1633,14 @@ impl App {
                         .hint_text("http://127.0.0.1:8080")
                         .desired_width(320.0),
                 );
+                ui.add_space(8.0);
+                ui.strong("Access token");
+                ui.add_space(4.0);
+                secret_box(ui, true, sync_token, true, 320.0, "Only if your server needs one");
+                ui.weak(
+                    "It isn't saved, so enter it again after you restart pm. If PM_SYNC_TOKEN is \
+                     set on this computer, it's filled in from there.",
+                );
                 ui.add_space(10.0);
 
                 let running = matches!(screen.sync.status, SyncStatus::Running(_));
@@ -1384,31 +1658,34 @@ impl App {
                     SyncStatus::Failed(err) => {
                         ui.colored_label(ui.visuals().error_fg_color, err);
                     }
-                    SyncStatus::Conflict => {
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            "Both your copy and the server's changed since the last sync. \
-                             Nothing was moved, so nothing is lost. Pick which copy to keep.",
-                        );
+                    SyncStatus::Question { text, can_keep_server } => {
+                        ui.colored_label(ui.visuals().warn_fg_color, text);
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Keep mine").clicked() {
-                                actions.push(Action::SyncKeepMine);
-                            }
-                            if ui.button("Keep the server's").clicked() {
-                                actions.push(Action::SyncKeepServer);
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("The copy you don't keep is backed up first.")
-                                .weak(),
-                        );
+                        if *can_keep_server {
+                            ui.horizontal(|ui| {
+                                if ui.button("Keep mine").clicked() {
+                                    actions.push(Action::SyncKeepMine);
+                                }
+                                if ui.button("Keep the server's").clicked() {
+                                    actions.push(Action::SyncKeepServer);
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.weak("The copy you don't keep is backed up first.");
+                        } else if ui.button("Upload mine").clicked() {
+                            actions.push(Action::SyncKeepMine);
+                        }
                     }
                 }
                 ui.add_space(10.0);
+                // A download locks the vault, which closes the editor.
+                let typing = screen.editor.as_ref().is_some_and(Editor::has_changes);
+                if typing {
+                    ui.weak("Save or cancel the open login first.");
+                }
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!running, egui::Button::new("Sync now")).clicked() {
+                    let ready = !running && !typing;
+                    if ui.add_enabled(ready, egui::Button::new("Sync now")).clicked() {
                         actions.push(Action::SyncNow);
                     }
                     if ui.button("Close").clicked() {
@@ -1423,6 +1700,285 @@ impl App {
 
         for action in actions {
             self.apply(action);
+        }
+    }
+
+    // Every change to the vault goes through here. `edit` may get a newer list of
+    // logins than the one on screen, if another program saved in the meantime.
+    fn change<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Vault) -> Result<T, VaultError>,
+    ) -> Result<Updated<T>, VaultError> {
+        let path = self.path();
+        let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
+            return Err(VaultError::Refused("the vault is locked".into()));
+        };
+        let result = vault.update_in(&path, &self.backup_dir, edit);
+        match &result {
+            Ok(updated) => {
+                // An open health dashboard is out of date now.
+                self.main_screen.health = None;
+                self.main_screen.restore_panel = None;
+                self.backup_warning = updated.backup_failed.clone();
+            }
+            Err(VaultError::ChangedOnDisk) => self.main_screen.replaced = Some(Replaced::default()),
+            // The edit was stopped over what the file holds, so show that.
+            Err(VaultError::Refused(_)) => {
+                let _ = vault.reload_if_changed(&path);
+            }
+            Err(_) => {}
+        }
+        if let Some(server) = self.connector.as_ref() {
+            server.update_logins(Self::connector_records(vault));
+        }
+        result
+    }
+
+    fn save_editor(&mut self) {
+        let Some(editor) = self.main_screen.editor.as_mut() else {
+            return;
+        };
+        editor.failed = None;
+        let entry = match editor.finished() {
+            Ok(entry) => entry,
+            Err(why) => return editor.error = Some(why),
+        };
+        let original = editor.original.clone();
+        let result = self.change(|vault| put_login(vault, original.as_ref(), entry.clone()));
+
+        let screen = &mut self.main_screen;
+        let error = match result {
+            Ok(saved) => {
+                screen.editor = None;
+                screen.replaced = None;
+                screen.selected = Some(entry.name.clone());
+                screen.show_password = false;
+                let line = with_reload(format!("Saved {}.", entry.name), saved.reloaded);
+                screen.message = Some((line, false));
+                return self.forget_typed_text();
+            }
+            Err(e) => e,
+        };
+        let Some(editor) = screen.editor.as_mut() else {
+            return;
+        };
+        editor.error = Some(match &error {
+            VaultError::Refused(why) => why.clone(),
+            VaultError::ChangedOnDisk => "Not saved: the password file was replaced.".into(),
+            e => format!("Not saved: {}", sentence(&e.to_string())),
+        });
+        match error {
+            // The next Save is an answer to the version that is there now.
+            VaultError::Refused(_) => {
+                let vault = self.session.as_mut().and_then(|s| s.peek());
+                editor.original = original.and_then(|old| vault?.find(&old.name).cloned());
+            }
+            VaultError::Io(_) => editor.failed = Some(editor.entry.clone()),
+            _ => {}
+        }
+    }
+
+    // A failed save is tried once more before the vault locks from being idle,
+    // if nothing was typed since. More tries would each make a backup and push
+    // the older ones out.
+    fn retry_failed_save(&mut self) {
+        let left = self.session.as_ref().map(Session::idle_time_left);
+        let same = |editor: &Editor| editor.failed.as_ref() == Some(&editor.entry);
+        // A save now would get in the way of a new master password.
+        let changing = self.main_screen.change_master.is_some();
+        if !changing
+            && left.is_some_and(|left| left <= LAST_TRY)
+            && self.main_screen.editor.as_ref().is_some_and(same)
+        {
+            self.save_editor();
+            if let Some(editor) = self.main_screen.editor.as_mut() {
+                editor.failed = None;
+            }
+        }
+    }
+
+    fn start_change_master(&mut self) {
+        let path = self.path();
+        let screen = &mut self.main_screen;
+        let Some(form) = screen.change_master.as_mut() else {
+            return;
+        };
+        form.error = if form.current.is_empty() {
+            Some("Type your current master password first.".into())
+        } else if form.new == form.current {
+            Some("That's the master password you have now.".into())
+        } else {
+            new_master_problem(&form.new, &form.confirm)
+        };
+        let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
+            return;
+        };
+        if form.error.is_some() {
+            return;
+        }
+        // The new file has to have what other programs saved, too.
+        if let Err(e) = vault.reload_if_changed(&path) {
+            match e {
+                VaultError::ChangedOnDisk => screen.replaced = Some(Replaced::default()),
+                e => form.error = Some(sentence(&e.to_string())),
+            }
+            return;
+        }
+        if let Some(server) = self.connector.as_ref() {
+            server.update_logins(Self::connector_records(vault));
+        }
+
+        let current = std::mem::take(&mut form.current);
+        let new = std::mem::take(&mut form.new);
+        form.confirm = Zeroizing::default();
+        let method = vault.hardware_method_used();
+        let message = match method {
+            Some(_) => "Changing it. Touch your security key each time it blinks.",
+            None => "Changing it...",
+        };
+        let old = vault.clone();
+        form.step = ChangeStep::Running(Working::start(&self.ctx, message, move || {
+            with_new_master(old, &current, &new, method)
+        }));
+    }
+
+    fn check_change_work(&mut self) {
+        let path = self.path();
+        let Some(form) = self.main_screen.change_master.as_mut() else {
+            return;
+        };
+        let ChangeStep::Running(working) = &form.step else {
+            return;
+        };
+        let Some(result) = working.finished() else {
+            return;
+        };
+        form.step = ChangeStep::Asking;
+        form.has_focus = false;
+        let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
+            return;
+        };
+        // Saved before it takes the place of the open vault, so that a failed
+        // save can't make a later one use the new password.
+        let saved = result.and_then(|mut next| match next.save_in(&path, &self.backup_dir) {
+            Ok(()) => Ok(next),
+            Err(VaultError::ChangedOnDisk) => {
+                Err("Another program changed the password file just now. Please try again.".into())
+            }
+            Err(e) => Err(sentence(&e.to_string())),
+        });
+        let next = match saved {
+            Ok(next) => next,
+            Err(why) => {
+                form.error = Some(format!("Your master password wasn't changed. {why}"));
+                return;
+            }
+        };
+        let old = std::mem::replace(vault, next);
+        let checked = std::fs::read(&path).is_ok_and(|file| vault.opens(&file));
+        if let Some(server) = self.connector.as_mut()
+            && let Ok(config) = browser::BrowserConfig::load_or_create(&path)
+        {
+            server.set_token(config.token(vault));
+        }
+        let found = match checked {
+            true => backup::opened_by(&old, &path, &self.backup_dir),
+            false => Vec::new(),
+        };
+        let (elsewhere, backups): (Vec<_>, Vec<_>) = found.into_iter().partition(|b| b.elsewhere);
+        form.step = ChangeStep::Changed(OldCopies {
+            backups,
+            elsewhere: elsewhere.len(),
+            checked,
+            synced: SyncState::sidecar_path(&path).exists(),
+            connected: browser::BrowserConfig::sidecar_path(&path).exists(),
+            result: None,
+        });
+        self.backup_warning = None;
+    }
+
+    fn delete(&mut self, name: &str) {
+        self.main_screen.confirm_delete = None;
+        let vault = self.session.as_mut().and_then(|s| s.peek());
+        let seen = vault.and_then(|v| v.find(name).cloned());
+        let result = self.change(|vault| {
+            if vault.find(name).is_some_and(|now| Some(now) != seen.as_ref()) {
+                return Err(VaultError::Refused(
+                    "another program changed it, so take another look first".into(),
+                ));
+            }
+            vault.remove_entry(name);
+            Ok(())
+        });
+        let screen = &mut self.main_screen;
+        screen.message = Some(match result {
+            Ok(saved) => {
+                screen.selected = None;
+                (with_reload(format!("Deleted {name}."), saved.reloaded), false)
+            }
+            Err(e) => (format!("Didn't delete {name}: {}", sentence(&e.to_string())), true),
+        });
+    }
+
+    fn save_separately(&mut self) {
+        let path = self.path();
+        let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
+            return;
+        };
+        let editor = self.main_screen.editor.as_ref();
+        let typed = editor.filter(|e| e.has_changes()).map(|e| (e.original.clone(), e.finished()));
+        let mut copy = vault.clone();
+        let result = match typed {
+            Some((original, Ok(entry))) => put_login(&mut copy, original.as_ref(), entry),
+            Some((_, Err(why))) => Err(VaultError::Refused(why)),
+            None => Ok(()),
+        };
+        let result = result
+            .and_then(|()| copy.to_bytes())
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| sync::backup_local(&path, &bytes).map_err(|e| e.to_string()));
+        let result = match result {
+            Ok(copy) => {
+                // What was typed is in that file now.
+                self.main_screen.editor = None;
+                (format!("Saved as {}.", copy.display()), false)
+            }
+            Err(why) => (format!("Couldn't save it: {}", sentence(&why)), true),
+        };
+        self.main_screen.replaced = Some(Replaced { result: Some(result) });
+    }
+
+    fn copy(&mut self, secret: &str, clear_after: Duration, done: String) {
+        self.clear_clipboard();
+        self.main_screen.message = Some(match CopiedSecret::copy(secret, clear_after) {
+            Ok(copied) => {
+                self.copied = Some(copied);
+                (done, false)
+            }
+            Err(e) => (format!("Couldn't copy: {e}"), true),
+        });
+    }
+
+    fn clear_clipboard(&mut self) {
+        if let Some(copied) = self.copied.take() {
+            self.clearing = Some(copied.clear_in_background());
+        }
+    }
+
+    fn check_clipboard(&mut self) {
+        if self.copied.as_ref().is_some_and(|copied| copied.time_left().is_zero()) {
+            self.clear_clipboard();
+        }
+        let Some(result) = self.clearing.as_ref().and_then(Clearing::finished) else {
+            return;
+        };
+        self.clearing = None;
+        if let Err(e) = result {
+            if self.session.is_some() {
+                self.main_screen.message = Some((e.to_string(), true));
+            } else {
+                self.lock_screen.error = Some(e.to_string());
+            }
         }
     }
 
@@ -1444,9 +2000,29 @@ impl App {
             self.lock(None);
             return;
         }
-        if let Action::Restore(chosen) = &action {
-            self.restore(chosen);
+        match &action {
+            Action::Restore(chosen) => return self.restore(chosen),
+            Action::Delete(name) => return self.delete(name),
+            Action::SaveEditor => return self.save_editor(),
+            Action::SaveSeparately => return self.save_separately(),
+            Action::ChangeMaster => return self.start_change_master(),
+            _ => {}
+        }
+        let leaves_editor = matches!(
+            action,
+            Action::NewLogin | Action::Edit(_) | Action::Select(_) | Action::ShowHealth
+        );
+        if leaves_editor
+            && let Some(editor) = self.main_screen.editor.as_mut().filter(|e| e.has_changes())
+        {
+            editor.error = Some("Save or cancel this login first.".into());
             return;
+        }
+        if matches!(
+            action,
+            Action::NewLogin | Action::Edit(_) | Action::CancelEditor | Action::Select(_)
+        ) {
+            self.forget_typed_text();
         }
         let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
             return;
@@ -1455,9 +2031,34 @@ impl App {
         let path = PathBuf::from(self.vault_path.trim());
 
         match action {
-            Action::Lock | Action::Restore(_) => {}
-            Action::ShowRestorePanel => screen.restore_panel = true,
-            Action::HideRestorePanel => screen.restore_panel = false,
+            Action::Lock
+            | Action::Restore(_)
+            | Action::Delete(_)
+            | Action::SaveEditor
+            | Action::SaveSeparately
+            | Action::ChangeMaster => {}
+            Action::GoBack => screen.replaced = None,
+            Action::ShowChangeMaster => screen.change_master = Some(ChangeMaster::default()),
+            Action::HideChangeMaster => screen.change_master = None,
+            Action::DeleteOldBackups => {
+                if let Some(ChangeMaster { step: ChangeStep::Changed(old), .. }) =
+                    &mut screen.change_master
+                {
+                    let deleted = backup::delete(&old.backups);
+                    old.result = Some(match deleted {
+                        Ok(()) => {
+                            let gone = std::mem::take(&mut old.backups);
+                            (format!("Deleted {}.", count(gone.len(), "backup")), false)
+                        }
+                        Err(e) => (format!("Couldn't delete every backup: {e}"), true),
+                    });
+                }
+            }
+            Action::ShowRestorePanel => {
+                let listing = backup::listing(&path, &self.backup_dir, Some(vault));
+                screen.restore_panel = Some(listing);
+            }
+            Action::HideRestorePanel => screen.restore_panel = None,
             Action::Select(name) => {
                 screen.selected = Some(name);
                 screen.show_password = false;
@@ -1465,105 +2066,57 @@ impl App {
                 screen.health = None;
             }
             Action::NewLogin => {
-                screen.editor = Some(Editor::new(None, Entry::new("", "", "")));
+                screen.editor = Some(Editor::new(None));
                 screen.health = None;
             }
             Action::Edit(name) => {
                 if let Some(entry) = vault.find(&name) {
-                    screen.editor = Some(Editor::new(Some(name), entry.clone()));
+                    screen.editor = Some(Editor::new(Some(entry.clone())));
                     screen.health = None;
                 }
             }
             Action::AskDelete(name) => screen.confirm_delete = Some(name),
-            Action::Delete(name) => {
-                screen.confirm_delete = None;
-                if vault.remove_entry(&name) {
-                    screen.selected = None;
-                    save(vault, &path, screen, &format!("Deleted {name}."));
-                    if let Some(server) = self.connector.as_ref() {
-                        server.update_logins(Self::connector_records(vault));
-                    }
+            Action::CopyPassword(name) => {
+                if let Some(entry) = vault.find(&name) {
+                    let password = Zeroizing::new(entry.password.clone());
+                    let done = format!("Copied the password for {name}.");
+                    self.copy(&password, clipboard::CLIPBOARD_CLEAR_AFTER, done);
                 }
             }
-            Action::CopyPassword(name) | Action::CopyUsername(name)
-                if vault.find(&name).is_none() => {}
-            Action::CopyPassword(name) => {
-                let entry = vault.find(&name).expect("checked just above");
-                let secret = Zeroizing::new(entry.password.clone());
-                // Replacing an older copy clears that one first (see `Drop`).
-                self.copied = None;
-                match clipboard::copy_secret(&secret) {
-                    Ok(clipboard) => {
-                        self.copied = Some(Copied {
-                            clipboard,
-                            secret,
-                            clear_at: Instant::now() + clipboard::CLIPBOARD_CLEAR_AFTER,
-                        });
-                        screen.message = Some((format!("Copied the password for {name}."), false));
-                    }
-                    Err(e) => screen.message = Some((format!("Couldn't copy: {e}"), true)),
-                }
+            Action::CopyTyped(secret) => {
+                self.copy(&secret, clipboard::CLIPBOARD_CLEAR_AFTER, "Copied.".into());
             }
             Action::CopyUsername(name) => {
-                let username = vault.find(&name).expect("checked just above").username.clone();
-                match arboard::Clipboard::new().and_then(|mut c| c.set_text(username)) {
-                    Ok(()) => screen.message = Some(("Copied the username.".into(), false)),
-                    Err(e) => screen.message = Some((format!("Couldn't copy: {e}"), true)),
+                if let Some(entry) = vault.find(&name) {
+                    let username = entry.username.clone();
+                    // The timer for a password copied before this is over.
+                    self.clear_clipboard();
+                    let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(username));
+                    self.main_screen.message = Some(match copied {
+                        Ok(()) => ("Copied the username.".into(), false),
+                        Err(e) => (format!("Couldn't copy: {e}"), true),
+                    });
                 }
             }
             Action::CopyTotp(name) => {
                 let Some(entry) = vault.find(&name) else {
                     return;
                 };
-                match password_manager::totp::decode_secret(&entry.totp_secret) {
+                match totp::decode_secret(&entry.totp_secret) {
                     Ok(secret) => {
-                        let (code, _) = password_manager::totp::current_code(&secret);
-                        match arboard::Clipboard::new().and_then(|mut c| c.set_text(code)) {
-                            Ok(()) => screen.message = Some(("Copied the 2FA code.".into(), false)),
-                            Err(e) => screen.message = Some((format!("Couldn't copy: {e}"), true)),
-                        }
+                        let code = Zeroizing::new(totp::current_code(&secret).0);
+                        self.copy(
+                            &code,
+                            clipboard::CODE_CLEAR_AFTER,
+                            "Copied the 2FA code.".into(),
+                        );
                     }
                     Err(e) => {
                         screen.message = Some((format!("Two-factor secret problem: {e}"), true))
                     }
                 }
             }
-            Action::SaveEditor => {
-                let Some(editor) = screen.editor.as_mut() else {
-                    return;
-                };
-                let name = editor.entry.name.trim().to_string();
-                if name.is_empty() {
-                    editor.error = Some("Please give this login a name.".into());
-                    return;
-                }
-                // Names are unique (ignoring upper/lower case). Adding a login
-                // with a name that's taken would silently replace the other one.
-                let renamed_or_new = editor
-                    .original_name
-                    .as_deref()
-                    .is_none_or(|old| !old.eq_ignore_ascii_case(&name));
-                if renamed_or_new && vault.find(&name).is_some() {
-                    editor.error = Some(format!("There's already a login named \"{name}\"."));
-                    return;
-                }
-                if let Some(old) = &editor.original_name {
-                    vault.remove_entry(old);
-                }
-                let mut entry = editor.entry.clone();
-                entry.name = name.clone();
-                entry.totp_secret = entry.totp_secret.trim().to_string();
-                vault.add_entry(entry);
-                screen.editor = None;
-                screen.selected = Some(name.clone());
-                screen.show_password = false;
-                save(vault, &path, screen, &format!("Saved {name}."));
-                if let Some(server) = self.connector.as_ref() {
-                    server.update_logins(Self::connector_records(vault));
-                }
-            }
             Action::CancelEditor => screen.editor = None,
-            Action::SaveAgain => save(vault, &path, screen, "Saved."),
             Action::ShowHealth => {
                 // Build the report from the current logins. The weak/reused/old
                 // checks are instant and happen right here; breaches are a
@@ -1578,8 +2131,11 @@ impl App {
             Action::StartConnector => match browser::BrowserConfig::load_or_create(&path) {
                 Ok(cfg) => {
                     let records = Self::connector_records(vault);
-                    match browser::ConnectorServer::start(browser::DEFAULT_ADDR, cfg.token, records)
-                    {
+                    match browser::ConnectorServer::start(
+                        browser::DEFAULT_ADDR,
+                        cfg.token(vault),
+                        records,
+                    ) {
                         Ok(server) => {
                             self.connector = Some(server);
                             screen.message = Some(("Browser extension is on.".into(), false));
@@ -1603,109 +2159,79 @@ impl App {
                 screen.message = Some(("Browser extension is off.".into(), false));
             }
             Action::CopyConnectorToken => {
-                // Prefer the running server's token; fall back to the stored one.
-                let token = match self.connector.as_ref() {
-                    Some(server) => Ok(server.token().to_string()),
-                    None => browser::BrowserConfig::load_or_create(&path).map(|c| c.token),
-                };
-                match token {
-                    Ok(token) => {
-                        match arboard::Clipboard::new().and_then(|mut c| c.set_text(token)) {
-                            Ok(()) => {
-                                screen.message = Some((
-                                    "Token copied. Paste it into the extension's settings.".into(),
-                                    false,
-                                ))
-                            }
-                            Err(e) => {
-                                screen.message =
-                                    Some((format!("Couldn't copy the token: {e}"), true))
-                            }
+                if let Some(server) = self.connector.as_ref() {
+                    let token = Zeroizing::new(server.token().to_string());
+                    let done = "Token copied. Paste it into the extension's settings.".into();
+                    self.copy(&token, clipboard::TOKEN_CLEAR_AFTER, done);
+                }
+            }
+            Action::ResetConnectorToken => {
+                screen.message = Some(match browser::BrowserConfig::reset(&path) {
+                    Ok(config) => {
+                        if let Some(server) = self.connector.as_mut() {
+                            server.set_token(config.token(vault));
                         }
-                    }
-                    Err(e) => {
-                        screen.message =
-                            Some((format!("Couldn't read the connector token: {e}"), true))
-                    }
-                }
-            }
-            Action::SaveExtensionChrome => {
-                match save_extension(&extension_save_parent(), ExtensionFlavor::Chromium) {
-                    Ok(dest) => {
-                        screen.message = Some((
-                            format!(
-                                "Saved the Chrome and Edge files to {}. In Chrome or Edge, open the extensions page, turn on Developer mode, and use Load unpacked to pick that folder.",
-                                dest.display()
-                            ),
+                        (
+                            "New token made. Copy it into the extension's settings; the old one \
+                             no longer works."
+                                .into(),
                             false,
-                        ))
+                        )
                     }
-                    Err(e) => {
-                        screen.message = Some((format!("Couldn't save the files: {e}"), true))
-                    }
-                }
+                    Err(e) => (format!("Couldn't make a new token: {e}"), true),
+                });
             }
-            Action::SaveExtensionFirefox => {
-                match save_extension(&extension_save_parent(), ExtensionFlavor::Firefox) {
-                    Ok(dest) => {
-                        screen.message = Some((
-                            format!(
-                                "Saved the Firefox files to {}. In Firefox, open about:debugging, choose This Firefox, Load Temporary Add-on, and pick manifest.json in that folder.",
-                                dest.display()
-                            ),
-                            false,
-                        ))
-                    }
-                    Err(e) => {
-                        screen.message = Some((format!("Couldn't save the files: {e}"), true))
-                    }
+            Action::SaveExtension(flavor) => match save_extension(&self.data_dir, flavor) {
+                Ok(folder) => {
+                    screen.message = Some(("Saved the extension files.".into(), false));
+                    screen.extension_saved = Some((flavor, folder));
+                }
+                Err(e) => screen.message = Some((format!("Couldn't save the files: {e}"), true)),
+            },
+            Action::CopyExtensionPath => {
+                if let Some((_, folder)) = &screen.extension_saved {
+                    self.ctx.copy_text(folder.display().to_string());
                 }
             }
             Action::Import => {
-                let Some(picked) = rfd::FileDialog::new()
-                    .set_title("Choose a password export")
-                    .add_filter("CSV", &["csv"])
-                    .pick_file()
+                screen.import = Some(if HAS_FILE_PICKER {
+                    ImportView::Picking(start_picking(&self.ctx))
+                } else {
+                    let text = "This version of the app can't open a file picker. Import with the \
+                                command line tool instead: pm-cli import FILE";
+                    ImportView::Nothing { text: text.into(), details: String::new() }
+                });
+            }
+            Action::ConfirmImport => {
+                let Some(ImportView::Preview { file, plan, details, .. }) = screen.import.take()
                 else {
                     return;
                 };
-                let file =
-                    picked.file_name().map_or_else(String::new, |n| n.to_string_lossy().into());
-                match password_manager::import::parse_file(&picked) {
-                    Err(e) => screen.message = Some((format!("Couldn't import: {e}."), true)),
-                    Ok(parsed) => {
-                        let plan = password_manager::import::plan(vault, parsed);
-                        if plan.new_logins() == 0 {
-                            screen.message = Some((
-                                format!(
-                                    "Nothing new to import ({} duplicates, {} unusable rows).",
-                                    plan.duplicates, plan.unusable
-                                ),
-                                false,
-                            ));
-                        } else {
-                            screen.import = Some(ImportView::Preview { file, plan });
-                        }
+                let result = self.change(|vault| Ok(plan.apply(vault)));
+                let outcome = Outcome::from(result.map(|saved| saved.value));
+                let screen = &mut self.main_screen;
+                screen.import = Some(match outcome {
+                    // The answer is kept, so that Try again needs no new file.
+                    Outcome::NotSaved(_) => {
+                        let error = Some(outcome.message(&file));
+                        ImportView::Preview { file, plan, details, error }
                     }
+                    Outcome::Saved(_) => {
+                        screen.selected = None;
+                        ImportView::Done { file, outcome }
+                    }
+                });
+            }
+            Action::CloseImport => {
+                if let Some(ImportView::Preview { file, .. }) = screen.import.take() {
+                    screen.message = Some((import::file_reminder(&file), false));
                 }
             }
-            Action::ConfirmImport => {
-                if let Some(ImportView::Preview { file, plan }) = screen.import.take() {
-                    let added = plan.apply(vault);
-                    screen.selected = None;
-                    save(vault, &path, screen, &format!("Imported {added} logins."));
-                    if let Some(server) = self.connector.as_ref() {
-                        server.update_logins(Self::connector_records(vault));
-                    }
-                    screen.import = Some(ImportView::Done { file, added });
-                }
-            }
-            Action::CloseImport => screen.import = None,
             Action::ShowSyncPanel => {
                 // Prefill the address from what we last synced with, unless the
                 // user has already typed one.
                 if screen.sync.server.trim().is_empty()
-                    && let Ok(Some(state)) = password_manager::sync::SyncState::load(&path)
+                    && let Ok(Some(state)) = SyncState::load(&path)
                 {
                     screen.sync.server = state.url;
                 }
@@ -1717,57 +2243,16 @@ impl App {
                 screen.sync_panel = true;
             }
             Action::HideSyncPanel => screen.sync_panel = false,
-            Action::SyncNow => {
-                start_sync_worker(screen, &path, password_manager::sync::Force::Auto)
-            }
-            Action::SyncKeepMine => {
-                start_sync_worker(screen, &path, password_manager::sync::Force::Push)
-            }
+            Action::SyncNow => start_sync_worker(screen, &path, &self.sync_token, Force::Auto),
+            Action::SyncKeepMine => start_sync_worker(screen, &path, &self.sync_token, Force::Push),
             Action::SyncKeepServer => {
-                start_sync_worker(screen, &path, password_manager::sync::Force::Pull)
+                start_sync_worker(screen, &path, &self.sync_token, Force::Pull)
             }
             Action::CheckBreaches => {
-                // Gather the passwords to check, then hand them to a helper
-                // thread so the network call doesn't freeze the window. The
-                // passwords stay in this process; only a short hash prefix of
-                // each leaves the machine (see health::PwnedChecker).
-                let Some(hv) = screen.health.as_mut() else {
-                    return;
-                };
-                let items: Vec<(String, Zeroizing<String>)> = vault
-                    .entries()
-                    .iter()
-                    .map(|e| (e.name.clone(), Zeroizing::new(e.password.clone())))
-                    .collect();
-                let (sender, receiver) = mpsc::channel();
-                thread::spawn(move || {
-                    use password_manager::health::BreachChecker;
-                    let checker = health::PwnedChecker;
-                    let mut cache: std::collections::HashMap<String, u64> =
-                        std::collections::HashMap::new();
-                    let mut results: Vec<(String, u64)> = Vec::new();
-                    let mut any_ok = false;
-                    for (name, password) in &items {
-                        if let Some(&count) = cache.get(password.as_str()) {
-                            results.push((name.clone(), count));
-                            continue;
-                        }
-                        if let Ok(count) = checker.times_seen(password) {
-                            any_ok = true;
-                            cache.insert(password.to_string(), count);
-                            results.push((name.clone(), count));
-                        }
-                    }
-                    let message = if any_ok || items.is_empty() {
-                        Ok(results)
-                    } else {
-                        Err("Couldn't reach the breach-check service. Check your \
-                             internet connection and try again."
-                            .to_string())
-                    };
-                    let _ = sender.send(message);
-                });
-                hv.breach = BreachStatus::Running(receiver);
+                if let Some(hv) = screen.health.as_mut() {
+                    let check = health::BreachCheck::start(vault.entries(), health::PwnedChecker);
+                    hv.breach = BreachStatus::Running(check);
+                }
             }
         }
     }
@@ -1777,15 +2262,26 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.handle_tray(ctx);
+        #[cfg(windows)]
+        let closing_hides = self.tray.is_some();
+        #[cfg(not(windows))]
+        let closing_hides = false;
+        if !closing_hides
+            && ctx.input(|i| i.viewport().close_requested())
+            && self.typing_stops_a_close()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
 
         self.check_background_work();
+        self.check_change_work();
         self.check_breach_work();
         self.check_sync_work();
+        self.check_import_work();
 
-        // Clear the clipboard once its 20 seconds are up.
-        if self.copied.as_ref().is_some_and(|c| Instant::now() >= c.clear_at) {
-            self.copied = None; // dropping it clears the clipboard
-        }
+        self.check_clipboard();
+
+        self.retry_failed_save();
 
         // Auto-lock once the idle time is up.
         if let Some(session) = self.session.as_mut()
@@ -1817,7 +2313,8 @@ impl eframe::App for App {
         if self.session.is_some() {
             self.main_screen_ui(ui);
         } else {
-            egui::CentralPanel::default_margins().show(ui, |ui| self.lock_screen_ui(ui));
+            egui::CentralPanel::default_margins()
+                .show(ui, |ui| scrolled(ui, |ui| self.lock_screen_ui(ui)));
         }
     }
 }
@@ -1825,22 +2322,38 @@ impl eframe::App for App {
 // Pieces of the main screen
 
 impl Editor {
-    fn new(original_name: Option<String>, entry: Entry) -> Editor {
+    fn new(original: Option<Entry>) -> Editor {
         Editor {
-            original_name,
-            entry,
+            entry: original.clone().unwrap_or_else(|| Entry::new("", "", "")),
+            original,
             show_password: false,
             generate_length: 20,
             gen_digits: true,
             gen_symbols: true,
             error: None,
+            failed: None,
             focus_name: true,
+        }
+    }
+
+    fn has_changes(&self) -> bool {
+        let empty = Entry::new("", "", "");
+        self.entry != *self.original.as_ref().unwrap_or(&empty)
+    }
+
+    fn finished(&self) -> Result<Entry, String> {
+        let mut entry = self.entry.clone();
+        entry.name = entry.name.trim().to_string();
+        entry.totp_secret = entry.totp_secret.trim().to_string();
+        match entry.name.is_empty() {
+            true => Err("Please give this login a name.".into()),
+            false => Ok(entry),
         }
     }
 }
 
 fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) {
-    ui.heading(if editor.original_name.is_some() { "Edit login" } else { "New login" });
+    ui.heading(if editor.original.is_some() { "Edit login" } else { "New login" });
     ui.add_space(8.0);
 
     let width = (ui.available_width() - 110.0).clamp(160.0, 420.0);
@@ -1863,11 +2376,10 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
 
         ui.label("Password");
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut editor.entry.password)
-                    .password(!editor.show_password)
-                    .desired_width(width - 70.0),
-            );
+            let hidden = !editor.show_password;
+            let password = &mut editor.entry.password;
+            let password_box = secret_box(ui, true, password, hidden, width - 70.0, "");
+            take_copied(&password_box, actions);
             ui.toggle_value(&mut editor.show_password, "Show");
         });
         ui.end_row();
@@ -1917,11 +2429,9 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
         ui.end_row();
 
         ui.label("2FA secret");
-        ui.add(
-            egui::TextEdit::singleline(&mut editor.entry.totp_secret)
-                .hint_text("optional - paste the key or otpauth:// link")
-                .desired_width(width),
-        );
+        let hint = "optional - paste the key or otpauth:// link";
+        let key_box = secret_box(ui, true, &mut editor.entry.totp_secret, false, width, hint);
+        take_copied(&key_box, actions);
         ui.end_row();
     });
 
@@ -1929,7 +2439,7 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
     // paste is caught here rather than when they later ask for a code.
     let totp = editor.entry.totp_secret.trim();
     if !totp.is_empty() {
-        match password_manager::totp::decode_secret(totp) {
+        match totp::decode_secret(totp) {
             Ok(_) => {
                 ui.colored_label(ui.visuals().weak_text_color(), "2FA secret looks valid.");
             }
@@ -1962,27 +2472,31 @@ fn details_ui(
     actions: &mut Vec<Action>,
 ) {
     let showing = *show_password;
-    ui.heading(&entry.name);
+    ui.heading(printable(&entry.name));
     ui.add_space(8.0);
 
-    egui::Grid::new("details").num_columns(3).spacing([12.0, 10.0]).show(ui, |ui| {
-        // A fixed minimum width for the values keeps the buttons from jumping
-        // sideways when you press Show.
-        ui.label("Username");
+    // The same width for every value, or a long one would push the buttons out
+    // of the window, and Show would move them.
+    let width = (ui.available_width() - 250.0).clamp(160.0, 300.0);
+    let value = |ui: &mut egui::Ui, label: egui::Label| {
         ui.horizontal(|ui| {
-            ui.set_min_width(VALUE_WIDTH);
-            ui.label(if entry.username.is_empty() { "-" } else { &entry.username });
+            ui.set_width(width);
+            ui.add(label.wrap());
         });
+    };
+    egui::Grid::new("details").num_columns(3).spacing([12.0, 10.0]).show(ui, |ui| {
+        ui.label("Username");
+        let username = printable(&entry.username);
+        value(ui, egui::Label::new(if username.is_empty() { "-".into() } else { username }));
         if !entry.username.is_empty() && ui.button("Copy").clicked() {
             actions.push(Action::CopyUsername(entry.name.clone()));
         }
         ui.end_row();
 
         ui.label("Password");
-        ui.horizontal(|ui| {
-            ui.set_min_width(VALUE_WIDTH);
-            ui.monospace(if showing { entry.password.as_str() } else { HIDDEN });
-        });
+        let text = if showing { entry.password.as_str() } else { HIDDEN };
+        // Selecting it and pressing Ctrl+C would leave it on the clipboard.
+        value(ui, egui::Label::new(egui::RichText::new(text).monospace()).selectable(false));
         ui.horizontal(|ui| {
             if ui.button("Copy").clicked() {
                 actions.push(Action::CopyPassword(entry.name.clone()));
@@ -1993,32 +2507,34 @@ fn details_ui(
 
         if !entry.url.is_empty() {
             ui.label("Website");
-            ui.label(&entry.url);
+            value(ui, egui::Label::new(printable(&entry.url)));
             ui.end_row();
         }
         if !entry.notes.is_empty() {
             ui.label("Notes");
-            ui.label(&entry.notes);
+            let lines: Vec<String> = entry.notes.lines().map(printable).collect();
+            value(ui, egui::Label::new(lines.join("\n")));
             ui.end_row();
         }
         if !entry.totp_secret.is_empty() {
             ui.label("2FA code");
-            match password_manager::totp::decode_secret(&entry.totp_secret) {
+            match totp::decode_secret(&entry.totp_secret) {
                 Ok(secret) => {
-                    let (code, seconds) = password_manager::totp::current_code(&secret);
+                    let (code, seconds) = totp::current_code(&secret);
                     ui.horizontal(|ui| {
-                        ui.set_min_width(VALUE_WIDTH);
+                        ui.set_min_width(width);
                         // A space in the middle (123 456) makes it easier to read.
-                        let spaced = format!("{} {}", &code[..3], &code[3..]);
-                        ui.monospace(egui::RichText::new(spaced).size(18.0));
+                        let (first, last) = code.split_at(code.len() / 2);
+                        let spaced = egui::RichText::new(format!("{first} {last}")).monospace();
+                        ui.add(egui::Label::new(spaced.size(18.0)).selectable(false));
                         ui.label(format!("({seconds}s)"));
                     });
                     if ui.button("Copy").clicked() {
                         actions.push(Action::CopyTotp(entry.name.clone()));
                     }
                 }
-                Err(_) => {
-                    ui.colored_label(ui.visuals().error_fg_color, "secret unreadable");
+                Err(e) => {
+                    ui.colored_label(ui.visuals().error_fg_color, sentence(&e.to_string()));
                     ui.label("");
                 }
             }
@@ -2026,7 +2542,8 @@ fn details_ui(
         }
 
         if let Some(age) = human_age(entry.updated_at) {
-            ui.label("Updated");
+            // Not "changed", because an import only knows when it saved it.
+            ui.label("Password saved");
             ui.label(age);
             ui.end_row();
         }
@@ -2045,6 +2562,10 @@ fn details_ui(
 
 // Small helpers
 
+fn scrolled(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, content);
+}
+
 fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     let fill = ui.visuals().selection.bg_fill;
     let button = egui::Button::new(egui::RichText::new(text).strong().size(15.0))
@@ -2054,19 +2575,56 @@ fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     ui.vertical_centered_justified(|ui| ui.add_enabled(enabled, button).clicked()).inner
 }
 
-fn backup_list(
+// A text box for a password or key. egui remembers what a box held before, so
+// Ctrl+Z in the empty box would bring back a password that was used and taken
+// out. These boxes forget their history as soon as they are drawn.
+fn secret_box(
     ui: &mut egui::Ui,
-    backups: &[backup::Backup],
-    open_vault: Option<&Vault>,
     enabled: bool,
-) -> Option<PathBuf> {
+    text: &mut String,
+    hidden: bool,
+    width: f32,
+    hint: &str,
+) -> egui::Response {
+    let output = ui
+        .add_enabled_ui(enabled, |ui| {
+            egui::TextEdit::singleline(text)
+                .password(hidden)
+                .hint_text(hint)
+                .desired_width(width)
+                .show(ui)
+        })
+        .inner;
+    let mut state = output.state;
+    state.clear_undoer();
+    output.response.response
+}
+
+// Ctrl+C in a box that shows its secret. egui would leave it on the clipboard
+// for good, and in the clipboard history.
+fn take_copied(shown: &egui::Response, actions: &mut Vec<Action>) {
+    if !shown.has_focus() {
+        return;
+    }
+    shown.ctx.output_mut(|output| {
+        output.commands.retain_mut(|command| match command {
+            egui::OutputCommand::CopyText(text) => {
+                actions.push(Action::CopyTyped(Zeroizing::new(std::mem::take(text))));
+                false
+            }
+            _ => true,
+        });
+    });
+}
+
+fn backup_list(ui: &mut egui::Ui, list: &Listing, enabled: bool) -> Option<PathBuf> {
     let mut chosen = None;
-    let labels = backup::labels(backups, open_vault);
+    let backups = &list.backups;
     if backups.iter().any(|b| b.vault_id != backups[0].vault_id) {
         ui.weak("More than one password file has lived here. Each backup shows which one it is.");
     }
     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-        for (b, label) in backups.iter().zip(&labels) {
+        for (b, label) in backups.iter().zip(&list.labels) {
             ui.horizontal(|ui| {
                 ui.monospace(label);
                 if ui.add_enabled(enabled, egui::Button::new("Restore")).clicked() {
@@ -2078,43 +2636,341 @@ fn backup_list(
     chosen
 }
 
-fn save(vault: &Vault, path: &std::path::Path, screen: &mut MainScreen, done: &str) {
-    // Any change makes an open health dashboard out of date, so close it; the
-    // user can re-scan to see fresh results.
-    screen.health = None;
-    match vault.save_to_file(path) {
-        Ok(()) => {
-            screen.unsaved = false;
-            screen.message = Some((done.to_string(), false));
+// Picks and reads the file on another thread. The window's own thread has to
+// keep going, or it could not lock or clear the clipboard in the meantime.
+fn start_picking(ctx: &egui::Context) -> mpsc::Receiver<Option<PickedCsv>> {
+    let (sender, receiver) = mpsc::channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let picked = pick_csv().map(|path| PickedCsv {
+            file: printable(&path.file_name().unwrap_or_default().to_string_lossy()),
+            parsed: import::parse_file(&path),
+        });
+        let _ = sender.send(picked);
+        ctx.request_repaint();
+    });
+    receiver
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn pick_csv() -> Option<PathBuf> {
+    // The async one, because macOS shows the other kind from the main thread only.
+    let mut picking = Box::pin(
+        rfd::AsyncFileDialog::new()
+            .set_title("Choose a password export")
+            .add_filter("CSV", &["csv"])
+            .pick_file(),
+    );
+    let waker = Waker::from(Arc::new(WakeThread(thread::current())));
+    loop {
+        match picking.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(file) => return file.map(|file| file.path().to_path_buf()),
+            Poll::Pending => thread::park(),
         }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn pick_csv() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+struct WakeThread(thread::Thread);
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Wake for WakeThread {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn import_view(vault: &Vault, picked: PickedCsv) -> ImportView {
+    let PickedCsv { file, parsed } = picked;
+    let plan = match parsed {
+        Ok(parsed) => import::plan(vault, parsed),
         Err(e) => {
-            screen.unsaved = true;
-            screen.message = Some((format!("Couldn't save to disk: {e}"), true));
+            let text = format!("Couldn't import {file}: {e}.");
+            return ImportView::Nothing { text, details: String::new() };
         }
+    };
+    let details = plan.details().join("\n");
+    if plan.has_changes() {
+        return ImportView::Preview { file, plan, details, error: None };
+    }
+    let text = format!(
+        "Nothing new to import ({}, {}). {}",
+        count(plan.duplicates(), "duplicate"),
+        count(plan.skipped.len(), "unusable row"),
+        import::file_reminder(&file)
+    );
+    let left_out = !plan.skipped.is_empty() || !plan.lost_columns.is_empty();
+    ImportView::Nothing { text, details: if left_out { details } else { String::new() } }
+}
+
+fn import_ui(ui: &mut egui::Ui, view: &ImportView, actions: &mut Vec<Action>) {
+    match view {
+        ImportView::Picking(_) => {
+            ui.label("Choose the CSV file in the window that opened.");
+        }
+        ImportView::Preview { file, plan, details, error } => {
+            ui.label(format!("{file}: a {} export.", plan.format.label()));
+            import_details(ui, details);
+            ui.add_space(6.0);
+            ui.strong(plan.question());
+            if let Some(error) = error {
+                ui.add_space(6.0);
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let yes = if error.is_some() { "Try again" } else { "Import" };
+                if ui.button(yes).clicked() {
+                    actions.push(Action::ConfirmImport);
+                }
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CloseImport);
+                }
+            });
+            return;
+        }
+        ImportView::Nothing { text, details } => {
+            ui.label(text);
+            import_details(ui, details);
+        }
+        ImportView::Done { file, outcome } => {
+            let message = outcome.message(file);
+            let (first, rest) = message.split_once('\n').unwrap_or((&message, ""));
+            ui.label(first);
+            ui.add_space(6.0);
+            if outcome.may_delete_file() {
+                ui.label(rest);
+            } else {
+                ui.colored_label(ui.visuals().warn_fg_color, rest);
+            }
+        }
+    }
+    ui.add_space(10.0);
+    let close = if matches!(view, ImportView::Picking(_)) { "Cancel" } else { "Close" };
+    if ui.button(close).clicked() {
+        actions.push(Action::CloseImport);
+    }
+}
+
+fn import_details(ui: &mut egui::Ui, details: &str) {
+    if details.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(details);
+    });
+}
+
+fn new_master_problem(new: &str, confirm: &str) -> Option<String> {
+    if new.chars().count() < MIN_MASTER_LENGTH {
+        return Some(format!(
+            "Please use at least {MIN_MASTER_LENGTH} characters. A few random words work well."
+        ));
+    }
+    (new != confirm).then(|| "The two passwords don't match.".to_string())
+}
+
+fn with_new_master(
+    mut vault: Vault,
+    current: &str,
+    new: &str,
+    method: Option<HardwareMethod>,
+) -> Result<Vault, VaultError> {
+    let key = method.map(connect_hardware_key).transpose()?;
+    match Vault::unlock_with_key(&vault.to_bytes()?, current, key.as_deref()) {
+        Err(VaultError::WrongPasswordOrDamaged) => {
+            return Err(VaultError::Refused("that isn't your current master password".into()));
+        }
+        checked => drop(checked?),
+    }
+    vault.change_master_password(new, key.as_deref())?;
+    // Better to find out now than at the next unlock. With a security key this
+    // would take one more touch.
+    if key.is_none() {
+        Vault::unlock(&vault.to_bytes()?, new)?;
+    }
+    Ok(vault)
+}
+
+fn change_master_ui(ui: &mut egui::Ui, change: &mut ChangeMaster, actions: &mut Vec<Action>) {
+    if let ChangeStep::Changed(old) = &change.step {
+        old_copies_ui(ui, old, actions);
+        return;
+    }
+    let busy = matches!(change.step, ChangeStep::Running(_));
+    let mut submit = false;
+    let width = ui.available_width();
+    ui.label("Current master password");
+    let first = secret_box(ui, !busy, &mut change.current, true, width, "");
+    if !busy && !change.has_focus {
+        first.request_focus();
+        change.has_focus = true;
+    }
+    ui.add_space(6.0);
+    ui.label("New master password");
+    secret_box(ui, !busy, &mut change.new, true, width, "");
+    ui.label("Type the new one again");
+    let last = secret_box(ui, !busy, &mut change.confirm, true, width, "");
+    if last.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        submit = true;
+    }
+    ui.weak(format!(
+        "At least {MIN_MASTER_LENGTH} characters. There's no way to recover it if you forget it."
+    ));
+    if let Some(error) = &change.error {
+        ui.add_space(6.0);
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    if let ChangeStep::Running(working) = &change.step {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(working.message);
+        });
+    }
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        submit |= ui.add_enabled(!busy, egui::Button::new("Change it")).clicked();
+        if ui.button("Cancel").clicked() {
+            actions.push(Action::HideChangeMaster);
+        }
+    });
+    if submit {
+        actions.push(Action::ChangeMaster);
+    }
+}
+
+fn old_copies_ui(ui: &mut egui::Ui, old: &OldCopies, actions: &mut Vec<Action>) {
+    if old.checked {
+        ui.label("Your master password was changed.");
+    } else {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Your master password was changed, but the file couldn't be read back to check it. \
+             Keep your backups until you have unlocked it with the new one.",
+        );
+    }
+    if let (Some(newest), Some(oldest)) = (old.backups.first(), old.backups.last()) {
+        ui.add_space(8.0);
+        let made = match old.backups.len() {
+            1 => backup::label(newest.made),
+            _ => format!("from {} to {}", backup::label(oldest.made), backup::label(newest.made)),
+        };
+        ui.label(format!(
+            "The old one still opens {} of this file, made {made}. If someone may know the old \
+             one, delete what it opens. Without that you can't go back to how the file was before \
+             now.",
+            count(old.backups.len(), "backup"),
+        ));
+        ui.add_space(4.0);
+        if ui.button(format!("Delete {}", count(old.backups.len(), "backup"))).clicked() {
+            actions.push(Action::DeleteOldBackups);
+        }
+    }
+    if let Some((message, is_error)) = &old.result {
+        ui.add_space(6.0);
+        show_message(ui, message, *is_error);
+    }
+    if old.elsewhere > 0 {
+        ui.add_space(8.0);
+        ui.label(format!(
+            "It also opens {} from another location. They may belong to a copy of this file that \
+             you still use, so they are kept.",
+            count(old.elsewhere, "backup"),
+        ));
+    }
+    ui.add_space(8.0);
+    ui.weak("Any other copy of the file, such as a .conflict file, opens with the old one.");
+    if old.synced {
+        ui.weak("So does the one on your sync server, until you sync.");
+    }
+    if old.connected {
+        ui.weak("The browser extension needs a new token. Copy it under Browser extension.");
+    }
+    ui.add_space(10.0);
+    if ui.button("Close").clicked() {
+        actions.push(Action::HideChangeMaster);
+    }
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+// `original` is the login as it was when the editor opened, and the vault may
+// have been loaded again since.
+fn put_login(vault: &mut Vault, original: Option<&Entry>, entry: Entry) -> Result<(), VaultError> {
+    if let Some(old) = original {
+        let stop = match vault.find(&old.name) {
+            Some(now) if now == old => None,
+            Some(_) => Some(
+                "This login was changed by another program. Save again to replace that version, \
+                 or Cancel to keep it.",
+            ),
+            None => Some(
+                "This login was deleted by another program. Save again to put it back, or Cancel \
+                 to leave it deleted.",
+            ),
+        };
+        if let Some(why) = stop {
+            return Err(VaultError::Refused(why.into()));
+        }
+    }
+    // Names are unique (ignoring upper/lower case). Saving a login with a name
+    // that's taken would silently replace the other one.
+    let same_name = original.is_some_and(|old| old.name.eq_ignore_ascii_case(&entry.name));
+    if !same_name && vault.find(&entry.name).is_some() {
+        let why = format!("There's already a login named \"{}\".", printable(&entry.name));
+        return Err(VaultError::Refused(why));
+    }
+    match original {
+        Some(old) => vault.replace_entry(&old.name, entry),
+        None => vault.add_entry(entry),
+    }
+    Ok(())
+}
+
+fn with_reload(line: String, reloaded: bool) -> String {
+    match reloaded {
+        true => format!("{line} Also loaded changes made by another program."),
+        false => line,
+    }
+}
+
+fn show_message(ui: &mut egui::Ui, message: &str, is_error: bool) {
+    // It may have the name of a login in it.
+    let message = printable(message);
+    if is_error {
+        ui.colored_label(ui.visuals().error_fg_color, message);
+    } else {
+        ui.label(message);
     }
 }
 
 fn start_sync_worker(
     screen: &mut MainScreen,
     path: &std::path::Path,
-    force: password_manager::sync::Force,
+    token: &Zeroizing<String>,
+    force: Force,
 ) {
     let path = path.to_path_buf();
     let url = screen.sync.server.clone();
+    let token = token.clone();
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let _ = sender.send(run_sync_once(&path, &url, force));
+        let _ = sender.send(run_sync_once(&path, &url, &token, force));
     });
     screen.sync.status = SyncStatus::Running(receiver);
 }
 
-fn run_sync_once(
-    path: &std::path::Path,
-    url: &str,
-    force: password_manager::sync::Force,
-) -> SyncReply {
-    use password_manager::sync::{self, HttpStore, SyncState};
-
+fn run_sync_once(path: &std::path::Path, url: &str, token: &str, force: Force) -> SyncReply {
     let mut state = match SyncState::load(path) {
         Ok(state) => state.unwrap_or_default(),
         Err(e) => return SyncReply::Failed(friendly_sync_error(&e)),
@@ -2129,12 +2985,12 @@ fn run_sync_once(
         );
     }
 
-    let token = std::env::var("PM_SYNC_TOKEN").ok().filter(|t| !t.is_empty());
-    let store = HttpStore::new(&state.url, token);
+    let store = HttpStore::new(&state.url, sync::client_token(token));
 
     let outcome = match sync::sync(&store, path, &mut state, force) {
         Ok(outcome) => outcome,
-        Err(sync::SyncError::Conflict { .. }) => return SyncReply::Conflict,
+        // Another device uploaded at the same moment.
+        Err(SyncError::Conflict { server_version }) => SyncOutcome::Conflict { server_version },
         Err(e) => return SyncReply::Failed(friendly_sync_error(&e)),
     };
     if let Err(e) = state.save(path) {
@@ -2144,32 +3000,34 @@ fn run_sync_once(
     sync_reply_for(outcome)
 }
 
-fn sync_reply_for(outcome: password_manager::sync::SyncOutcome) -> SyncReply {
-    use password_manager::sync::SyncOutcome;
-    match outcome {
-        SyncOutcome::UpToDate => SyncReply::Done { line: "Already in sync.".into(), relock: false },
-        SyncOutcome::Pushed { .. } => {
-            SyncReply::Done { line: "Uploaded your vault to the server.".into(), relock: false }
+fn sync_reply_for(outcome: SyncOutcome) -> SyncReply {
+    if let Some(text) = outcome.question() {
+        return SyncReply::Question { text, can_keep_server: outcome.can_keep_server() };
+    }
+    let (line, relock, kept) = match outcome {
+        SyncOutcome::Pushed { backed_up, .. } => {
+            let kept = backed_up.map(|copy| {
+                let name = copy.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                format!(" The server's previous copy was saved as {name}.")
+            });
+            ("Uploaded your vault to the server.", false, kept)
         }
         SyncOutcome::Pulled { backed_up, .. } => {
-            let mut line = "Downloaded the server's vault.".to_string();
-            if backed_up.is_some() {
-                line.push_str(" Your previous copy was backed up first.");
-            }
-            SyncReply::Done { line, relock: true }
+            let kept = backed_up.map(|_| " Your previous copy was backed up first.".to_string());
+            ("Downloaded the server's vault.", true, kept)
         }
-        SyncOutcome::Conflict { .. } => SyncReply::Conflict,
-    }
+        _ => ("Already in sync.", false, None),
+    };
+    SyncReply::Done { line: format!("{line}{}", kept.unwrap_or_default()), relock }
 }
 
-fn friendly_sync_error(error: &password_manager::sync::SyncError) -> String {
-    use password_manager::sync::SyncError;
+fn friendly_sync_error(error: &SyncError) -> String {
     match error {
         SyncError::Network(_) => {
             "Couldn't reach the sync server. Make sure it's running and the address is right."
                 .into()
         }
-        SyncError::Server(m) => format!("The sync server returned an error: {m}"),
+        SyncError::Server(m) => format!("The sync server returned an error: {m}."),
         SyncError::Protocol(_) => {
             "The server's answer wasn't what the app expected. Check that the address points to \
              a pm-server."
@@ -2249,7 +3107,7 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     }
 
     // Headline counts.
-    ui.label(format!("{} login(s) checked.", summary.total));
+    ui.label(format!("{} checked.", count(summary.total, "login")));
     let mut parts = Vec::new();
     if summary.weak > 0 {
         parts.push(format!("{} weak", summary.weak));
@@ -2263,10 +3121,15 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     if summary.breached > 0 {
         parts.push(format!("{} found in breaches", summary.breached));
     }
-    if parts.is_empty() {
-        ui.colored_label(egui::Color32::from_rgb(40, 160, 70), "Everything looks good.");
-    } else {
+    // A check that is still running, or that got no answer, says nothing about
+    // these passwords.
+    let all_clear = summary.all_clear(!matches!(hv.breach, BreachStatus::Idle));
+    if !parts.is_empty() {
         ui.label(parts.join(", "));
+    } else if all_clear {
+        ui.colored_label(egui::Color32::from_rgb(40, 160, 70), "Everything looks good.");
+    } else if !matches!(hv.breach, BreachStatus::Running(_)) {
+        ui.label("No other problems found, but the breach check below isn't complete.");
     }
 
     ui.add_space(12.0);
@@ -2295,8 +3158,10 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
                 let line = breach_result_line(*checked, *breached);
                 if *breached > 0 {
                     ui.colored_label(ui.visuals().error_fg_color, line);
-                } else {
+                } else if *unchecked == 0 {
                     ui.colored_label(egui::Color32::from_rgb(40, 160, 70), line);
+                } else if *checked > 0 {
+                    ui.label(line);
                 }
                 if *unchecked > 0 {
                     ui.colored_label(
@@ -2326,7 +3191,9 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     flagged.sort_by_key(|r| r.name.to_lowercase());
 
     if flagged.is_empty() {
-        ui.label("Nothing needs your attention right now.");
+        if all_clear {
+            ui.label("Nothing needs your attention right now.");
+        }
         return;
     }
 
@@ -2335,7 +3202,7 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         for row in flagged {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&row.name).strong());
+                ui.label(egui::RichText::new(printable(&row.name)).strong());
                 if row.strength.is_weak() {
                     ui.colored_label(strength_color(ui, row.strength), row.strength.label());
                 }
@@ -2400,7 +3267,13 @@ fn sentence(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::breach_result_line;
+    use password_manager::health::{BreachCheck, BreachChecker, BreachError, PasswordHash};
+    use password_manager::{DEFAULT_IDLE_TIMEOUT, Entry, KdfParams, Session, Vault};
+
+    use super::{
+        Action, BreachStatus, ChangeStep, Force, ImportView, SyncOutcome, SyncReply, SyncStatus,
+        breach_result_line, browser, egui, run_sync_once, sync, sync_reply_for,
+    };
 
     #[test]
     fn clean_result_says_clean_with_count() {
@@ -2426,8 +3299,6 @@ mod tests {
 
     #[test]
     fn up_to_date_reports_in_sync_without_relocking() {
-        use super::{SyncReply, sync_reply_for};
-        use password_manager::sync::SyncOutcome;
         match sync_reply_for(SyncOutcome::UpToDate) {
             SyncReply::Done { line, relock } => {
                 assert!(line.to_lowercase().contains("in sync"), "got: {line}");
@@ -2439,9 +3310,7 @@ mod tests {
 
     #[test]
     fn a_push_does_not_relock() {
-        use super::{SyncReply, sync_reply_for};
-        use password_manager::sync::SyncOutcome;
-        match sync_reply_for(SyncOutcome::Pushed { version: 4 }) {
+        match sync_reply_for(SyncOutcome::Pushed { version: 4, backed_up: None }) {
             SyncReply::Done { line, relock } => {
                 assert!(line.to_lowercase().contains("uploaded"), "got: {line}");
                 assert!(!relock, "a push leaves the local file as it was");
@@ -2452,8 +3321,6 @@ mod tests {
 
     #[test]
     fn a_pull_asks_to_unlock_again() {
-        use super::{SyncReply, sync_reply_for};
-        use password_manager::sync::SyncOutcome;
         // A pull replaces the local file, so the open session is stale.
         match sync_reply_for(SyncOutcome::Pulled { version: 4, backed_up: None }) {
             SyncReply::Done { line, relock } => {
@@ -2466,8 +3333,6 @@ mod tests {
 
     #[test]
     fn a_pull_mentions_the_backup_when_there_is_one() {
-        use super::{SyncReply, sync_reply_for};
-        use password_manager::sync::SyncOutcome;
         let backed_up = Some(std::path::PathBuf::from("my-passwords.pmv.backup"));
         match sync_reply_for(SyncOutcome::Pulled { version: 9, backed_up }) {
             SyncReply::Done { line, .. } => {
@@ -2478,22 +3343,83 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_becomes_a_choice() {
-        use super::{SyncReply, sync_reply_for};
-        use password_manager::sync::SyncOutcome;
+    fn every_open_question_offers_only_the_choices_that_work() {
+        let why = "not a vault file".to_string();
+        for (outcome, both) in [
+            (SyncOutcome::Conflict { server_version: 2 }, true),
+            (SyncOutcome::ServerChanged { server_version: 2 }, true),
+            (SyncOutcome::OlderCopy { server_version: 2 }, true),
+            (SyncOutcome::ServerEmpty, false),
+            (SyncOutcome::UnusableServerCopy { server_version: 2, why }, false),
+        ] {
+            let SyncReply::Question { text, can_keep_server } = sync_reply_for(outcome) else {
+                panic!("nothing was moved, so this is a question");
+            };
+            assert_eq!(can_keep_server, both, "for: {text}");
+            let mut app = open_app("question", &[]);
+            app.main_screen.sync_panel = true;
+            app.main_screen.sync.status =
+                SyncStatus::Question { text: text.clone(), can_keep_server };
+            let shown = screen_text(&mut app);
+            assert_eq!(shown.contains("Keep the server's"), both, "got: {shown}");
+            assert_eq!(shown.contains("Upload mine"), !both, "got: {shown}");
+            assert!(shown.contains("Nothing was moved") || shown.contains("was left alone"));
+        }
+    }
+
+    #[test]
+    fn a_push_says_where_the_servers_copy_went() {
+        let backed_up = Some(std::path::PathBuf::from("/home/me/v.pmv.conflict-17"));
+        let SyncReply::Done { line, .. } =
+            sync_reply_for(SyncOutcome::Pushed { version: 5, backed_up })
+        else {
+            panic!("a push is done");
+        };
+        assert!(line.contains("saved as v.pmv.conflict-17"), "got: {line}");
+    }
+
+    #[test]
+    fn a_typed_token_reaches_the_server_and_outlives_a_lock() {
+        let server = sync::listen("127.0.0.1:0", true, false).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let mut app = open_app("token", &["Email"]);
+        let storage = sync::ServerStorage::new(app.path().with_file_name("server"));
+        std::thread::spawn(move || sync::serve(server, storage, Some("s3cret".into())));
+
+        let refused = run_sync_once(&app.path(), &url, "", Force::Auto);
         assert!(
-            matches!(
-                sync_reply_for(SyncOutcome::Conflict { server_version: 2 }),
-                SyncReply::Conflict
-            ),
-            "a conflict should offer a choice, not a plain line"
+            matches!(&refused, SyncReply::Failed(why) if why.contains("access token")),
+            "got: {refused:?}"
         );
+
+        app.sync_token.push_str("s3cret");
+        app.lock(None);
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        app.main_screen.sync.server = url;
+        app.apply(Action::SyncNow);
+        for _ in 0..500 {
+            app.check_sync_work();
+            if !matches!(app.main_screen.sync.status, SyncStatus::Running(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matches!(&app.main_screen.sync.status, SyncStatus::Done(line) if line.contains("Uploaded"))
+        );
+
+        app.main_screen.sync_panel = true;
+        let folder = std::fs::read_dir(app.path().parent().unwrap()).unwrap();
+        for file in folder.map(|f| f.unwrap().path()).filter(|p| p.is_file()) {
+            let bytes = std::fs::read(&file).unwrap();
+            assert!(!bytes.windows(6).any(|w| w == b"s3cret"), "{} has it", file.display());
+        }
+        assert!(!screen_text(&mut app).contains("s3cret"));
     }
 
     #[test]
     fn an_unreachable_server_reads_plainly() {
-        use super::friendly_sync_error;
-        use password_manager::sync::SyncError;
+        use super::{SyncError, friendly_sync_error};
         let line = friendly_sync_error(&SyncError::Network("connection refused".into()));
         assert!(line.to_lowercase().contains("reach"), "got: {line}");
         // The pop-up should not point at the command-line tool.
@@ -2502,12 +3428,10 @@ mod tests {
 
     #[test]
     fn a_missing_address_is_reported_without_touching_the_network() {
-        use super::{SyncReply, run_sync_once};
-        use password_manager::sync::Force;
         // A path with no saved sync state, and no address typed: it should ask
         // for the address and never try to connect.
         let path = std::env::temp_dir().join(format!("pm-sync-test-{}.pmv", std::process::id()));
-        match run_sync_once(&path, "", Force::Auto) {
+        match run_sync_once(&path, "", "", Force::Auto) {
             SyncReply::Failed(line) => {
                 assert!(line.to_lowercase().contains("address"), "got: {line}");
             }
@@ -2543,14 +3467,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pm-gui-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let mut app = super::App::new(root.join("v.pmv").display().to_string());
+        let mut app =
+            super::App::new(egui::Context::default(), root.join("v.pmv").display().to_string());
         app.backup_dir = root.join("backups");
+        app.data_dir = root.join("data");
         app
     }
 
-    fn vault() -> password_manager::Vault {
-        use password_manager::{KdfParams, Vault};
-        Vault::create("my test master password", KdfParams::fast_for_tests()).unwrap()
+    fn vault() -> Vault {
+        Vault::create(MASTER, KdfParams::fast_for_tests()).unwrap()
     }
 
     fn lose_a_backed_up_vault(app: &super::App) -> Vec<u8> {
@@ -2566,43 +3491,1011 @@ mod tests {
         bytes
     }
 
-    fn screen_text(app: &mut super::App) -> String {
-        use super::egui;
+    // One redraw, `secs` after the last one. Gives every text on screen and
+    // where it is.
+    fn frame(
+        app: &mut super::App,
+        secs: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        frame_and_copied(app, secs, events).0
+    }
 
-        fn collect(shape: &egui::Shape, out: &mut String) {
+    // Also what egui itself put on the clipboard.
+    fn frame_and_copied(
+        app: &mut super::App,
+        secs: f64,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, egui::Rect)>, Vec<String>) {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
             match shape {
                 egui::Shape::Text(text) => {
-                    out.push_str(text.galley.text());
-                    out.push('\n');
+                    out.push((text.galley.text().to_string(), text.visual_bounding_rect()));
                 }
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
                 _ => {}
             }
         }
 
-        let ctx = egui::Context::default();
+        let ctx = app.ctx.clone();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                super::egui::vec2(860.0, 560.0),
+                egui::vec2(860.0, 560.0),
             )),
+            time: Some(ctx.input(|i| i.time) + secs),
+            events,
             ..Default::default()
         };
-        let mut text = String::new();
-        for _ in 0..3 {
-            let output = ctx.run_ui(input.clone(), |ui| {
-                if app.session.is_some() {
-                    app.main_screen_ui(ui);
-                } else {
-                    egui::CentralPanel::default_margins().show(ui, |ui| app.lock_screen_ui(ui));
-                }
-            });
-            text.clear();
-            output.shapes.iter().for_each(|s| collect(&s.shape, &mut text));
-            let mut textures = output.textures_delta;
-            textures.clear();
+        let output = ctx.run_ui(input, |ui| {
+            if app.session.is_some() {
+                app.main_screen_ui(ui);
+            } else {
+                egui::CentralPanel::default_margins().show(ui, |ui| app.lock_screen_ui(ui));
+            }
+        });
+        let mut texts = Vec::new();
+        output.shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
+        let mut textures = output.textures_delta;
+        textures.clear();
+        let copied = output.platform_output.commands.into_iter().filter_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        });
+        (texts, copied.collect())
+    }
+
+    fn screen_text(app: &mut super::App) -> String {
+        frame(app, 0.0, vec![]);
+        frame(app, 0.0, vec![]);
+        let texts = frame(app, 0.0, vec![]);
+        texts.iter().map(|(text, _)| format!("{text}\n")).collect()
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn click(at: egui::Pos2) -> [egui::Event; 3] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [egui::Event::PointerMoved(at), button(true), button(false)]
+    }
+
+    fn session() -> Session {
+        Session::new(vault(), DEFAULT_IDLE_TIMEOUT)
+    }
+
+    fn wait_for_unlock(app: &mut super::App) {
+        for _ in 0..500 {
+            app.check_background_work();
+            if app.working.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        text
+        panic!("the unlock never finished");
+    }
+
+    const MASTER: &str = "my test master password";
+
+    #[test]
+    fn undo_does_not_bring_the_master_password_back() {
+        let mut app = temp_app("undo");
+        std::fs::write(app.path(), vault().to_bytes().unwrap()).unwrap();
+        frame(&mut app, 0.0, vec![]);
+        frame(&mut app, 0.1, vec![egui::Event::Text(MASTER.into())]);
+        // Undo points are made once the text has been still for a second.
+        for _ in 0..6 {
+            frame(&mut app, 0.5, vec![]);
+        }
+        assert_eq!(app.lock_screen.master.as_str(), MASTER, "the box has the focus");
+        frame(&mut app, 0.1, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        wait_for_unlock(&mut app);
+        assert!(app.session.is_some());
+        frame(&mut app, 0.1, vec![]);
+
+        app.lock(None);
+        frame(&mut app, 1.0, vec![]);
+        frame(&mut app, 0.1, vec![]);
+        for undo in [egui::Key::Z, egui::Key::Z, egui::Key::Y] {
+            frame(&mut app, 0.1, vec![key(undo, egui::Modifiers::COMMAND)]);
+            assert_eq!(app.lock_screen.master.as_str(), "", "undo gave it back");
+        }
+    }
+
+    #[test]
+    fn a_shown_password_box_has_no_undo_either() {
+        let mut app = temp_app("undo-editor");
+        app.session = Some(session());
+        app.main_screen.editor = Some(super::Editor::new(Some(Entry::new("Bank", "", "hunter2"))));
+        let texts = frame(&mut app, 0.0, vec![]);
+        // Click into the 2FA box, which is never masked, and leave a key there.
+        let hint = |t: &(String, _)| t.0.contains("otpauth://");
+        let at = texts.iter().find(|t| hint(t)).expect("the 2FA box").1.center();
+        for event in click(at) {
+            frame(&mut app, 0.1, vec![event]);
+        }
+        frame(&mut app, 0.1, vec![egui::Event::Text("JBSWY3DP".into())]);
+        for _ in 0..6 {
+            frame(&mut app, 0.5, vec![]);
+        }
+        let entry = &mut app.main_screen.editor.as_mut().unwrap().entry;
+        assert_eq!(entry.totp_secret, "JBSWY3DP");
+        entry.totp_secret.clear();
+        frame(&mut app, 0.1, vec![key(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!(app.main_screen.editor.as_ref().unwrap().entry.totp_secret, "");
+    }
+
+    #[test]
+    fn locking_ends_an_unlock_that_is_still_running() {
+        let mut app = temp_app("late-unlock");
+        std::fs::write(app.path(), vault().to_bytes().unwrap()).unwrap();
+        app.lock_screen.master.push_str(MASTER);
+        app.start_unlock(&app.ctx.clone());
+        assert!(app.working.is_some());
+
+        app.lock(None);
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        app.check_background_work();
+        assert!(app.session.is_none(), "it must not open after the lock");
+    }
+
+    #[test]
+    fn locking_empties_the_password_boxes() {
+        let mut app = temp_app("typed");
+        app.lock_screen.master.push_str(MASTER);
+        app.lock_screen.confirm.push_str(MASTER);
+        frame(&mut app, 0.0, vec![]);
+        frame(&mut app, 0.0, vec![]);
+        let remembered =
+            |app: &super::App| app.ctx.data_mut(|d| d.count::<egui::text_edit::TextEditState>());
+        assert!(remembered(&app) > 0);
+        app.lock(None);
+        assert_eq!(remembered(&app), 0);
+        assert!(app.lock_screen.master.is_empty());
+        assert!(app.lock_screen.confirm.is_empty());
+    }
+
+    #[test]
+    fn undo_does_not_bring_back_what_another_editor_held() {
+        let mut app = temp_app("undo-notes");
+        app.session = Some(session());
+        app.apply(Action::NewLogin);
+        frame(&mut app, 0.0, vec![]);
+        frame(&mut app, 0.1, vec![egui::Event::Text("a private name".into())]);
+        for _ in 0..6 {
+            frame(&mut app, 0.5, vec![]);
+        }
+        app.apply(Action::CancelEditor);
+        app.apply(Action::NewLogin);
+        frame(&mut app, 0.1, vec![]);
+        frame(&mut app, 0.1, vec![]);
+        frame(&mut app, 0.1, vec![key(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!(app.main_screen.editor.as_ref().unwrap().entry.name, "");
+    }
+
+    // Unlocked, with these logins saved on disk.
+    fn open_app(name: &str, logins: &[&str]) -> super::App {
+        let mut app = temp_app(name);
+        let mut vault = vault();
+        for login in logins {
+            vault.add_entry(Entry::new(login, "me", "old password"));
+        }
+        vault.save_in(&app.path(), &app.backup_dir).unwrap();
+        app.session = Some(Session::new(vault, DEFAULT_IDLE_TIMEOUT));
+        app
+    }
+
+    fn on_disk(app: &super::App) -> Vault {
+        Vault::open_file(&app.path(), MASTER).unwrap()
+    }
+
+    // What pm-cli does when it runs while the app is open.
+    fn other_program(app: &super::App, edit: impl FnOnce(&mut Vault)) {
+        let mut vault = on_disk(app);
+        vault
+            .update_in(&app.path(), &app.backup_dir, |v| {
+                edit(v);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn set_password(vault: &mut Vault, name: &str, password: &str) {
+        let mut entry = vault.find(name).unwrap().clone();
+        entry.password = password.into();
+        vault.replace_entry(name, entry);
+    }
+
+    fn type_password(app: &mut super::App, name: &str, password: &str) {
+        app.apply(Action::Edit(name.into()));
+        app.main_screen.editor.as_mut().unwrap().entry.password = password.into();
+    }
+
+    fn password_in(vault: &Vault, name: &str) -> String {
+        vault.find(name).map(|e| e.password.clone()).unwrap_or_default()
+    }
+
+    fn message(app: &super::App) -> String {
+        app.main_screen.message.clone().map(|(text, _)| text).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_save_keeps_what_another_program_saved_meanwhile() {
+        let mut app = open_app("both", &["Email", "Bank"]);
+        type_password(&mut app, "Email", "new password");
+        other_program(&app, |v| v.add_entry(Entry::new("Shop", "me", "pw")));
+
+        app.apply(Action::SaveEditor);
+
+        assert!(app.main_screen.editor.is_none());
+        assert!(message(&app).contains("changes made by another program"), "{}", message(&app));
+        assert_eq!(password_in(&on_disk(&app), "Email"), "new password");
+        assert!(on_disk(&app).find("Shop").is_some());
+        assert!(screen_text(&mut app).contains("Shop"), "the list shows it too");
+    }
+
+    #[test]
+    fn a_login_changed_in_both_places_is_not_replaced_without_asking() {
+        let mut app = open_app("clash", &["Email"]);
+        type_password(&mut app, "Email", "mine");
+        other_program(&app, |v| set_password(v, "Email", "theirs"));
+
+        app.apply(Action::SaveEditor);
+        assert_eq!(password_in(&on_disk(&app), "Email"), "theirs");
+        let editor = app.main_screen.editor.as_ref().expect("the editor stays open");
+        assert_eq!(editor.entry.password, "mine");
+        assert!(editor.error.as_ref().unwrap().contains("Save again to replace"));
+
+        // Cancel would leave theirs, on screen as well.
+        assert_eq!(password_in(app.session.as_mut().unwrap().peek().unwrap(), "Email"), "theirs");
+        app.apply(Action::SaveEditor);
+        assert!(app.main_screen.editor.is_none());
+        assert_eq!(password_in(&on_disk(&app), "Email"), "mine");
+    }
+
+    #[test]
+    fn a_login_deleted_elsewhere_comes_back_only_after_a_second_save() {
+        let mut app = open_app("gone", &["Email"]);
+        type_password(&mut app, "Email", "mine");
+        other_program(&app, |v| assert!(v.remove_entry("Email")));
+
+        app.apply(Action::SaveEditor);
+        assert!(on_disk(&app).find("Email").is_none());
+        app.apply(Action::SaveEditor);
+        assert_eq!(password_in(&on_disk(&app), "Email"), "mine");
+    }
+
+    #[test]
+    fn a_login_changed_elsewhere_is_not_deleted_unseen() {
+        let mut app = open_app("delete", &["Email"]);
+        other_program(&app, |v| set_password(v, "Email", "theirs"));
+        app.apply(Action::Delete("Email".into()));
+        assert_eq!(password_in(&on_disk(&app), "Email"), "theirs");
+        assert!(message(&app).contains("Didn't delete"), "{}", message(&app));
+        app.apply(Action::Delete("Email".into()));
+        assert!(on_disk(&app).find("Email").is_none());
+    }
+
+    #[test]
+    fn a_new_login_does_not_replace_one_with_the_same_name() {
+        let mut app = open_app("taken", &["Email"]);
+        other_program(&app, |v| v.add_entry(Entry::new("Bank", "me", "theirs")));
+        app.apply(Action::NewLogin);
+        app.main_screen.editor.as_mut().unwrap().entry.name = "bank".into();
+        app.apply(Action::SaveEditor);
+        assert_eq!(password_in(&on_disk(&app), "Bank"), "theirs");
+        assert!(app.main_screen.editor.is_some());
+    }
+
+    #[test]
+    fn a_replaced_file_is_left_alone_and_the_typed_login_can_still_be_saved() {
+        let mut app = open_app("replaced", &["Email"]);
+        type_password(&mut app, "Email", "mine");
+        let theirs = Vault::create("someone else", KdfParams::fast_for_tests()).unwrap();
+        let theirs = theirs.to_bytes().unwrap();
+        std::fs::write(app.path(), &theirs).unwrap();
+
+        app.apply(Action::SaveEditor);
+        assert!(app.main_screen.editor.is_some(), "the editor stays open");
+        let text = screen_text(&mut app);
+        assert!(text.contains("The password file was replaced"), "got: {text}");
+
+        app.apply(Action::SaveSeparately);
+        assert_eq!(std::fs::read(app.path()).unwrap(), theirs);
+        let folder = std::fs::read_dir(app.path().parent().unwrap()).unwrap();
+        let copy = folder
+            .map(|file| file.unwrap().path())
+            .find(|path| path.to_string_lossy().contains(".conflict-"))
+            .expect("a separate file");
+        assert_eq!(password_in(&Vault::open_file(&copy, MASTER).unwrap(), "Email"), "mine");
+        let text = screen_text(&mut app);
+        assert!(text.contains("Saved as") && !text.contains("Save as separate file"));
+        app.lock(None);
+        assert_eq!(app.lock_screen.notice, None, "nothing was lost");
+    }
+
+    // Stops writes to the vault by putting a folder where the temporary file goes.
+    fn block_saves(app: &super::App) -> std::path::PathBuf {
+        let folder = app.path().with_file_name("v.pmv.tmp");
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_editor_and_a_lock_says_what_was_lost() {
+        let mut app = open_app("failed", &["Email"]);
+        block_saves(&app);
+        type_password(&mut app, "Email", "mine");
+        app.apply(Action::SaveEditor);
+
+        assert!(app.main_screen.editor.as_ref().unwrap().error.is_some());
+        let open = app.session.as_mut().unwrap().peek().unwrap();
+        assert_eq!(password_in(open, "Email"), "old password", "memory matches the disk");
+
+        app.lock(None);
+        let text = screen_text(&mut app);
+        assert!(text.contains("What you typed in the open login wasn't saved."), "got: {text}");
+    }
+
+    #[test]
+    fn a_failed_save_is_tried_again_just_before_the_idle_lock() {
+        let mut app = open_app("retry", &["Email"]);
+        let blocked = block_saves(&app);
+        type_password(&mut app, "Email", "mine");
+        app.apply(Action::SaveEditor);
+        app.retry_failed_save();
+        assert!(app.main_screen.editor.is_some(), "there is plenty of time left");
+
+        std::fs::remove_dir(blocked).unwrap();
+        app.session = Some(Session::new(on_disk(&app), std::time::Duration::from_secs(2)));
+        app.main_screen.editor.as_mut().unwrap().entry.password.push_str(" and more");
+        app.retry_failed_save();
+        assert!(app.main_screen.editor.is_some(), "nobody pressed Save on this text");
+
+        app.main_screen.editor.as_mut().unwrap().entry.password = "mine".into();
+        app.retry_failed_save();
+        assert!(app.main_screen.editor.is_none());
+        assert_eq!(password_in(&on_disk(&app), "Email"), "mine");
+    }
+
+    #[test]
+    fn a_lock_without_changes_says_nothing_about_them() {
+        let mut app = open_app("quiet", &["Email"]);
+        app.apply(Action::Edit("Email".into()));
+        app.lock(None);
+        assert_eq!(app.lock_screen.notice, None);
+    }
+
+    #[test]
+    fn editing_the_notes_does_not_make_the_password_look_new() {
+        let mut app = open_app("age", &["Email"]);
+        let old = app.session.as_mut().unwrap().peek().unwrap().find("Email").unwrap().updated_at;
+        assert!(old > 0);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        app.apply(Action::Edit("Email".into()));
+        app.main_screen.editor.as_mut().unwrap().entry.notes = "a note".into();
+        app.apply(Action::SaveEditor);
+        assert_eq!(on_disk(&app).find("Email").unwrap().updated_at, old);
+        assert!(screen_text(&mut app).contains("Password saved"));
+    }
+
+    #[test]
+    fn a_missing_backup_is_shown_until_a_save_has_one() {
+        let mut app = open_app("no-backup", &["Email"]);
+        // The vault was new, so there is no backups folder yet.
+        std::fs::write(&app.backup_dir, "not a folder").unwrap();
+        type_password(&mut app, "Email", "mine");
+        app.apply(Action::SaveEditor);
+        assert_eq!(password_in(&on_disk(&app), "Email"), "mine");
+        assert!(screen_text(&mut app).contains("couldn't keep a backup"));
+
+        app.lock(None);
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        assert!(screen_text(&mut app).contains("couldn't keep a backup"), "a lock keeps it");
+
+        std::fs::remove_file(&app.backup_dir).unwrap();
+        type_password(&mut app, "Email", "again");
+        app.apply(Action::SaveEditor);
+        assert!(!screen_text(&mut app).contains("couldn't keep a backup"));
+    }
+
+    fn connect(app: &mut super::App) {
+        let path = app.path();
+        let vault = app.session.as_mut().unwrap().peek().unwrap();
+        let token = browser::BrowserConfig::load_or_create(&path).unwrap().token(vault);
+        let records = super::App::connector_records(vault);
+        // Not the usual port, which the real app may be using.
+        let server = browser::ConnectorServer::start("127.0.0.1:0", token, records).unwrap();
+        app.connector = Some(server);
+    }
+
+    fn token(app: &super::App) -> String {
+        app.connector.as_ref().unwrap().token().to_string()
+    }
+
+    #[test]
+    fn resetting_the_token_replaces_it_at_once_and_for_next_time() {
+        let mut app = open_app("reset", &["Email"]);
+        connect(&mut app);
+        let old = token(&app);
+        app.main_screen.connector_panel = true;
+        assert!(screen_text(&mut app).contains(&old));
+
+        app.apply(Action::ResetConnectorToken);
+
+        let new = token(&app);
+        assert_ne!(new, old);
+        let text = screen_text(&mut app);
+        assert!(text.contains(&new) && !text.contains(&old), "got: {text}");
+        connect(&mut app);
+        assert_eq!(token(&app), new, "it stays the same after turning it off and on");
+        let sidecar = std::fs::read(browser::BrowserConfig::sidecar_path(&app.path())).unwrap();
+        assert!(!String::from_utf8(sidecar).unwrap().contains(&new), "it isn't written down");
+    }
+
+    #[test]
+    fn extension_files_go_to_the_apps_own_folder() {
+        assert_eq!(
+            super::App::new(egui::Context::default(), String::new()).data_dir,
+            super::location::data_dir()
+        );
+        let mut app = open_app("extension", &[]);
+        app.main_screen.connector_panel = true;
+        for (flavor, folder) in [
+            (super::ExtensionFlavor::Chromium, "pm-extension-chrome"),
+            (super::ExtensionFlavor::Firefox, "pm-extension-firefox"),
+        ] {
+            app.apply(Action::SaveExtension(flavor));
+            let folder = app.data_dir.join(folder);
+            assert!(folder.join("manifest.json").is_file());
+            assert!(folder.join("popup.js").is_file());
+            let text = screen_text(&mut app).replace('\n', "");
+            assert!(text.contains(&folder.display().to_string()), "got: {text}");
+        }
+    }
+
+    #[test]
+    fn a_shown_password_can_only_be_copied_with_the_button() {
+        let mut app = open_app("select", &["Email"]);
+        app.main_screen.selected = Some("Email".into());
+        app.main_screen.show_password = true;
+        let copy = |app: &mut super::App, text: &str| {
+            frame(app, 1.0, vec![]);
+            let texts = frame(app, 1.0, vec![]);
+            let at = texts.iter().find(|(t, _)| t == text).expect(text).1.center();
+            for event in [click(at), click(at)].concat() {
+                frame(app, 0.02, vec![event]);
+            }
+            frame_and_copied(app, 0.02, vec![egui::Event::Copy]).1
+        };
+        assert_eq!(copy(&mut app, "me"), ["me"], "other text can be");
+        assert!(copy(&mut app, "old password").is_empty());
+    }
+
+    #[test]
+    fn long_codes_and_codes_pm_cannot_make_are_shown_as_what_they_are() {
+        let mut app = open_app("codes", &["Email"]);
+        let mut entry = Entry::new("Email", "me", "pw");
+        entry.totp_secret = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=8".into();
+        other_program(&app, |v| v.replace_entry("Email", entry.clone()));
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        app.main_screen.selected = Some("Email".into());
+        let text = screen_text(&mut app);
+        let halves = |line: &str| line.split(' ').map(str::len).collect::<Vec<_>>() == [4, 4];
+        let digits = |line: &str| line.chars().all(|c| c == ' ' || c.is_ascii_digit());
+        assert!(text.lines().any(|line| digits(line) && halves(line)), "got: {text}");
+
+        entry.totp_secret = "steam://JBSWY3DPEHPK3PXP".into();
+        other_program(&app, |v| v.replace_entry("Email", entry.clone()));
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        assert!(screen_text(&mut app).contains("Steam codes have their own format"));
+    }
+
+    // Uses the real clipboard, so it is not part of a normal run:
+    // cargo test --bin pm -- --ignored
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn every_copied_secret_gets_a_timer_and_is_gone_after_a_lock() {
+        fn clipboard() -> String {
+            arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default()
+        }
+        let mut app = open_app("clipboard", &["Email"]);
+        let mut entry = Entry::new("Email", "me", "hunter2");
+        entry.totp_secret = "JBSWY3DPEHPK3PXP".into();
+        other_program(&app, |v| v.replace_entry("Email", entry));
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        connect(&mut app);
+
+        for (action, about) in [
+            (Action::CopyPassword("Email".into()), 20),
+            (Action::CopyTotp("Email".into()), 30),
+            (Action::CopyConnectorToken, 60),
+        ] {
+            app.apply(action);
+            let left = app.copied.as_ref().expect("a timer").time_left().as_secs();
+            assert!((about - 2..=about).contains(&left), "{left} s for {about}");
+        }
+        assert_eq!(clipboard(), token(&app));
+
+        app.apply(Action::CopyUsername("Email".into()));
+        assert!(app.copied.is_none(), "no countdown for a name");
+
+        app.apply(Action::CopyPassword("Email".into()));
+        assert_eq!(clipboard(), "hunter2");
+        app.lock(None);
+        for _ in 0..600 {
+            app.check_clipboard();
+            if app.clearing.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.clearing.is_none());
+        assert_eq!(app.lock_screen.error, None);
+        assert_eq!(clipboard(), "");
+    }
+
+    // Answers one lookup with each of these, and takes its time.
+    struct Answers(std::sync::Mutex<Vec<Option<u64>>>);
+
+    impl BreachChecker for Answers {
+        fn lookup(&self, _: &PasswordHash) -> Result<u64, BreachError> {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let answer = self.0.lock().unwrap().pop().flatten();
+            answer.ok_or(BreachError::Network("offline".into()))
+        }
+    }
+
+    // What the dashboard says during and after a check with these answers.
+    fn breach_check(app: &mut super::App, answers: &[Option<u64>]) -> (String, String) {
+        let entries: Vec<Entry> = (0..answers.len())
+            .map(|i| Entry::new(&format!("Login {i}"), "me", &format!("Tr0ub4dour&3-xkcd-{i}")))
+            .collect();
+        let checker = Answers(std::sync::Mutex::new(answers.to_vec()));
+        app.main_screen.health = Some(super::HealthView {
+            report: super::health::analyze(&entries),
+            breach: BreachStatus::Running(BreachCheck::start(&entries, checker)),
+        });
+        let during = screen_text(app);
+        let running = |app: &super::App| {
+            let health = app.main_screen.health.as_ref().unwrap();
+            matches!(health.breach, BreachStatus::Running(_))
+        };
+        for _ in 0..500 {
+            app.check_breach_work();
+            if !running(app) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        (during, screen_text(app))
+    }
+
+    #[test]
+    fn only_a_complete_breach_check_says_that_all_is_well() {
+        let good = ["Everything looks good", "Nothing needs your attention"];
+        let says_good = |text: &str| good.iter().any(|line| text.contains(line));
+        let mut app = open_app("breaches", &["Email"]);
+
+        let (during, after) = breach_check(&mut app, &[Some(0)]);
+        assert!(during.contains("Checking..."), "got: {during}");
+        assert!(!says_good(&during), "got: {during}");
+        assert!(good.iter().all(|line| after.contains(line)), "got: {after}");
+
+        let (_, after) = breach_check(&mut app, &[None]);
+        assert!(after.contains("Couldn't get an answer"), "got: {after}");
+        assert!(!says_good(&after), "got: {after}");
+
+        let (_, after) = breach_check(&mut app, &[Some(0), None]);
+        assert!(after.contains("checked 1") && after.contains("1 couldn't be checked"));
+        assert!(!says_good(&after), "got: {after}");
+    }
+
+    // As if this file had just been chosen in the picker.
+    fn choose_csv(app: &mut super::App, csv: &str) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.main_screen.import = Some(ImportView::Picking(receiver));
+        assert!(screen_text(app).contains("Choose the CSV file"));
+        app.check_import_work();
+        assert!(matches!(app.main_screen.import, Some(ImportView::Picking(_))), "still choosing");
+        let parsed = super::import::parse(csv.as_bytes());
+        sender.send(Some(super::PickedCsv { file: "export.csv".into(), parsed })).ok().unwrap();
+        app.check_import_work();
+    }
+
+    const CSV: &str = "name,url,username,password,note,pin\n\
+                       Shop,https://shop.example,me,pw,,JBSWY3DP\n\
+                       Email,https://mail.example,me,,,\n";
+
+    #[test]
+    fn an_import_names_what_is_left_out_before_it_asks() {
+        let mut app = open_app("import", &["Bank"]);
+        choose_csv(&mut app, CSV);
+        let text = screen_text(&mut app);
+        assert!(text.contains("Not imported: the column \"pin\""), "got: {text}");
+        assert!(text.contains("line 3"), "got: {text}");
+        assert!(text.contains("Import 1 login"), "got: {text}");
+
+        app.apply(Action::ConfirmImport);
+        assert!(on_disk(&app).find("Shop").is_some());
+        let text = screen_text(&mut app);
+        assert!(text.contains("Keep export.csv for now"), "got: {text}");
+        assert!(!text.contains("Now delete"), "got: {text}");
+    }
+
+    #[test]
+    fn a_failed_import_never_says_to_delete_the_file_and_can_be_tried_again() {
+        let mut app = open_app("import-failed", &["Bank"]);
+        choose_csv(&mut app, "name,url,username,password\nShop,https://shop.example,me,pw\n");
+        let blocked = block_saves(&app);
+        app.apply(Action::ConfirmImport);
+        let text = screen_text(&mut app);
+        assert!(text.contains("Nothing was imported") && text.contains("Keep export.csv"));
+        assert!(!text.to_lowercase().contains("delete"), "got: {text}");
+        assert!(app.session.as_mut().unwrap().peek().unwrap().find("Shop").is_none());
+
+        assert!(text.contains("Try again"), "got: {text}");
+        std::fs::remove_dir(blocked).unwrap();
+        app.apply(Action::ConfirmImport);
+        assert!(on_disk(&app).find("Shop").is_some());
+        assert!(screen_text(&mut app).contains("Now delete export.csv"));
+    }
+
+    #[test]
+    fn a_lock_drops_an_import_that_is_waiting_for_a_file() {
+        let mut app = open_app("import-lock", &["Bank"]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.main_screen.import = Some(ImportView::Picking(receiver));
+        app.lock(None);
+        assert!(sender.send(None).is_err(), "nobody waits for the file any more");
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn without_a_file_picker_import_points_to_the_command_line() {
+        let mut app = open_app("import-cli", &["Bank"]);
+        app.apply(Action::Import);
+        assert!(screen_text(&mut app).contains("pm-cli import FILE"));
+    }
+
+    #[test]
+    fn backups_are_read_when_a_list_opens_and_not_for_every_frame() {
+        let mut app = open_app("listing", &["Email"]);
+        type_password(&mut app, "Email", "mine");
+        app.apply(Action::SaveEditor);
+        app.apply(Action::ShowRestorePanel);
+        assert!(screen_text(&mut app).contains("1 login)"));
+        let away = app.backup_dir.with_extension("away");
+        std::fs::rename(&app.backup_dir, &away).unwrap();
+        assert!(screen_text(&mut app).contains("1 login)"), "still the same list");
+
+        app.lock(None);
+        assert!(!screen_text(&mut app).contains("Restore from backup"), "a lock drops it");
+        std::fs::rename(&away, &app.backup_dir).unwrap();
+        app.vault_path.push(' ');
+        assert!(screen_text(&mut app).contains("Restore from backup"), "so does another path");
+        std::fs::rename(&app.backup_dir, &away).unwrap();
+        assert!(screen_text(&mut app).contains("Restore from backup"));
+    }
+
+    #[test]
+    fn names_that_reorder_text_or_fake_lines_are_shown_safely() {
+        let mut app = open_app("names", &[]);
+        // Shown raw, this reads like the name of another site.
+        let name = "Bank\u{202e}elpmaxe\nEmail";
+        let mut entry = Entry::new(name, "me\u{202e}", "weak");
+        entry.url = "https://a\u{202e}b.example".into();
+        entry.notes = "line one\nline\u{202e} two".into();
+        other_program(&app, |v| v.add_entry(entry));
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+
+        let mut shown = Vec::new();
+        app.apply(Action::Select(name.into()));
+        shown.push(screen_text(&mut app));
+        assert!(shown[0].contains("line one\nline\u{fffd} two"), "got: {}", shown[0]);
+        app.apply(Action::AskDelete(name.into()));
+        shown.push(screen_text(&mut app));
+        app.main_screen.confirm_delete = None;
+        app.apply(Action::ShowHealth);
+        shown.push(screen_text(&mut app));
+        app.apply(Action::Edit(name.into()));
+        app.apply(Action::SaveEditor);
+        shown.push(screen_text(&mut app));
+        for text in shown {
+            assert!(text.contains("Bank\u{fffd}elpmaxe\u{fffd}Email"), "got: {text}");
+            assert!(!text.contains('\u{202e}'), "got: {text}");
+        }
+    }
+
+    #[test]
+    fn dlls_are_limited_to_system32_before_anything_else() {
+        let source = include_str!("gui.rs");
+        let body = source.split_once("fn main() -> eframe::Result {").unwrap().1;
+        assert!(body.trim_start().starts_with("location::load_dlls_from_system32_only();"));
+    }
+
+    const NEW_MASTER: &str = "a new master password";
+
+    fn ask_for_new_master(app: &mut super::App, current: &str, new: &str, confirm: &str) {
+        app.apply(Action::ShowChangeMaster);
+        let form = app.main_screen.change_master.as_mut().unwrap();
+        form.current.push_str(current);
+        form.new.push_str(new);
+        form.confirm.push_str(confirm);
+        app.apply(Action::ChangeMaster);
+    }
+
+    fn wait_for_change(app: &mut super::App) {
+        for _ in 0..1000 {
+            app.check_change_work();
+            let form = app.main_screen.change_master.as_ref().unwrap();
+            if !matches!(form.step, ChangeStep::Running(_)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the change never finished");
+    }
+
+    fn opens_with(app: &super::App, master: &str) -> bool {
+        Vault::open_file(&app.path(), master).is_ok()
+    }
+
+    #[test]
+    fn a_new_master_password_replaces_the_old_one_and_its_backups() {
+        let mut app = open_app("master", &["Email"]);
+        connect(&mut app);
+        let old_token = token(&app);
+        type_password(&mut app, "Email", "mine");
+        app.apply(Action::SaveEditor);
+        // The backup of a copy that is somewhere else.
+        let copy = app.path().with_file_name("copy.pmv");
+        std::fs::copy(app.path(), &copy).unwrap();
+        password_manager::backup::back_up(&copy, &app.backup_dir, std::time::SystemTime::now())
+            .unwrap();
+
+        ask_for_new_master(&mut app, MASTER, NEW_MASTER, NEW_MASTER);
+        assert!(screen_text(&mut app).contains("Changing it"));
+        wait_for_change(&mut app);
+
+        assert!(opens_with(&app, NEW_MASTER) && !opens_with(&app, MASTER));
+        assert_ne!(token(&app), old_token, "the extension's token goes with it");
+        let text = screen_text(&mut app);
+        assert!(text.contains("Your master password was changed."), "got: {text}");
+        assert!(text.contains("The old one still opens 2 backups"), "got: {text}");
+        assert!(text.contains("1 backup from another location"), "got: {text}");
+
+        app.apply(Action::DeleteOldBackups);
+        assert!(screen_text(&mut app).contains("Deleted 2 backups."));
+        let old = Vault::open_file(&copy, MASTER).unwrap();
+        let left = password_manager::backup::opened_by(&old, &app.path(), &app.backup_dir);
+        assert!(left.len() == 1 && left[0].elsewhere, "only the copy's backup is left");
+
+        app.apply(Action::HideChangeMaster);
+        type_password(&mut app, "Email", "after");
+        app.apply(Action::SaveEditor);
+        let saved = Vault::open_file(&app.path(), NEW_MASTER).unwrap();
+        assert_eq!(password_in(&saved, "Email"), "after");
+    }
+
+    #[test]
+    fn a_new_master_password_needs_the_current_one_and_no_typing_mistake() {
+        let mut app = open_app("master-typo", &["Email"]);
+        let before = std::fs::read(app.path()).unwrap();
+        for (current, new, confirm, why) in [
+            (MASTER, "short", "short", "at least 12"),
+            (MASTER, NEW_MASTER, "a new master passwrod", "don't match"),
+            (MASTER, MASTER, MASTER, "you have now"),
+            ("", NEW_MASTER, NEW_MASTER, "current master password first"),
+        ] {
+            ask_for_new_master(&mut app, current, new, confirm);
+            let form = app.main_screen.change_master.as_ref().unwrap();
+            assert!(matches!(form.step, ChangeStep::Asking));
+            assert!(form.error.as_ref().unwrap().contains(why), "got: {:?}", form.error);
+        }
+
+        ask_for_new_master(&mut app, "not my password", NEW_MASTER, NEW_MASTER);
+        wait_for_change(&mut app);
+        let text = screen_text(&mut app);
+        assert!(text.contains("isn't your current master password"), "got: {text}");
+        assert_eq!(std::fs::read(app.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn a_new_master_password_that_was_not_saved_is_not_used_later() {
+        let mut app = open_app("master-failed", &["Email"]);
+        let blocked = block_saves(&app);
+        ask_for_new_master(&mut app, MASTER, NEW_MASTER, NEW_MASTER);
+        wait_for_change(&mut app);
+        assert!(screen_text(&mut app).contains("Your master password wasn't changed."));
+
+        std::fs::remove_dir(blocked).unwrap();
+        type_password(&mut app, "Email", "mine");
+        app.apply(Action::SaveEditor);
+        assert_eq!(password_in(&on_disk(&app), "Email"), "mine");
+    }
+
+    #[test]
+    fn a_new_master_password_keeps_what_another_program_saved() {
+        let mut app = open_app("master-both", &["Email"]);
+        other_program(&app, |v| v.add_entry(Entry::new("Shop", "me", "pw")));
+        ask_for_new_master(&mut app, MASTER, NEW_MASTER, NEW_MASTER);
+        wait_for_change(&mut app);
+        assert!(Vault::open_file(&app.path(), NEW_MASTER).unwrap().find("Shop").is_some());
+    }
+
+    #[test]
+    fn a_lock_stops_a_new_master_password_that_is_not_saved_yet() {
+        let mut app = open_app("master-lock", &["Email"]);
+        ask_for_new_master(&mut app, MASTER, NEW_MASTER, NEW_MASTER);
+        app.lock(None);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        app.check_change_work();
+        assert!(opens_with(&app, MASTER));
+    }
+
+    #[test]
+    fn a_click_elsewhere_does_not_throw_away_a_typed_login() {
+        let mut app = open_app("leave", &["Email", "Bank"]);
+        type_password(&mut app, "Email", "mine");
+        for action in [
+            Action::Select("Bank".into()),
+            Action::Edit("Bank".into()),
+            Action::NewLogin,
+            Action::ShowHealth,
+        ] {
+            app.apply(action);
+            let editor = app.main_screen.editor.as_ref().expect("still open");
+            assert_eq!(editor.entry.password, "mine");
+        }
+        assert!(screen_text(&mut app).contains("Save or cancel this login first."));
+        app.apply(Action::CancelEditor);
+        app.apply(Action::Select("Bank".into()));
+        assert!(app.main_screen.editor.is_none());
+    }
+
+    #[test]
+    fn a_download_keeps_what_was_typed_while_the_sync_ran() {
+        let mut app = open_app("sync-typing", &["Email"]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.main_screen.sync.status = SyncStatus::Running(receiver);
+        type_password(&mut app, "Email", "mine");
+        other_program(&app, |v| v.add_entry(Entry::new("Shop", "me", "pw")));
+        sender.send(SyncReply::Done { line: "Downloaded.".into(), relock: true }).unwrap();
+        app.check_sync_work();
+
+        assert_eq!(message(&app), "Downloaded.");
+        assert!(screen_text(&mut app).contains("Shop"), "the download is shown");
+        app.apply(Action::SaveEditor);
+        assert_eq!(password_in(&on_disk(&app), "Email"), "mine");
+        assert!(on_disk(&app).find("Shop").is_some());
+
+        // One with another master password can't be shown, but nothing is lost.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.main_screen.sync.status = SyncStatus::Running(receiver);
+        type_password(&mut app, "Email", "mine too");
+        let theirs = Vault::create("someone else", KdfParams::fast_for_tests()).unwrap();
+        std::fs::write(app.path(), theirs.to_bytes().unwrap()).unwrap();
+        sender.send(SyncReply::Done { line: "Downloaded.".into(), relock: true }).unwrap();
+        app.check_sync_work();
+        assert!(app.main_screen.editor.is_some());
+        assert!(screen_text(&mut app).contains("Save as separate file"));
+    }
+
+    #[test]
+    fn a_sync_that_ends_with_its_window_closed_still_says_how() {
+        let mut app = open_app("sync-closed", &[]);
+        let question = || SyncReply::Question { text: "Which one?".into(), can_keep_server: true };
+        for (reply, expected) in [
+            (SyncReply::Failed("No answer.".into()), "No answer."),
+            (question(), "Not synced yet. Open Sync and press Sync now."),
+        ] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            app.main_screen.sync.status = SyncStatus::Running(receiver);
+            sender.send(reply).unwrap();
+            app.check_sync_work();
+            assert_eq!(message(&app), expected);
+        }
+    }
+
+    #[test]
+    fn closing_the_window_asks_once_about_a_typed_login() {
+        let mut app = open_app("close", &["Email"]);
+        assert!(!app.typing_stops_a_close());
+        app.apply(Action::Edit("Email".into()));
+        assert!(!app.typing_stops_a_close(), "nothing was typed");
+        type_password(&mut app, "Email", "mine");
+        assert!(app.typing_stops_a_close());
+        assert!(screen_text(&mut app).contains("This login isn't saved yet."));
+        assert!(!app.typing_stops_a_close(), "the second time discards it");
+    }
+
+    #[test]
+    fn copying_from_a_shown_password_box_goes_through_the_timer() {
+        let ctx = egui::Context::default();
+        let mut editor = super::Editor::new(Some(Entry::new("Bank", "somebody", "hunter2")));
+        editor.show_password = true;
+        let mut actions = Vec::new();
+        // Tab goes from the name to the username and then to the password.
+        for (copied, taken) in [(vec!["somebody"], None), (vec![], Some("hunter2"))] {
+            let select = key(egui::Key::A, egui::Modifiers::COMMAND);
+            let tab = Some(key(egui::Key::Tab, egui::Modifiers::NONE));
+            let mut seen = Vec::new();
+            for event in [None, tab, Some(select), Some(egui::Event::Copy)] {
+                let input = egui::RawInput { events: Vec::from_iter(event), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    super::editor_ui(ui, &mut editor, &mut actions);
+                });
+                output.textures_delta.clear();
+                seen.extend(output.platform_output.commands.into_iter().filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                }));
+            }
+            assert_eq!(seen, copied);
+            let typed = actions.pop();
+            assert_eq!(
+                typed.map(|action| match action {
+                    Action::CopyTyped(secret) => secret.to_string(),
+                    _ => panic!("nothing else was pressed"),
+                }),
+                taken.map(str::to_string)
+            );
+        }
+    }
+
+    #[test]
+    fn long_values_leave_every_button_inside_the_window() {
+        let mut app = open_app("long", &[]);
+        let mut entry = Entry::new("Shop", &"me".repeat(60), &"W".repeat(64));
+        entry.url = format!("https://shop.example/{}", "path/".repeat(60));
+        entry.notes = "a long note ".repeat(20);
+        other_program(&app, |v| v.add_entry(entry));
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        app.apply(Action::Select("Shop".into()));
+        app.main_screen.show_password = true;
+        frame(&mut app, 0.1, vec![]);
+        frame(&mut app, 0.1, vec![]);
+        let texts = frame(&mut app, 0.1, vec![]);
+        for button in ["Copy", "Hide", "Edit"] {
+            let at = texts.iter().find(|(text, _)| text == button).expect(button).1;
+            assert!(at.right() < 860.0, "{button} is at {at:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_flyout_shows_its_message_below_a_long_list() {
+        let names: Vec<String> = (0..40).map(|i| format!("Login {i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut app = open_app("flyout", &names);
+        app.main_screen.message = Some(("Copied the username.".into(), false));
+        let ctx = app.ctx.clone();
+        let size = egui::Vec2::from(super::FLYOUT_SIZE);
+        let mut at = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.compact_ui(ui));
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.text() == "Copied the username."
+                {
+                    at = text.visual_bounding_rect();
+                }
+            }
+            output.textures_delta.clear();
+        }
+        assert!(at.is_positive() && at.bottom() < size.y, "it is at {at:?}");
     }
 
     #[test]
@@ -2643,22 +4536,63 @@ mod tests {
     }
 
     #[test]
+    fn restoring_an_old_master_password_says_to_change_it_again() {
+        let mut app = open_app("old-password", &["Email"]);
+        let restore = |app: &mut super::App| {
+            let backups = password_manager::backup::list(&app.path(), &app.backup_dir);
+            app.restore(&backups[0].path);
+            screen_text(app).contains("change it again now")
+        };
+        type_password(&mut app, "Email", "mine");
+        app.apply(Action::SaveEditor);
+        assert!(!restore(&mut app), "same password");
+
+        let mut vault = on_disk(&app);
+        vault.change_master_password("a new master password", None).unwrap();
+        vault.save_in(&app.path(), &app.backup_dir).unwrap();
+        assert!(restore(&mut app));
+    }
+
+    #[test]
+    fn a_password_file_in_an_old_place_can_be_opened_and_left_again() {
+        let mut app = open_app("others", &["Email"]);
+        app.lock(None);
+        let used = app.path();
+        let old = used.with_file_name("old.pmv");
+        std::fs::copy(&used, &old).unwrap();
+        app.moved_notice = Some("Another password file was found".into());
+        app.others = vec![old.clone()];
+
+        for wanted in [&old, &used] {
+            frame(&mut app, 0.1, vec![]);
+            let texts = frame(&mut app, 0.1, vec![]);
+            let at = texts.iter().find(|(text, _)| text == "Open this one").unwrap().1.center();
+            for event in click(at) {
+                frame(&mut app, 0.1, vec![event]);
+            }
+            assert_eq!(app.path(), *wanted);
+            assert!(!screen_text(&mut app).contains("Another password file was found"));
+        }
+        assert_eq!(app.others, [old]);
+    }
+
+    #[test]
     fn the_unlocked_app_lists_backups_by_date() {
-        use password_manager::{DEFAULT_IDLE_TIMEOUT, Session, backup};
+        use password_manager::backup;
         let mut app = temp_app("panel");
         lose_a_backed_up_vault(&app);
         let made = backup::list(&app.path(), &app.backup_dir)[0].made;
         app.session = Some(Session::new(vault(), DEFAULT_IDLE_TIMEOUT));
         assert!(screen_text(&mut app).contains("Restore from backup"));
 
-        app.main_screen.restore_panel = true;
+        app.apply(Action::ShowRestorePanel);
         let text = screen_text(&mut app);
         assert!(text.contains(&backup::label(made)), "got: {text}");
     }
 
     #[test]
     fn the_unlocked_app_shows_how_many_logins_a_backup_holds() {
-        use password_manager::{DEFAULT_IDLE_TIMEOUT, Entry, Session, backup};
+        use password_manager::backup;
         let mut app = temp_app("counts");
         let mut open = vault();
         open.add_entry(Entry::new("Email", "me", "pw"));
@@ -2666,7 +4600,7 @@ mod tests {
         std::fs::write(app.path(), open.to_bytes().unwrap()).unwrap();
         backup::back_up(&app.path(), &app.backup_dir, std::time::SystemTime::now()).unwrap();
         app.session = Some(Session::new(open, DEFAULT_IDLE_TIMEOUT));
-        app.main_screen.restore_panel = true;
+        app.apply(Action::ShowRestorePanel);
 
         let text = screen_text(&mut app);
         assert!(text.contains("2 logins"), "got: {text}");
