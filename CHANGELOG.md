@@ -33,9 +33,20 @@ fixes bump the last.
 - Only one button on a page is green.
 - A very long name in **Health check** no longer pushes its warnings out of the window.
 - Point at a login whose name or username is cut off to read all of it.
+- Buttons are pills, all the same height, and they react when you point at or press
+  them. That stops if animations are turned off in the Windows settings, and the
+  extension follows the same setting through the browser.
+- A copy button changes to **Copied** and counts down the seconds until the clipboard is
+  cleared.
+- A 2FA code has a ring that empties as its time runs out. The ring and the seconds turn
+  amber for the last five.
+- Search, lock, copy and show have small icons next to their words.
 
 ### Added
 
+- Ctrl+K finds a login: type a few letters and press Enter to open it. Ctrl+U, Ctrl+P and
+  Ctrl+T copy its username, password or 2FA code. They also work on the login that is
+  open, and on the one picked in the tray window.
 - Ctrl+F searches, Ctrl+N starts a new login and Ctrl+S saves it. Enter in the
   search box opens the first match.
 - Up and Down move through the list. In the tray window they pick a login, and

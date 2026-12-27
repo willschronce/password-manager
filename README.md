@@ -80,7 +80,7 @@ your logins again. To quit, right-click the icon.
 
 - Search your logins and copy a username or password with one click.
 - Generate passwords, with or without digits and symbols.
-- Show two-factor (TOTP) codes with a countdown.
+- Show two-factor (TOTP) codes with a countdown ring that turns amber near the end.
 - Find weak, reused and old passwords, and check for known data breaches if you
   ask for it.
 - Fill logins in Chrome, Edge and Firefox with a small extension.
@@ -88,9 +88,15 @@ your logins again. To quit, right-click the icon.
 - Back up the file before a change, and restore one from the app.
 - Sync between your devices through your own server.
 - Lock after five idle minutes, and clear copied passwords after 20 seconds.
-- Keyboard shortcuts in the app: Ctrl+F to search, Ctrl+N for a new login and
-  Ctrl+S to save it, and Up and Down to move through the list. In the small
-  window, pick a login with the arrows and press Enter to copy its password.
+- Find a login from the keyboard: Ctrl+K, a few letters, Enter.
+
+| Keys | What they do |
+|---|---|
+| Ctrl+K | Find a login. Enter opens it. In the small window, go to the search box |
+| Ctrl+U, Ctrl+P, Ctrl+T | Copy the username, password or 2FA code of the login you picked or opened |
+| Ctrl+F | Filter the list |
+| Ctrl+N, Ctrl+S | Start a new login, save it |
+| Up, Down | Move through the list. In the small window, Enter then copies the password |
 
 ### Password health
 
@@ -417,7 +423,7 @@ src/
   vault.rs, format.rs     encryption, saving, and the file format
   session.rs              automatic locking
   gui.rs                  pm, the desktop app
-  theme.rs                its colors, type, spacing and buttons
+  theme.rs                its colors, type, spacing, buttons and icons
   main.rs                 pm-cli
   server.rs               pm-server
   sync.rs                 sync rules, client and server storage

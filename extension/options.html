@@ -16,15 +16,15 @@
       input[type="password"] {
         width: 100%;
         box-sizing: border-box;
-        padding: 8px 10px;
+        height: 36px;
+        padding: 0 12px;
         border: 1px solid var(--field-border);
-        border-radius: 6px;
+        border-radius: 8px;
         background: var(--field);
         color: var(--text);
         font: inherit;
       }
       .row { margin-top: 12px; display: flex; gap: 8px; align-items: center; }
-      .row button { padding: 7px 16px; }
       #result { margin-top: 16px; min-height: 21px; }
     </style>
   </head>
@@ -32,7 +32,7 @@
     <h1><img src="icons/icon48.png" alt="" /> pm extension settings</h1>
     <p class="hint">Two steps to connect the extension to the app on your computer:</p>
     <ol>
-      <li>In the pm app, click <strong>Browser extension</strong>, then <strong>Turn on</strong> and <strong>Copy token</strong>. (From a terminal, <code>pm-cli connect</code> does the same and prints the token.)</li>
+      <li>In the pm app, click <strong>More</strong>, <strong>Browser extension</strong>, then <strong>Turn on</strong> and <strong>Copy token</strong>. (From a terminal, <code>pm-cli connect</code> does the same and prints the token.)</li>
       <li>Paste the token below and click <strong>Save</strong>. The vault never leaves your computer.</li>
     </ol>
 

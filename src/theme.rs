@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontFamily, FontId, Margin, Stroke, TextStyle, Theme,
-    vec2,
+    self, Color32, CornerRadius, FontData, FontFamily, FontId, Margin, Pos2, Stroke, TextStyle,
+    Theme, vec2,
 };
 
 // Spacing steps. Use these rather than new numbers.
@@ -22,7 +22,16 @@ pub const SECTION: f32 = 15.0;
 pub const BODY: f32 = 14.0;
 pub const SMALL: f32 = 12.5;
 
-const RADIUS: u8 = 6;
+const RADIUS: u8 = 8;
+
+// Every button is a pill. One height in the app, a smaller one inside the rows of
+// the tray window.
+pub const PILL: f32 = 36.0;
+#[cfg(any(windows, test))]
+pub const SMALL_PILL: f32 = 28.0;
+
+// How long a button takes to answer the mouse. Pop-ups fade in as fast.
+const MOTION: f32 = 0.12;
 
 pub struct Palette {
     pub surface: Color32,
@@ -126,11 +135,34 @@ pub fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
 
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
+    let motion = motion_wanted();
     for theme in [Theme::Light, Theme::Dark] {
         let mut style = (*ctx.style_of(theme)).clone();
         apply(&mut style, if theme == Theme::Dark { &DARK } else { &LIGHT });
+        style.animation_time = if motion { MOTION } else { 0.0 };
+        if !motion {
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        }
         ctx.set_style_of(theme, style);
     }
+}
+
+// "Animation effects" in the Windows settings.
+#[cfg(windows)]
+fn motion_wanted() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, value: *mut i32, flags: u32) -> i32;
+    }
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    let mut on = 1;
+    let answered = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on, 0) };
+    answered == 0 || on != 0
+}
+
+#[cfg(not(windows))]
+fn motion_wanted() -> bool {
+    true
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -167,7 +199,7 @@ fn apply(style: &mut egui::Style, p: &Palette) {
     let spacing = &mut style.spacing;
     spacing.item_spacing = vec2(S, S);
     spacing.button_padding = vec2(M, 5.0);
-    spacing.interact_size = vec2(40.0, 30.0);
+    spacing.interact_size = vec2(40.0, PILL);
     spacing.window_margin = Margin::same(20);
     spacing.icon_width = 18.0;
     spacing.icon_width_inner = 10.0;
@@ -188,6 +220,7 @@ fn apply(style: &mut egui::Style, p: &Palette) {
     visuals.selection.bg_fill = p.selected;
     visuals.selection.stroke = Stroke::new(1.5, p.selected_text);
     visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
 
     let widgets = &mut visuals.widgets;
     for (state, fill, outline) in [
@@ -211,7 +244,17 @@ fn apply(style: &mut egui::Style, p: &Palette) {
 
 // A text box with room around the text and an edge that can be seen.
 pub fn input<'a>(edit: egui::TextEdit<'a>) -> egui::TextEdit<'a> {
-    edit.margin(Margin::symmetric(10, 6))
+    edit.margin(Margin::symmetric(12, 9))
+}
+
+// The same, with room for the magnifying glass that `search_icon` draws.
+pub fn search_input<'a>(edit: egui::TextEdit<'a>) -> egui::TextEdit<'a> {
+    edit.margin(Margin { left: 36, ..Margin::symmetric(12, 9) })
+}
+
+pub fn search_icon(ui: &egui::Ui, response: &egui::Response) {
+    let at = egui::pos2(response.rect.left() + 20.0, response.rect.center().y);
+    paint_icon(ui.painter(), Icon::Search, at, 16.0, palette(ui).muted);
 }
 
 pub fn outline(ui: &egui::Ui, response: &egui::Response) {
@@ -226,72 +269,300 @@ pub fn outline(ui: &egui::Ui, response: &egui::Response) {
     }
 }
 
-fn filled(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    label: &str,
-    fill: Color32,
-    hover: Color32,
-    min_size: egui::Vec2,
-) -> egui::Response {
-    let before = ui.visuals().widgets.clone();
-    let widgets = &mut ui.visuals_mut().widgets;
-    for (state, color) in
-        [(&mut widgets.inactive, fill), (&mut widgets.hovered, hover), (&mut widgets.active, hover)]
-    {
-        state.weak_bg_fill = color;
-        state.bg_stroke = Stroke::NONE;
+// Line icons, drawn here so there is no icon font to ship.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    Search,
+    Lock,
+    Copy,
+    Show,
+    Hide,
+    More,
+    Add,
+    Check,
+}
+
+fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
+    // Positions go from -1 to 1 across the icon.
+    let half = size / 2.0;
+    let at = |x: f32, y: f32| center + vec2(x, y) * half;
+    let stroke = Stroke::new(size * 0.1, color);
+    let line = |points: Vec<Pos2>| {
+        painter.line(points, stroke);
+    };
+    let frame = |left_top: Pos2, right_bottom: Pos2| {
+        let rect = egui::Rect::from_min_max(left_top, right_bottom);
+        painter.rect_stroke(rect, size * 0.12, stroke, egui::StrokeKind::Middle);
+    };
+    match icon {
+        Icon::Search => {
+            painter.circle_stroke(at(-0.15, -0.15), half * 0.6, stroke);
+            line(vec![at(0.3, 0.3), at(0.8, 0.8)]);
+        }
+        Icon::Lock => {
+            frame(at(-0.65, -0.1), at(0.65, 0.8));
+            let mut shackle = vec![at(-0.4, -0.1)];
+            shackle.extend(arc(at(0.0, -0.4), half * 0.4, 0.75, 1.25));
+            shackle.push(at(0.4, -0.1));
+            line(shackle);
+        }
+        Icon::Copy => {
+            frame(at(-0.3, -0.3), at(0.8, 0.8));
+            line(vec![
+                at(-0.55, 0.3),
+                at(-0.75, 0.3),
+                at(-0.75, -0.75),
+                at(0.3, -0.75),
+                at(0.3, -0.55),
+            ]);
+        }
+        Icon::Show | Icon::Hide => {
+            for side in [-1.0, 1.0] {
+                let lid = (-8..=8).map(|step| {
+                    let x = step as f32 / 8.0;
+                    at(x * 0.9, side * 0.58 * (1.0 - x * x))
+                });
+                line(lid.collect());
+            }
+            painter.circle_stroke(center, half * 0.26, stroke);
+            if icon == Icon::Hide {
+                line(vec![at(-0.7, 0.75), at(0.7, -0.75)]);
+            }
+        }
+        Icon::More => line(vec![at(-0.5, -0.25), at(0.0, 0.25), at(0.5, -0.25)]),
+        Icon::Add => {
+            line(vec![at(-0.7, 0.0), at(0.7, 0.0)]);
+            line(vec![at(0.0, -0.7), at(0.0, 0.7)]);
+        }
+        Icon::Check => line(vec![at(-0.65, 0.05), at(-0.2, 0.5), at(0.7, -0.5)]),
     }
-    let text = strong(label).color(Color32::WHITE);
-    let response = ui.add_enabled(enabled, egui::Button::new(text).min_size(min_size));
-    ui.visuals_mut().widgets = before;
-    // A green edge would not show on green, so the focus ring sits outside.
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect.expand(2.0),
-            CornerRadius::same(RADIUS + 2),
-            Stroke::new(1.5, palette(ui).text),
-            egui::StrokeKind::Outside,
-        );
+}
+
+// Part of a circle, in turns from the top, clockwise.
+fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {
+    let steps = ((to - from) * 48.0).ceil().max(1.0) as usize;
+    let point = |step: usize| {
+        let turn = from + (to - from) * step as f32 / steps as f32;
+        let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+        center + vec2(sin, -cos) * radius
+    };
+    (0..=steps).map(point).collect()
+}
+
+// The last seconds of a code, when it may be too late to type it.
+pub fn running_out(seconds: u64) -> bool {
+    seconds <= 5
+}
+
+// How much of its time a code has left: a ring that empties, and the seconds. It
+// moves once a second along with the text, so it costs no frames of its own.
+pub fn countdown(ui: &mut egui::Ui, seconds: u64, period: u64) {
+    let p = palette(ui);
+    let (color, text) = match running_out(seconds) {
+        true => (p.warn, p.warn),
+        false => (p.success, p.muted),
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
+    let radius = 8.0;
+    ui.painter().circle_stroke(rect.center(), radius, Stroke::new(2.5, p.border));
+    let left = (seconds as f32 / period.max(1) as f32).clamp(0.0, 1.0);
+    ui.painter().line(arc(rect.center(), radius, 1.0 - left, 1.0), Stroke::new(2.5, color));
+    ui.label(egui::RichText::new(format!("{seconds} s left")).size(SMALL).color(text));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    // Filled: the one thing this screen is for.
+    Primary,
+    // Filled: confirms something that can't be taken back.
+    Destructive,
+    Soft,
+    // Looks like text until it is pointed at or focused.
+    Bare,
+    // Has just done its job, such as a copy.
+    Done,
+}
+
+pub struct Pill {
+    label: String,
+    look: Look,
+    danger: bool,
+    selected: bool,
+    before: Option<Icon>,
+    after: Option<Icon>,
+    height: f32,
+    min_width: f32,
+}
+
+pub fn pill(label: impl Into<String>) -> Pill {
+    Pill {
+        label: label.into(),
+        look: Look::Soft,
+        danger: false,
+        selected: false,
+        before: None,
+        after: None,
+        height: PILL,
+        min_width: 0.0,
     }
-    response
+}
+
+impl Pill {
+    fn look(mut self, look: Look) -> Pill {
+        self.look = look;
+        self
+    }
+
+    pub fn primary(self) -> Pill {
+        self.look(Look::Primary)
+    }
+
+    pub fn bare(self) -> Pill {
+        self.look(Look::Bare)
+    }
+
+    pub fn done(self) -> Pill {
+        self.look(Look::Done).icon(Icon::Check)
+    }
+
+    pub fn danger(mut self) -> Pill {
+        self.danger = true;
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Pill {
+        self.selected = selected;
+        self
+    }
+
+    pub fn icon(mut self, icon: Icon) -> Pill {
+        self.before = Some(icon);
+        self
+    }
+
+    pub fn icon_after(mut self, icon: Icon) -> Pill {
+        self.after = Some(icon);
+        self
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn small(mut self) -> Pill {
+        self.height = SMALL_PILL;
+        self
+    }
+
+    pub fn min_width(mut self, width: f32) -> Pill {
+        self.min_width = width;
+        self
+    }
+
+    // The fill at rest and under the mouse, the edge, and the text.
+    fn colors(&self, p: &Palette) -> (Color32, Color32, Color32, Color32) {
+        let none = Color32::TRANSPARENT;
+        let text = if self.danger { p.danger } else { p.text };
+        match self.look {
+            Look::Primary => (p.accent, p.accent_hover, none, Color32::WHITE),
+            Look::Destructive => (p.danger_fill, rgb(0x912018), none, Color32::WHITE),
+            Look::Done => (p.selected, p.selected, none, p.selected_text),
+            Look::Bare if self.selected => (p.selected, p.selected, none, p.selected_text),
+            Look::Bare => (none, p.control, none, text),
+            Look::Soft => (p.control, p.control_hover, p.border, text),
+        }
+    }
+}
+
+impl egui::Widget for Pill {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let p = palette(ui);
+        let small = self.height < PILL;
+        let filled = matches!(self.look, Look::Primary | Look::Destructive);
+        let family = if filled { semibold() } else { FontFamily::Proportional };
+        let font = FontId::new(if small { SMALL } else { BODY }, family);
+        let (rest, hovered, edge, text) = self.colors(p);
+
+        let galley = ui.painter().layout_no_wrap(self.label.clone(), font, text);
+        let (icon, gap) = if small { (11.0, 3.0) } else { (15.0, 6.0) };
+        let padding = if small { 6.0 } else { 14.0 };
+        let icons = [self.before, self.after].into_iter().flatten().count() as f32;
+        let gaps = if self.label.is_empty() { 0.0 } else { icons * gap };
+        let content = galley.size().x + icons * icon + gaps;
+        let size = vec2((content + 2.0 * padding).max(self.min_width), self.height);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        response.widget_info(|| {
+            let (kind, on) = (egui::Role::Button, ui.is_enabled());
+            match self.selected {
+                true => egui::WidgetInfo::selected(kind, on, true, &self.label),
+                false => egui::WidgetInfo::labeled(kind, on, &self.label),
+            }
+        });
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+
+        // egui asks for another frame only until these arrive.
+        let ctx = ui.ctx();
+        let key = response.has_focus()
+            && ui.input(|i| i.key_down(egui::Key::Space) || i.key_down(egui::Key::Enter));
+        let down = response.is_pointer_button_down_on() || key;
+        let hover = ctx.animate_bool_responsive(response.id.with("hover"), response.hovered());
+        let press = ctx.animate_bool_responsive(response.id.with("press"), down);
+
+        let shade = if filled { Color32::BLACK } else { p.text };
+        let fill = rest.lerp_to_gamma(hovered, hover).lerp_to_gamma(shade, 0.08 * press);
+        let shape = rect.shrink2(vec2(2.0, 1.0) * press);
+        let round = CornerRadius::same((self.height / 2.0) as u8);
+        let inside = egui::StrokeKind::Inside;
+        ui.painter().rect(shape, round, fill, Stroke::new(1.0, edge), inside);
+        if response.has_focus() {
+            // Outside the pill, because a green edge would not show on green.
+            let ring = Stroke::new(1.5, if filled { p.text } else { p.focus });
+            let round = CornerRadius::same((self.height / 2.0) as u8 + 2);
+            let outside = egui::StrokeKind::Outside;
+            ui.painter().rect_stroke(rect.expand(1.5), round, ring, outside);
+        }
+
+        let mut left = rect.center().x - content / 2.0;
+        let draw = |which: Icon, left: f32| {
+            let at = egui::pos2(left + icon / 2.0, rect.center().y);
+            paint_icon(ui.painter(), which, at, icon, text);
+        };
+        if let Some(before) = self.before {
+            draw(before, left);
+            left += icon + gap;
+        }
+        let after = left + galley.size().x + gap;
+        if let Some(which) = self.after {
+            draw(which, after);
+        }
+        let top = rect.center().y - galley.size().y / 2.0;
+        ui.painter().galley(egui::pos2(left, top), galley, text);
+        response
+    }
+}
+
+pub fn button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(pill(label))
 }
 
 // The one thing this screen is for. No more than one at a time.
 pub fn primary(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
-    let p = palette(ui);
-    filled(ui, enabled, label, p.accent, p.accent_hover, vec2(0.0, 30.0))
+    ui.add_enabled(enabled, pill(label).primary())
 }
 
 // The same, stretched across its column.
 pub fn primary_wide(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
-    let p = palette(ui);
-    ui.vertical_centered_justified(|ui| {
-        filled(ui, enabled, label, p.accent, p.accent_hover, vec2(0.0, 38.0))
-    })
-    .inner
+    let width = ui.available_width();
+    ui.add_enabled(enabled, pill(label).primary().min_width(width))
 }
 
 // Confirms something that can't be taken back.
 pub fn destructive(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let p = palette(ui);
-    filled(ui, true, label, p.danger_fill, rgb(0x912018), vec2(0.0, 30.0))
+    ui.add(pill(label).look(Look::Destructive))
 }
 
-// The same, where it is offered next to what the window is really about.
-pub fn destructive_choice(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let text = strong(label).color(palette(ui).danger);
-    ui.add(egui::Button::new(text))
-}
-
-// Opens the way to something that can't be taken back.
-pub fn danger_button(ui: &egui::Ui, label: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(label.to_string()).color(palette(ui).danger))
-        .frame_when_inactive(false)
-}
-
-// A button that looks like text until it is pointed at or focused.
-pub fn quiet<'a>(label: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+// A row in a menu or a list, not a pill: it looks like text until it is pointed at
+// or focused.
+pub fn row_button<'a>(label: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
     egui::Button::new(label).frame_when_inactive(false)
 }
 
@@ -355,13 +626,13 @@ pub fn notice(ui: &mut egui::Ui, tone: Tone, text: &str, choices: impl FnOnce(&m
 // A short word about a login, such as "weak".
 pub fn tag(ui: &mut egui::Ui, tone: Tone, text: impl Into<String>) {
     let color = tone_color(palette(ui), tone);
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(SMALL).color(color));
-        });
+    let text: String = text.into();
+    let galley = ui.painter().layout_no_wrap(text.clone(), FontId::proportional(SMALL), color);
+    let size = galley.size() + vec2(16.0, 6.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+    ui.painter().rect_filled(rect, CornerRadius::same(6), color.gamma_multiply(0.12));
+    ui.painter().galley(rect.min + vec2(8.0, 3.0), galley, color);
 }
 
 pub fn divider(ui: &mut egui::Ui) {
