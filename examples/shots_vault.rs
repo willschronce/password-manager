@@ -19,7 +19,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("Home Wi-Fi", "", false),
         ("Movie Night", mail, false),
         ("Train Tickets", "mkeller7", false),
-        ("University Student Portal and Library Account", "morgan.keller.long.address@students.example.edu", true),
+        (
+            "University Student Portal and Library Account",
+            "morgan.keller.long.address@students.example.edu",
+            true,
+        ),
     ] {
         let password = format!("made-up {name} 41!");
         let mut entry = Entry::new(name, user, &password);

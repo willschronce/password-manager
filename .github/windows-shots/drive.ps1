@@ -64,12 +64,12 @@ function TaskbarButton($like) {
   }
 }
 function ClickTray([switch]$Right, $shot) {
-  $icon = TaskbarButton 'Password Manager*'
-  if (-not $icon) {
+  $icon = $null
+  if (-not [W]::Overflow()) {
     $more = TaskbarButton '*hidden icons*'
     if ($more) { $b = $more.Current.BoundingRectangle; [W]::Click([int]($b.X + $b.Width / 2), [int]($b.Y + $b.Height / 2)); Nap 1200 }
-    $icon = TaskbarButton 'Password Manager*'
   }
+  $icon = TaskbarButton 'Password Manager'
   if ($shot) { ShotCorner $shot }
   if (-not $icon) { Say 'NO TRAY ICON'; return $false }
   $b = $icon.Current.BoundingRectangle; Say "tray icon '$($icon.Current.Name)' at $b"
