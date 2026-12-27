@@ -11,7 +11,7 @@ license = "MIT"
 
 [dependencies]
 # Key derivation, encryption and wiping secrets from memory.
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
 zeroize = "1"
 

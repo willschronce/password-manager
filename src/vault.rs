@@ -9,7 +9,7 @@ fn now_unix() -> u64 {
 }
 
 // Argon2id: password -> key.
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 // XChaCha20-Poly1305: authenticated encryption.
 // `OsRng` is your operating system's secure random number generator.
 use chacha20poly1305::aead::rand_core::RngCore;
@@ -642,6 +642,9 @@ fn derive_key(
     // so the behaviour can't silently change if the library changes.
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(KEY_LEN))
         .map_err(|_| VaultError::BadSettings)?;
+    // The last blocks give away the key, and argon2 only wipes its own copy of
+    // them, so the working memory is ours to wipe.
+    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
     let argon2 = match hardware_secret {
         None => Argon2::new(Algorithm::Argon2id, Version::V0x13, params),
         Some(secret) => {
@@ -652,7 +655,12 @@ fn derive_key(
 
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     argon2
-        .hash_password_into(master_password.as_bytes(), salt, key.as_mut())
+        .hash_password_into_with_memory(
+            master_password.as_bytes(),
+            salt,
+            key.as_mut(),
+            memory.as_mut_slice(),
+        )
         .map_err(|_| VaultError::Internal("Argon2id failed"))?;
     Ok(key)
 }

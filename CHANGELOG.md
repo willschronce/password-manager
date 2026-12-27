@@ -32,6 +32,10 @@ fixes bump the last.
 - A list of ten or more logins gets letter headings.
 - Click a name in **Health check** to open that login.
 
+### Fixed
+
+- The memory used to work out the key from your master password is wiped afterwards.
+
 ## [0.11.0] - 2026-12-25
 
 ### After you update
