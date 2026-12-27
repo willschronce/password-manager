@@ -85,7 +85,7 @@ your logins again. To quit, right-click the icon.
   ask for it.
 - Fill logins in Chrome, Edge and Firefox with a small extension.
 - Import from browsers and other password managers.
-- Keep a backup before every change, and restore one from the app.
+- Back up the file before a change, and restore one from the app.
 - Sync between your devices through your own server.
 - Lock after five idle minutes, and clear copied passwords after 20 seconds.
 - Keyboard shortcuts in the app: Ctrl+F to search, Ctrl+N for a new login and
@@ -147,6 +147,11 @@ copy. The window toolkit, the key derivation and Windows itself can leave some
 behind. While the computer sleeps, an unlocked file stays in memory. pm locks on
 waking if the five minutes are over.
 
+Windows can also write memory to the disk, in the page file and, when it hibernates,
+in the hibernation file. If pm was unlocked, those can hold logins or keys, and pm
+can't prevent or clean that up. Turn on disk encryption, such as BitLocker or Device
+Encryption, so that someone who takes the disk can't read them.
+
 ### When pm uses the network
 
 pm makes a connection only when you sync or run a breach check. The browser
@@ -170,8 +175,10 @@ To use another file, type its path on the lock screen or start the app with it:
 `pm.exe other-passwords.pmv`. If you used v0.10.0 or older, pm moves the file next
 to `pm.exe` here the first time it runs, and tells you.
 
-Before every change, pm saves a copy of the file as it was. It keeps the newest 10
-copies, plus the first and last one of each day for 30 days. To go back to one,
+Before a change, pm saves a copy of the file as it was. It keeps the newest 10
+copies, plus the first and last one of each day for 30 days. If pm can't
+write a backup during an ordinary edit, it still saves the edit and warns you. A new master password, a restore or a download from your
+sync server stops instead. To go back to one,
 click **Restore from backup** or run `pm-cli restore`. Your current file is backed
 up first, so you can undo a restore.
 
@@ -180,9 +187,11 @@ Good to know:
 - Backups are on the same disk as the file. They help with mistakes, not with a
   broken or lost computer, so keep a copy somewhere else too.
 - A backup opens with the master password it was made with.
-- Backups from before a master password change aren't removed on their own. pm
-  offers to delete them when you change it. If someone may know the old password,
-  say yes.
+- Backups from before a master password change aren't removed on their own. When you
+  change it, pm offers to delete the ones the old password opens. Then it asks about
+  any others here that the new one can't open, such as those from an even older
+  password or from another file you kept here. If someone may know those passwords, say
+  yes, unless you still need them.
 - A deleted login stays in older backups until those are gone. pm never deletes
   `.conflict` files, so remove them yourself when you no longer need them.
 - The app and `pm-cli` can use the same file at the same time. The lock doesn't
@@ -227,6 +236,9 @@ hold the shared copy. Make up a long access token, for example with
 $env:PM_SERVER_TOKEN = "some-long-secret"
 .\pm-server --addr 0.0.0.0:8080
 ```
+
+If other devices can reach the server and the token is shorter than 16 characters, it
+starts but warns you.
 
 On Linux: `PM_SERVER_TOKEN=some-long-secret ./pm-server --addr 0.0.0.0:8080`
 
@@ -302,7 +314,7 @@ click. It's built into the app and isn't in any extension store.
 To use it, open a site's sign-in page, click the **pm** icon and then **Fill**. The
 connector is only on while pm is unlocked. Locking pm or closing its window turns it
 off, so click **Turn on** again after that. Filling a login doesn't count as
-activity for the five minutes.
+activity for the five minutes, and the connector stops at the same moment as pm.
 
 After you update pm, save the files again and reload the extension. If it says that
 the token doesn't match, copy it from the app again. It changes with **Reset token**
@@ -313,7 +325,8 @@ How it stays safe:
 - A login is offered only on the site it was saved for: the same host, port and
   `https`. A `www.` in front makes no difference. If a site has no `https`, put
   `http://` in front of its address in pm. Local addresses such as `192.168.1.1`
-  work without it.
+  work without it, but then the login is offered on every port of that address, over
+  `http` or `https`. Add `http://` or a port to narrow it down.
 - The extension gets names and usernames for the site you're on. It gets a password
   only when you click **Fill**, and only that one.
 - Web pages can't ask the connector for anything. Programs need the token, and the
