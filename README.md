@@ -69,7 +69,7 @@ For v0.10.0 and older this command fails, because those releases have none.
 2. Click the icon, then **Open full app**.
 3. Choose a master password of at least 12 characters. A few random words work
    well. **There's no way to recover it**, so don't lose it.
-4. Click **+ New login** to add your first login, or **Import** to bring them in
+4. Click **New login** to add your first login, or **Import** to bring them in
    from a browser or another manager.
 
 From then on, a click on the icon opens a small window where you can unlock the
@@ -88,6 +88,8 @@ your logins again. To quit, right-click the icon.
 - Keep a backup before every change, and restore one from the app.
 - Sync between your devices through your own server.
 - Lock after five idle minutes, and clear copied passwords after 20 seconds.
+- Keyboard shortcuts in the app: Ctrl+F to search, Ctrl+N for a new login and
+  Ctrl+S to save it.
 
 ### Password health
 
@@ -388,6 +390,7 @@ src/
   vault.rs, format.rs     encryption, saving, and the file format
   session.rs              automatic locking
   gui.rs                  pm, the desktop app
+  theme.rs                its colors, type, spacing and buttons
   main.rs                 pm-cli
   server.rs               pm-server
   sync.rs                 sync rules, client and server storage
@@ -398,6 +401,7 @@ src/
   totp.rs, health.rs      two-factor codes and password checks
   hardware.rs, hardware/  security keys
   generator.rs, clipboard.rs, printable.rs, logo.rs, error.rs, lib.rs
+assets/fonts/             the fonts built into the app, with their licenses
 extension/                the browser extension
 tests/                    tests for the vault, backups, sync, command line,
                           network listeners and extension
@@ -420,4 +424,6 @@ To read the code, start with `tests/vault_tests.rs`, then `src/vault.rs`.
 Parts of this project were written with the help of AI coding tools. The tests run
 on every pull request and every push to `main`.
 
-Released under the MIT License. See [LICENSE](LICENSE).
+Released under the MIT License. See [LICENSE](LICENSE). The app includes the IBM
+Plex Sans and JetBrains Mono fonts, under the SIL Open Font License. Their license
+files are in [assets/fonts](assets/fonts).

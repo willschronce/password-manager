@@ -3,82 +3,68 @@
   <head>
     <meta charset="utf-8" />
     <title>pm</title>
+    <link rel="stylesheet" href="theme.css" />
     <style>
-      :root {
-        color-scheme: light dark;
-        --fg: #1a1a1a;
-        --muted: #666;
-        --bg: #ffffff;
-        --border: #e2e2e2;
-        --green: #15803d;
-        --green-dark: #166534;
-      }
-      @media (prefers-color-scheme: dark) {
-        :root {
-          --fg: #ececec;
-          --muted: #a0a0a0;
-          --bg: #202124;
-          --border: #3a3b3d;
-        }
-      }
-      body {
-        font: 13px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-        color: var(--fg);
-        background: var(--bg);
-        margin: 0;
-        width: 300px;
-      }
+      body { font-size: 13px; line-height: 1.45; margin: 0; width: 320px; }
       header {
         display: flex;
         align-items: center;
-        gap: 8px;
-        padding: 12px 14px 8px;
+        gap: 10px;
+        padding: 10px 12px;
+        background: var(--sidebar);
+        border-bottom: 1px solid var(--border);
       }
-      header img { width: 20px; height: 20px; }
-      header .title { font-weight: 600; }
-      .host { color: var(--muted); padding: 0 14px 10px; word-break: break-all; }
-      #message { padding: 4px 14px 14px; color: var(--muted); }
-      ul { list-style: none; margin: 0; padding: 0 0 6px; }
+      header img { width: 24px; height: 24px; }
+      .title { font-weight: 600; font-size: 14px; }
+      .host { color: var(--muted); font-size: 12px; word-break: break-all; }
+      .host:empty, #message:empty { display: none; }
+      #message { padding: 14px 12px; }
+      ul { list-style: none; margin: 0; padding: 4px; }
+      ul:empty { display: none; }
       li {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        padding: 8px 14px;
-        border-top: 1px solid var(--border);
-      }
-      .name { font-weight: 600; }
-      .user { color: var(--muted); font-size: 12px; word-break: break-all; }
-      button.fill {
-        border: 0;
-        background: var(--green);
-        color: #fff;
-        padding: 6px 12px;
+        gap: 10px;
+        padding: 7px 8px;
         border-radius: 6px;
-        cursor: pointer;
-        font-weight: 600;
-        white-space: nowrap;
       }
-      button.fill:hover { background: var(--green-dark); }
-      footer { padding: 8px 14px 12px; border-top: 1px solid var(--border); }
+      li:hover { background: var(--control); }
+      li > div { flex: 1; min-width: 0; }
+      li > div::before {
+        content: attr(data-initial);
+        float: left;
+        width: 30px;
+        height: 30px;
+        margin: 2px 10px 0 0;
+        border-radius: 6px;
+        background: var(--control-hover);
+        font-weight: 600;
+        line-height: 30px;
+        text-align: center;
+      }
+      .name, .user { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      .name { font-weight: 600; }
+      .user { color: var(--muted); font-size: 12px; }
+      button.fill { padding: 5px 14px; white-space: nowrap; }
+      footer { display: flex; justify-content: flex-end; padding: 6px 8px; border-top: 1px solid var(--border); }
       #open-options {
-        border: 0;
-        padding: 0;
         background: none;
         color: var(--muted);
-        cursor: pointer;
-        font: inherit;
+        font-weight: 400;
         font-size: 12px;
-        text-decoration: underline;
+        padding: 4px 8px;
       }
+      #open-options:hover { background: var(--control); color: var(--text); }
     </style>
   </head>
   <body>
     <header>
       <img src="icons/icon48.png" alt="" />
-      <span class="title">pm</span>
+      <div>
+        <div class="title">pm</div>
+        <div class="host" id="host"></div>
+      </div>
     </header>
-    <div class="host" id="host"></div>
     <div id="message" role="status"></div>
     <ul id="logins"></ul>
     <footer><button id="open-options">Settings</button></footer>

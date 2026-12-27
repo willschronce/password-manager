@@ -27,6 +27,8 @@ use password_manager::{
     connect_hardware_key, default_hardware_method, generate_password_with, health, location, totp,
 };
 
+mod theme;
+
 const MIN_MASTER_LENGTH: usize = 12;
 
 const HIDDEN: &str = "••••••••••••";
@@ -201,7 +203,7 @@ fn main() -> eframe::Result {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Password Manager")
-        .with_inner_size([860.0, 560.0])
+        .with_inner_size([900.0, 600.0])
         .with_min_inner_size(FULL_MIN_SIZE)
         .with_icon(egui::IconData {
             rgba: password_manager::logo::rgba(256),
@@ -491,7 +493,7 @@ enum Action {
 #[cfg(windows)]
 const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
 #[cfg(windows)]
-const FULL_SIZE: [f32; 2] = [860.0, 560.0];
+const FULL_SIZE: [f32; 2] = [900.0, 600.0];
 
 #[cfg(windows)]
 fn flyout_position(monitor: egui::Vec2, window: egui::Vec2) -> egui::Pos2 {
@@ -504,6 +506,7 @@ fn flyout_position(monitor: egui::Vec2, window: egui::Vec2) -> egui::Pos2 {
 
 impl App {
     fn new(ctx: egui::Context, vault_path: String) -> App {
+        theme::install(&ctx);
         App {
             ctx,
             vault_path,
@@ -952,12 +955,15 @@ impl App {
         let mut create_clicked = false;
         let mut open_other = None;
 
-        ui.add_space(48.0);
+        ui.add_space(((ui.available_height() - 500.0) / 3.0).clamp(theme::L, 72.0));
         ui.vertical_centered(|ui| {
-            ui.heading(egui::RichText::new("Password Manager").size(28.0).strong());
-            ui.label("Your passwords, in one encrypted file on your own computer.");
+            theme::logo(ui, 56.0);
+            ui.add_space(theme::XS);
+            ui.label(theme::title("Password Manager"));
+            let line = "Your passwords, in one encrypted file on your own computer.";
+            ui.label(theme::small(ui, line));
         });
-        ui.add_space(28.0);
+        ui.add_space(theme::XL);
 
         // A fixed-width column in the middle of the window.
         let width = 340.0_f32.min(ui.available_width());
@@ -967,32 +973,25 @@ impl App {
                 ui.set_width(width);
                 let screen = &mut self.lock_screen;
 
-                ui.label("Password file");
-                let path_box = ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(&mut self.vault_path).desired_width(width),
-                );
-                if path_box.changed() {
-                    self.start_new = false;
-                    self.show_restore = false;
-                }
+                // At the top, so it is seen before a password is typed.
                 if let Some(moved) = &self.moved_notice {
-                    ui.label(moved);
+                    theme::banner(ui, theme::Tone::Info, moved.as_str());
                 }
                 for other in &self.others {
-                    ui.add_space(4.0);
                     // With just one, the notice above has its path.
                     if self.moved_notice.is_none() || self.others.len() > 1 {
-                        ui.weak(format!("Also on this computer: {}", other.display()));
+                        theme::hint(ui, format!("Also on this computer: {}", other.display()));
                     }
                     if ui.add_enabled(!busy, egui::Button::new("Open this one")).clicked() {
                         open_other = Some(other.clone());
                     }
                 }
-                ui.add_space(10.0);
+                if self.moved_notice.is_some() || !self.others.is_empty() {
+                    ui.add_space(theme::S);
+                }
 
                 if exists {
-                    ui.label("Master password");
+                    ui.label(theme::strong("Master password"));
                     let response = secret_box(ui, !busy, &mut screen.master, true, width, "");
                     if !busy && screen.focus_password {
                         response.request_focus();
@@ -1001,45 +1000,42 @@ impl App {
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         unlock_clicked = true;
                     }
-                    ui.add_space(10.0);
-                    unlock_clicked |= big_button(ui, !busy, "Unlock");
-                    if !backups.backups.is_empty() {
-                        ui.add_space(6.0);
-                        ui.toggle_value(&mut self.show_restore, "Restore from backup");
-                        if self.show_restore {
-                            restore_clicked = backup_list(ui, &backups, !busy);
-                        }
-                    }
+                    ui.add_space(theme::XS);
+                    unlock_clicked |= theme::primary_wide(ui, !busy, "Unlock").clicked();
                 } else if !backups.backups.is_empty() && !self.start_new {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
+                    theme::banner(
+                        ui,
+                        theme::Tone::Warn,
                         "Your password file is missing from this location, but there are backups \
                          of it. Restore one instead of starting over.",
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(theme::S);
                     restore_clicked = backup_list(ui, &backups, !busy);
-                    ui.add_space(12.0);
+                    ui.add_space(theme::M);
                     if ui.button("Start a new, empty password file instead").clicked() {
                         self.start_new = true;
                     }
                 } else {
                     ui.label("There's no password file here yet, so you'll set up a new one.");
-                    ui.add_space(6.0);
-                    ui.label("Choose a master password");
+                    ui.add_space(theme::S);
+                    ui.label(theme::strong("Choose a master password"));
                     let response = secret_box(ui, !busy, &mut screen.master, true, width, "");
                     if !busy && screen.focus_password {
                         response.request_focus();
                         screen.focus_password = false;
                     }
-                    ui.label("Type it again");
+                    ui.label(theme::strong("Type it again"));
                     let response = secret_box(ui, !busy, &mut screen.confirm, true, width, "");
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         create_clicked = true;
                     }
-                    ui.weak(format!(
-                        "At least {MIN_MASTER_LENGTH} characters. A few random words work well. \
-                         There's no way to recover it if you forget it."
-                    ));
+                    theme::hint(
+                        ui,
+                        format!(
+                            "At least {MIN_MASTER_LENGTH} characters. A few random words work \
+                             well. There's no way to recover it if you forget it."
+                        ),
+                    );
                     if HARDWARE_KEY_SUPPORTED {
                         ui.add_enabled(
                             !busy,
@@ -1050,27 +1046,57 @@ impl App {
                         );
                     } else {
                         screen.use_hardware_key = false;
-                        ui.weak(
-                            "This build can't use a security key. The README says how to \
-                             build one that can.",
+                        theme::hint(
+                            ui,
+                            "This build can't use a security key. The README says how to build \
+                             one that can.",
                         );
                     }
-                    ui.add_space(10.0);
-                    create_clicked |= big_button(ui, !busy, "Set up my passwords");
+                    ui.add_space(theme::XS);
+                    create_clicked |=
+                        theme::primary_wide(ui, !busy, "Set up my passwords").clicked();
                 }
 
-                ui.add_space(12.0);
                 if let Some(working) = &self.working {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(working.message);
+                        ui.add(egui::Label::new(working.message).wrap());
                     });
                 }
                 if let Some(error) = &screen.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    theme::banner(ui, theme::Tone::Error, error);
                 }
                 if let Some(notice) = &screen.notice {
-                    ui.label(notice);
+                    theme::banner(ui, theme::Tone::Info, notice);
+                }
+                if exists && !backups.backups.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        let open = self.show_restore;
+                        let button = theme::quiet("Restore from backup").selected(open);
+                        if ui.add(button).clicked() {
+                            self.show_restore = !open;
+                        }
+                    });
+                    if self.show_restore {
+                        restore_clicked = backup_list(ui, &backups, !busy);
+                    }
+                }
+
+                // Under the rest, because most people never change it.
+                ui.add_space(theme::M);
+                theme::divider(ui);
+                ui.add_space(theme::XS);
+                ui.label(theme::small(ui, "Password file"));
+                let path_box = ui.add_enabled(
+                    !busy,
+                    theme::input(egui::TextEdit::singleline(&mut self.vault_path))
+                        .font(egui::FontId::proportional(theme::SMALL))
+                        .desired_width(width),
+                );
+                theme::outline(ui, &path_box);
+                if path_box.changed() {
+                    self.start_new = false;
+                    self.show_restore = false;
                 }
             });
         });
@@ -1115,18 +1141,19 @@ impl App {
 
             // Header: the name, with Lock and Open full app on the right.
             ui.horizontal(|ui| {
-                ui.heading("pm");
+                theme::logo(ui, 22.0);
+                ui.label(theme::section("pm"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Open full app").clicked() {
+                    if ui.add(theme::quiet("Open full app")).clicked() {
                         open_full = true;
                     }
-                    if session.is_some() && ui.small_button("Lock").clicked() {
+                    if session.is_some() && ui.add(theme::quiet("Lock")).clicked() {
                         actions.push(Action::Lock);
                     }
                 });
             });
-            ui.separator();
-            ui.add_space(4.0);
+            theme::divider(ui);
+            ui.add_space(theme::XS);
 
             if let Some(session) = session.as_mut() {
                 // Unlocked: search and a list of logins with copy buttons.
@@ -1146,54 +1173,46 @@ impl App {
                     });
                 }
 
-                ui.add(
-                    egui::TextEdit::singleline(&mut screen.search)
+                let search = ui.add(
+                    theme::input(egui::TextEdit::singleline(&mut screen.search))
                         .hint_text("Search")
                         .desired_width(f32::INFINITY),
                 );
-                ui.add_space(6.0);
+                theme::outline(ui, &search);
+                ui.add_space(theme::XS);
 
                 let mut logins: Vec<&Entry> =
                     vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
                 logins.sort_by_key(|e| e.name.to_lowercase());
 
                 if logins.is_empty() {
-                    ui.weak("No matching logins.");
+                    let text = match vault.entries().is_empty() {
+                        true => "No logins yet. Open the full app to add one.",
+                        false => "No logins match your search.",
+                    };
+                    theme::hint(ui, text);
                 } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                         for entry in logins {
-                            ui.label(egui::RichText::new(printable(&entry.name)).strong());
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Username").clicked() {
-                                    actions.push(Action::CopyUsername(entry.name.clone()));
-                                }
-                                if ui.small_button("Password").clicked() {
-                                    actions.push(Action::CopyPassword(entry.name.clone()));
-                                }
-                                if !entry.totp_secret.is_empty()
-                                    && ui.small_button("2FA code").clicked()
-                                {
-                                    actions.push(Action::CopyTotp(entry.name.clone()));
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.separator();
+                            flyout_row(ui, entry, &mut actions);
+                            theme::divider(ui);
                         }
                     });
                 }
             } else {
                 if let Some(moved) = moved_notice {
-                    ui.weak(moved.as_str());
+                    theme::hint(ui, moved.as_str());
                     if !others.is_empty() {
-                        ui.weak("Open the full app to use the other one.");
+                        theme::hint(ui, "Open the full app to use the other one.");
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(theme::S);
                 }
                 // Locked: a quick unlock if a file is already here, otherwise a
                 // pointer to the full app to set one up.
                 let exists = std::path::Path::new(vault_path.trim()).is_file();
                 if exists {
-                    ui.label("Master password");
+                    ui.add_space(theme::XL);
+                    ui.label(theme::strong("Master password"));
                     let response =
                         secret_box(ui, !busy, &mut lock_screen.master, true, f32::INFINITY, "");
                     if !busy && lock_screen.focus_password {
@@ -1203,8 +1222,8 @@ impl App {
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         unlock = true;
                     }
-                    ui.add_space(8.0);
-                    unlock |= big_button(ui, !busy, "Unlock");
+                    ui.add_space(theme::XS);
+                    unlock |= theme::primary_wide(ui, !busy, "Unlock").clicked();
                     if let Some(message) = working {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -1212,22 +1231,21 @@ impl App {
                         });
                     }
                     if let Some(error) = &lock_screen.error {
-                        ui.add_space(4.0);
-                        ui.colored_label(ui.visuals().error_fg_color, error);
+                        theme::banner(ui, theme::Tone::Error, error);
                     }
                     if let Some(notice) = &lock_screen.notice {
-                        ui.add_space(4.0);
-                        ui.weak(notice.as_str());
+                        theme::banner(ui, theme::Tone::Info, notice);
                     }
                 } else if has_backups {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
+                    theme::banner(
+                        ui,
+                        theme::Tone::Warn,
                         "Your password file is missing, but there are backups of it.",
                     );
-                    ui.weak("Open the full app to restore one.");
+                    theme::hint(ui, "Open the full app to restore one.");
                 } else {
-                    ui.label("No password file here yet.");
-                    ui.weak("Open the full app to set one up.");
+                    ui.label(theme::section("No password file here yet"));
+                    theme::hint(ui, "Open the full app to set one up.");
                 }
             }
         });
@@ -1259,51 +1277,76 @@ impl App {
         let time_left = session.idle_time_left();
         let Some(vault) = session.peek() else { return };
 
-        // Top bar: title, search box and buttons.
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.add_space(6.0);
+        let p = theme::palette(ui);
+        let bar = |fill| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(12, 8));
+
+        // Keyboard shortcuts, unless a pop-up is in front.
+        let popup = screen.confirm_delete.is_some()
+            || screen.import.is_some()
+            || screen.connector_panel
+            || screen.change_master.is_some()
+            || screen.replaced.is_some()
+            || screen.restore_panel.is_some()
+            || screen.sync_panel;
+        let pressed =
+            |key| !popup && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
+        let find = pressed(egui::Key::F);
+        if pressed(egui::Key::N) {
+            actions.push(Action::NewLogin);
+        }
+        if screen.editor.is_some() && pressed(egui::Key::S) {
+            actions.push(Action::SaveEditor);
+        }
+
+        // Top bar: search and the things that concern the whole file.
+        egui::Panel::top("top_bar").frame(bar(p.sidebar)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Password Manager");
-                ui.add_space(16.0);
-                let room = ui.available_width() - 500.0; // without the buttons
-                ui.add(
-                    egui::TextEdit::singleline(&mut screen.search)
-                        .hint_text("Search")
-                        .desired_width(room.clamp(60.0, 170.0)),
-                );
+                theme::logo(ui, 24.0);
+                ui.add_space(theme::XS);
+                let room = ui.available_width() - 560.0; // without the buttons
+                let search = ui
+                    .add(
+                        theme::input(egui::TextEdit::singleline(&mut screen.search))
+                            .hint_text("Search")
+                            .desired_width(room.clamp(80.0, 240.0)),
+                    )
+                    .on_hover_text("Ctrl+F");
+                theme::outline(ui, &search);
+                if find {
+                    search.request_focus();
+                }
+                // Enter opens the first match.
+                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let first = sorted_matches(vault, &screen.search).first().copied();
+                    if let Some(entry) = first {
+                        actions.push(Action::Select(entry.name.clone()));
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Lock").clicked() {
+                    if ui.add(theme::quiet("Lock")).clicked() {
                         actions.push(Action::Lock);
                     }
-                    if ui.button("+ New login").clicked() {
+                    if theme::primary(ui, true, "New login").on_hover_text("Ctrl+N").clicked() {
                         actions.push(Action::NewLogin);
                     }
-                    // Toggle the health dashboard on and off.
-                    let in_health = screen.health.is_some();
-                    if ui.selectable_label(in_health, "Health check").clicked() {
-                        actions.push(if in_health {
-                            Action::HideHealth
-                        } else {
-                            Action::ShowHealth
-                        });
-                    }
+                    ui.add_space(theme::S);
                     let connector_on = connector.is_some();
                     if ui
-                        .selectable_label(connector_on, "Browser extension")
+                        .add(theme::quiet("Browser extension").selected(connector_on))
                         .on_hover_text("Let the browser extension fill your logins")
                         .clicked()
                     {
                         actions.push(Action::ShowConnectorPanel);
                     }
                     if ui
-                        .button("Sync")
+                        .add(theme::quiet("Sync"))
                         .on_hover_text("Sync your vault with a server you run")
                         .clicked()
                     {
                         actions.push(Action::ShowSyncPanel);
                     }
                     if ui
-                        .button("Import")
+                        .add(theme::quiet("Import"))
                         .on_hover_text(
                             "Bring in logins from a Chrome, Edge, Firefox or Bitwarden CSV file",
                         )
@@ -1311,74 +1354,95 @@ impl App {
                     {
                         actions.push(Action::Import);
                     }
+                    // Toggle the health dashboard on and off.
+                    let in_health = screen.health.is_some();
+                    if ui.add(theme::quiet("Health check").selected(in_health)).clicked() {
+                        actions.push(if in_health {
+                            Action::HideHealth
+                        } else {
+                            Action::ShowHealth
+                        });
+                    }
                 });
             });
-            ui.add_space(6.0);
         });
 
-        // Bottom bar: idle timer, clipboard timer and messages.
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Locks after {} idle", clock(time_left)));
-                if let Some(copied) = copied.as_ref() {
-                    ui.separator();
-                    ui.label(format!("Clipboard clears in {} s", copied.time_left().as_secs() + 1));
-                }
-                if let Some((message, is_error)) = &screen.message {
-                    ui.separator();
-                    show_message(ui, message, *is_error);
-                }
-            });
+        // Bottom bar: messages on the left, timers on the right.
+        egui::Panel::bottom("status_bar").frame(bar(p.sidebar)).show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 18.0;
             if let Some(why) = backup_warning {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("Your last change was saved, but {why}"),
-                );
+                ui.colored_label(p.warn, format!("Your last change was saved, but {why}"));
             }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let idle = format!("Locks after {} idle", clock(time_left));
+                    ui.label(theme::small(ui, idle));
+                    if let Some(copied) = copied.as_ref() {
+                        let left = copied.time_left().as_secs() + 1;
+                        let line = format!("Clipboard clears in {left} s");
+                        ui.add_space(theme::M);
+                        ui.label(theme::small(ui, line));
+                    }
+                    let wrapped =
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+                    ui.with_layout(wrapped, |ui| {
+                        if let Some((message, is_error)) = &screen.message {
+                            show_message(ui, message, *is_error);
+                        }
+                    });
+                });
+            });
         });
 
         // Left: the list of logins, filtered by the search box.
-        egui::Panel::left("login_list").resizable(true).default_size(240.0).show(ui, |ui| {
-            egui::Panel::bottom("file_buttons").show_separator_line(false).show(ui, |ui| {
-                if ui.button("Restore from backup").clicked() {
-                    actions.push(Action::ShowRestorePanel);
-                }
-                if ui.button("Change master password").clicked() {
-                    actions.push(Action::ShowChangeMaster);
-                }
-                ui.add_space(4.0);
-            });
-            ui.add_space(6.0);
-            let mut logins: Vec<&Entry> =
-                vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
-            logins.sort_by_key(|e| e.name.to_lowercase());
+        egui::Panel::left("login_list")
+            .resizable(true)
+            .default_size(256.0)
+            .frame(bar(p.sidebar))
+            .show(ui, |ui| {
+                egui::Panel::bottom("file_buttons")
+                    .show_separator_line(false)
+                    .frame(egui::Frame::new())
+                    .show(ui, |ui| {
+                        theme::divider(ui);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let left = egui::Layout::top_down_justified(egui::Align::LEFT);
+                        ui.with_layout(left, |ui| {
+                            if ui.add(theme::quiet("Restore from backup")).clicked() {
+                                actions.push(Action::ShowRestorePanel);
+                            }
+                            if ui.add(theme::quiet("Change master password")).clicked() {
+                                actions.push(Action::ShowChangeMaster);
+                            }
+                        });
+                    });
+                let logins = sorted_matches(vault, &screen.search);
 
-            if vault.entries().is_empty() {
-                ui.label("No logins yet. Click \"+ New login\" to add your first one.");
-            } else if logins.is_empty() {
-                ui.label("Nothing matches your search.");
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for entry in logins {
-                    let selected = screen
-                        .selected
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&entry.name));
-                    let mut text = printable(&entry.name);
-                    if !entry.username.is_empty() {
-                        text = format!("{text}\n{}", printable(&entry.username));
-                    }
-                    let row = egui::Button::selectable(selected, text)
-                        .min_size(egui::vec2(ui.available_width(), 0.0));
-                    if ui.add(row).clicked() {
-                        actions.push(Action::Select(entry.name.clone()));
+                if vault.entries().is_empty() {
+                    theme::hint(ui, "Your logins will be listed here.");
+                } else if logins.is_empty() {
+                    theme::hint(ui, "No logins match your search.");
+                    if ui.button("Clear search").clicked() {
+                        screen.search.clear();
                     }
                 }
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for entry in logins {
+                        let selected = screen
+                            .selected
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&entry.name));
+                        if login_row(ui, entry, selected).clicked() {
+                            actions.push(Action::Select(entry.name.clone()));
+                        }
+                    }
+                });
             });
-        });
 
         // Right: the health dashboard, the editor, the selected login, or a hint.
-        egui::CentralPanel::default_margins().show(ui, |ui| {
+        let page = egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(24, 16));
+        egui::CentralPanel::default_margins().frame(page).show(ui, |ui| {
             if let Some(hv) = screen.health.as_ref() {
                 health_ui(ui, hv, &mut actions);
             } else if let Some(editor) = screen.editor.as_mut() {
@@ -1387,27 +1451,20 @@ impl App {
             {
                 scrolled(ui, |ui| details_ui(ui, entry, &mut screen.show_password, &mut actions));
             } else {
-                ui.add_space(40.0);
-                ui.vertical_centered(|ui| match vault.entries().len() {
-                    0 => ui.label("No passwords saved yet."),
-                    1 => ui.label("1 login saved. Pick it on the left to see it."),
-                    n => ui.label(format!("{n} logins saved. Pick one on the left to see it.")),
-                });
+                empty_ui(ui, vault.entries().len(), &mut actions);
             }
         });
 
         // "Delete this login?" pop-up.
         if let Some(name) = screen.confirm_delete.clone() {
-            let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ui.ctx(), |ui| {
-                ui.set_width(300.0);
-                ui.heading("Delete this login?");
+            let closed = dialog(ui.ctx(), "confirm_delete", 340.0, "Delete this login?", |ui| {
                 ui.label(format!(
                     "\"{}\" will be removed from your passwords for good.",
                     printable(&name)
                 ));
-                ui.add_space(8.0);
+                ui.add_space(theme::S);
                 ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
+                    if theme::destructive(ui, "Delete").clicked() {
                         actions.push(Action::Delete(name.clone()));
                     }
                     if ui.button("Cancel").clicked() {
@@ -1415,154 +1472,133 @@ impl App {
                     }
                 });
             });
-            if modal.should_close() {
+            if closed {
                 screen.confirm_delete = None;
             }
         }
 
         // The import pop-up.
         if let Some(view) = &screen.import {
-            let modal = egui::Modal::new(egui::Id::unique("import")).show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
-                ui.heading("Import logins");
-                ui.add_space(6.0);
+            let closed = dialog(ui.ctx(), "import", 440.0, "Import logins", |ui| {
                 import_ui(ui, view, &mut actions);
             });
-            if modal.should_close() {
+            if closed {
                 actions.push(Action::CloseImport);
             }
         }
 
         // The browser-extension pop-up.
         if screen.connector_panel {
-            let modal =
-                egui::Modal::new(egui::Id::unique("connector_panel")).show(ui.ctx(), |ui| {
-                    ui.set_width(420.0);
-                    ui.heading("Browser extension");
-                    ui.add_space(4.0);
-                    ui.label(
-                        "Let the extension fill your saved logins. Your vault stays on this \
-                         computer and fills only on a click.",
-                    );
-                    ui.add_space(12.0);
+            let closed = dialog(ui.ctx(), "connector_panel", 580.0, "Browser extension", |ui| {
+                ui.label(
+                    "Let the extension fill your saved logins. Your vault stays on this computer \
+                     and fills only on a click.",
+                );
+                ui.add_space(theme::S);
 
-                    // Step 1: write the extension files out (they're baked into
-                    // the app, so there's nothing extra to download).
-                    ui.strong("1. Save the extension files, then load the folder in your browser.");
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save for Chrome or Edge").clicked() {
-                            actions.push(Action::SaveExtension(ExtensionFlavor::Chromium));
-                        }
-                        if ui.button("Save for Firefox").clicked() {
-                            actions.push(Action::SaveExtension(ExtensionFlavor::Firefox));
-                        }
-                    });
-                    if let Some((flavor, folder)) = &screen.extension_saved {
-                        ui.add_space(4.0);
-                        ui.label(format!("Saved to {}", folder.display()));
-                        if ui.button("Copy folder path").clicked() {
-                            actions.push(Action::CopyExtensionPath);
-                        }
-                        ui.label(flavor.how_to_load());
+                // Step 1: write the extension files out (they're baked into
+                // the app, so there's nothing extra to download).
+                ui.label(theme::strong(
+                    "1. Save the extension files, then load the folder in your browser.",
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Save for Chrome or Edge").clicked() {
+                        actions.push(Action::SaveExtension(ExtensionFlavor::Chromium));
                     }
-                    ui.add_space(12.0);
-
-                    // Step 2: run the connector and hand over the token.
-                    ui.strong(
-                        "2. Turn the connector on and paste the token into the extension's \
-                         settings.",
-                    );
-                    ui.add_space(4.0);
-                    match connector.as_ref() {
-                        None => {
-                            if ui.button("Turn on").clicked() {
-                                actions.push(Action::StartConnector);
-                            }
-                        }
-                        Some(server) => {
-                            ui.label("On.");
-                            ui.add_space(4.0);
-                            // Not selectable, so it is copied with the button,
-                            // which clears the clipboard afterwards.
-                            let token = egui::RichText::new(server.token()).monospace();
-                            ui.add(egui::Label::new(token).selectable(false).wrap());
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Copy token").clicked() {
-                                    actions.push(Action::CopyConnectorToken);
-                                }
-                                if ui
-                                    .button("Reset token")
-                                    .on_hover_text("Makes a new one. The old one stops working.")
-                                    .clicked()
-                                {
-                                    actions.push(Action::ResetConnectorToken);
-                                }
-                                if ui.button("Turn off").clicked() {
-                                    actions.push(Action::StopConnector);
-                                }
-                            });
-                        }
+                    if ui.button("Save for Firefox").clicked() {
+                        actions.push(Action::SaveExtension(ExtensionFlavor::Firefox));
                     }
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "After you update pm, save the files again, reload the extension in \
-                             your browser and paste the token once more. If you loaded it from a \
-                             folder next to pm.exe before, remove that one first. The README on \
-                             the project page has every step.",
-                        )
-                        .weak(),
-                    );
-                    ui.add_space(10.0);
-                    if ui.button("Close").clicked() {
-                        actions.push(Action::HideConnectorPanel);
+                    if screen.extension_saved.is_some() && ui.button("Copy folder path").clicked() {
+                        actions.push(Action::CopyExtensionPath);
                     }
                 });
-            if modal.should_close() {
+                if let Some((flavor, folder)) = &screen.extension_saved {
+                    theme::hint(ui, format!("Saved to {}", folder.display()));
+                    theme::hint(ui, flavor.how_to_load());
+                }
+
+                // Step 2: run the connector and hand over the token.
+                ui.label(theme::strong(
+                    "2. Turn the connector on and paste the token into the extension's settings.",
+                ));
+                match connector.as_ref() {
+                    None => {
+                        if theme::primary(ui, true, "Turn on").clicked() {
+                            actions.push(Action::StartConnector);
+                        }
+                    }
+                    Some(server) => {
+                        ui.colored_label(theme::palette(ui).success, "On.");
+                        // Not selectable, so it is copied with the button,
+                        // which clears the clipboard afterwards.
+                        let token = egui::RichText::new(server.token())
+                            .font(egui::FontId::monospace(theme::SMALL));
+                        ui.add(egui::Label::new(token).selectable(false).wrap());
+                        ui.horizontal(|ui| {
+                            if theme::primary(ui, true, "Copy token").clicked() {
+                                actions.push(Action::CopyConnectorToken);
+                            }
+                            if ui
+                                .button("Reset token")
+                                .on_hover_text("Makes a new one. The old one stops working.")
+                                .clicked()
+                            {
+                                actions.push(Action::ResetConnectorToken);
+                            }
+                            if ui.button("Turn off").clicked() {
+                                actions.push(Action::StopConnector);
+                            }
+                        });
+                    }
+                }
+                theme::divider(ui);
+                theme::hint(
+                    ui,
+                    "After you update pm, save the files again, reload the extension in your \
+                     browser and paste the token once more. If you loaded it from a folder next \
+                     to pm.exe before, remove that one first. The README on the project page has \
+                     every step.",
+                );
+                if ui.button("Close").clicked() {
+                    actions.push(Action::HideConnectorPanel);
+                }
+            });
+            if closed {
                 screen.connector_panel = false;
             }
         }
 
         // The master password pop-up.
         if let Some(change) = &mut screen.change_master {
-            let modal = egui::Modal::new(egui::Id::unique("change_master")).show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
-                ui.heading("Change master password");
-                ui.add_space(6.0);
+            let title = "Change master password";
+            let closed = dialog(ui.ctx(), "change_master", 400.0, title, |ui| {
                 change_master_ui(ui, change, &mut actions);
             });
-            if modal.should_close() {
+            if closed {
                 actions.push(Action::HideChangeMaster);
             }
         }
 
         // The "can't save to this file" pop-up.
         if let Some(replaced) = &screen.replaced {
-            let modal = egui::Modal::new(egui::Id::unique("replaced")).show(ui.ctx(), |ui| {
-                ui.set_width(400.0);
-                ui.heading("The password file was replaced");
-                ui.add_space(4.0);
+            let title = "The password file was replaced";
+            let closed = dialog(ui.ctx(), "replaced", 420.0, title, |ui| {
                 ui.label(
                     "It was removed, or replaced by another program, or its master password was \
                      changed. This window can't save to it, so nothing was saved.",
                 );
-                ui.add_space(6.0);
                 ui.label(
                     "Copy anything you need, or save your version as a separate file. It opens \
                      with the master password you last used in this window.",
                 );
                 if let Some((message, is_error)) = &replaced.result {
-                    ui.add_space(6.0);
-                    show_message(ui, message, *is_error);
+                    let tone = if *is_error { theme::Tone::Error } else { theme::Tone::Success };
+                    theme::banner(ui, tone, printable(message));
                 }
-                ui.add_space(10.0);
+                ui.add_space(theme::S);
                 ui.horizontal(|ui| {
                     let saved = matches!(replaced.result, Some((_, false)));
-                    if !saved && ui.button("Save as separate file").clicked() {
+                    if !saved && theme::primary(ui, true, "Save as separate file").clicked() {
                         actions.push(Action::SaveSeparately);
                     }
                     if ui.button("Go back").clicked() {
@@ -1573,7 +1609,7 @@ impl App {
                     }
                 });
             });
-            if modal.should_close() {
+            if closed {
                 screen.replaced = None;
             }
         }
@@ -1581,67 +1617,62 @@ impl App {
         // The restore pop-up.
         if let Some(backups) = &screen.restore_panel {
             let syncing = matches!(screen.sync.status, SyncStatus::Running(_));
-            let modal = egui::Modal::new(egui::Id::unique("restore_panel")).show(ui.ctx(), |ui| {
-                ui.set_width(360.0);
-                ui.heading("Restore from backup");
-                ui.add_space(4.0);
+            let closed = dialog(ui.ctx(), "restore_panel", 440.0, "Restore from backup", |ui| {
                 ui.label(
-                    "A copy is saved before every change. Your current password file is backed \
-                     up before a restore, and the app locks afterwards.",
+                    "A copy is saved before every change. Your current password file is backed up \
+                     before a restore, and the app locks afterwards.",
                 );
                 if screen.editor.as_ref().is_some_and(Editor::has_changes) {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
+                    theme::banner(
+                        ui,
+                        theme::Tone::Error,
                         "What you typed in the open login isn't saved. Restoring discards it.",
                     );
                 }
-                ui.add_space(8.0);
+                ui.add_space(theme::XS);
                 if backups.backups.is_empty() {
-                    ui.label("No backups yet.");
+                    theme::hint(ui, "No backups yet. The first one is made at your next change.");
                 } else if let Some(chosen) = backup_list(ui, backups, !syncing) {
                     actions.push(Action::Restore(chosen));
                 }
                 if syncing {
-                    ui.weak("Wait for the sync to finish.");
+                    theme::hint(ui, "Wait for the sync to finish.");
                 }
-                ui.add_space(10.0);
+                ui.add_space(theme::S);
                 if ui.button("Close").clicked() {
                     actions.push(Action::HideRestorePanel);
                 }
             });
-            if modal.should_close() {
+            if closed {
                 screen.restore_panel = None;
             }
         }
 
         // The sync pop-up.
         if screen.sync_panel {
-            let modal = egui::Modal::new(egui::Id::unique("sync_panel")).show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
-                ui.heading("Sync");
-                ui.add_space(4.0);
+            let closed = dialog(ui.ctx(), "sync_panel", 440.0, "Sync", |ui| {
                 ui.label(
                     "Sync your vault with a server you run yourself (pm-server). The file stays \
                      encrypted, and this never needs your master password.",
                 );
-                ui.add_space(12.0);
+                ui.add_space(theme::S);
 
-                ui.strong("Server address");
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut screen.sync.server)
+                let width = ui.available_width();
+                ui.label(theme::strong("Server address"));
+                let address = ui.add(
+                    theme::input(egui::TextEdit::singleline(&mut screen.sync.server))
                         .hint_text("http://127.0.0.1:8080")
-                        .desired_width(320.0),
+                        .desired_width(width),
                 );
-                ui.add_space(8.0);
-                ui.strong("Access token");
-                ui.add_space(4.0);
-                secret_box(ui, true, sync_token, true, 320.0, "Only if your server needs one");
-                ui.weak(
+                theme::outline(ui, &address);
+                ui.label(theme::strong("Access token"));
+                let hint = "Only if your server needs one";
+                secret_box(ui, true, sync_token, true, width, hint);
+                theme::hint(
+                    ui,
                     "It isn't saved, so enter it again after you restart pm. If PM_SYNC_TOKEN is \
                      set on this computer, it's filled in from there.",
                 );
-                ui.add_space(10.0);
 
                 let running = matches!(screen.sync.status, SyncStatus::Running(_));
                 match &screen.sync.status {
@@ -1652,15 +1683,10 @@ impl App {
                             ui.label("Syncing...");
                         });
                     }
-                    SyncStatus::Done(line) => {
-                        ui.label(line);
-                    }
-                    SyncStatus::Failed(err) => {
-                        ui.colored_label(ui.visuals().error_fg_color, err);
-                    }
+                    SyncStatus::Done(line) => theme::banner(ui, theme::Tone::Success, line),
+                    SyncStatus::Failed(err) => theme::banner(ui, theme::Tone::Error, err),
                     SyncStatus::Question { text, can_keep_server } => {
-                        ui.colored_label(ui.visuals().warn_fg_color, text);
-                        ui.add_space(6.0);
+                        theme::banner(ui, theme::Tone::Warn, text);
                         if *can_keep_server {
                             ui.horizontal(|ui| {
                                 if ui.button("Keep mine").clicked() {
@@ -1670,22 +1696,20 @@ impl App {
                                     actions.push(Action::SyncKeepServer);
                                 }
                             });
-                            ui.add_space(4.0);
-                            ui.weak("The copy you don't keep is backed up first.");
+                            theme::hint(ui, "The copy you don't keep is backed up first.");
                         } else if ui.button("Upload mine").clicked() {
                             actions.push(Action::SyncKeepMine);
                         }
                     }
                 }
-                ui.add_space(10.0);
+                ui.add_space(theme::S);
                 // A download locks the vault, which closes the editor.
                 let typing = screen.editor.as_ref().is_some_and(Editor::has_changes);
                 if typing {
-                    ui.weak("Save or cancel the open login first.");
+                    theme::hint(ui, "Save or cancel the open login first.");
                 }
                 ui.horizontal(|ui| {
-                    let ready = !running && !typing;
-                    if ui.add_enabled(ready, egui::Button::new("Sync now")).clicked() {
+                    if theme::primary(ui, !running && !typing, "Sync now").clicked() {
                         actions.push(Action::SyncNow);
                     }
                     if ui.button("Close").clicked() {
@@ -1693,7 +1717,7 @@ impl App {
                     }
                 });
             });
-            if modal.should_close() {
+            if closed {
                 screen.sync_panel = false;
             }
         }
@@ -2346,43 +2370,113 @@ impl Editor {
         entry.name = entry.name.trim().to_string();
         entry.totp_secret = entry.totp_secret.trim().to_string();
         match entry.name.is_empty() {
-            true => Err("Please give this login a name.".into()),
+            true => Err("Give this login a name.".into()),
             false => Ok(entry),
         }
     }
 }
 
-fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) {
-    ui.heading(if editor.original.is_some() { "Edit login" } else { "New login" });
-    ui.add_space(8.0);
+// The width of the labels beside the fields, and the widest a page gets.
+const LABEL_WIDTH: f32 = 96.0;
+const PAGE_WIDTH: f32 = 600.0;
 
-    let width = (ui.available_width() - 110.0).clamp(160.0, 420.0);
-    egui::Grid::new("editor").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-        ui.label("Name");
+// A heading with buttons at the far end of it.
+fn page_header(
+    ui: &mut egui::Ui,
+    title: impl FnOnce(&mut egui::Ui),
+    buttons: impl FnOnce(&mut egui::Ui),
+) {
+    let width = ui.available_width().min(PAGE_WIDTH);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 36.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            buttons(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), title);
+        },
+    );
+    ui.add_space(theme::S);
+}
+
+fn row_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(LABEL_WIDTH);
+            let muted = theme::palette(ui).muted;
+            ui.label(egui::RichText::new(text).color(muted));
+        },
+    );
+}
+
+fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) {
+    let heading = if editor.original.is_some() { "Edit login" } else { "New login" };
+    page_header(
+        ui,
+        |ui| {
+            ui.label(theme::title(heading));
+        },
+        |ui| {
+            if ui.button("Cancel").clicked() {
+                actions.push(Action::CancelEditor);
+            }
+            if theme::primary(ui, true, "Save").on_hover_text("Ctrl+S").clicked() {
+                actions.push(Action::SaveEditor);
+            }
+        },
+    );
+    if let Some(error) = &editor.error {
+        ui.scope(|ui| {
+            ui.set_max_width(PAGE_WIDTH);
+            theme::banner(ui, theme::Tone::Error, error);
+        });
+    }
+
+    let width = (ui.available_width().min(PAGE_WIDTH) - LABEL_WIDTH - 28.0).max(160.0);
+    egui::Grid::new("editor").num_columns(2).spacing([theme::M, theme::S]).show(ui, |ui| {
+        row_label(ui, "Name");
         let name_box = ui.add(
-            egui::TextEdit::singleline(&mut editor.entry.name)
+            theme::input(egui::TextEdit::singleline(&mut editor.entry.name))
                 .hint_text("e.g. Email")
                 .desired_width(width),
         );
+        theme::outline(ui, &name_box);
         if editor.focus_name {
             name_box.request_focus();
             editor.focus_name = false;
         }
         ui.end_row();
 
-        ui.label("Username");
-        ui.add(egui::TextEdit::singleline(&mut editor.entry.username).desired_width(width));
+        row_label(ui, "Username");
+        let username = ui.add(
+            theme::input(egui::TextEdit::singleline(&mut editor.entry.username))
+                .desired_width(width),
+        );
+        theme::outline(ui, &username);
         ui.end_row();
 
-        ui.label("Password");
+        row_label(ui, "Password");
         ui.horizontal(|ui| {
             let hidden = !editor.show_password;
             let password = &mut editor.entry.password;
-            let password_box = secret_box(ui, true, password, hidden, width - 70.0, "");
+            let password_box = secret_box(ui, true, password, hidden, width - 68.0, "");
             take_copied(&password_box, actions);
-            ui.toggle_value(&mut editor.show_password, "Show");
+            let label = if editor.show_password { "Hide" } else { "Show" };
+            let button = egui::Button::new(label).min_size(egui::vec2(60.0, 30.0));
+            if ui.add(button).clicked() {
+                editor.show_password = !editor.show_password;
+            }
         });
         ui.end_row();
+
+        // How strong the password looks, and the generator under it, so the
+        // effect of the options (and of typing their own) is visible.
+        if !editor.entry.password.is_empty() {
+            ui.label("");
+            strength_meter(ui, health::password_strength(&editor.entry.password));
+            ui.end_row();
+        }
 
         ui.label("");
         ui.horizontal(|ui| {
@@ -2393,76 +2487,82 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
                 editor.entry.password.clear();
                 editor.entry.password.push_str(&new_password);
             }
+            // Narrower in a small window, so the row still fits.
+            ui.spacing_mut().slider_width = (width - 240.0).clamp(60.0, 160.0);
             ui.add(egui::Slider::new(&mut editor.generate_length, 8..=64).text("characters"));
         });
         ui.end_row();
 
         ui.label("");
         ui.horizontal(|ui| {
-            ui.checkbox(&mut editor.gen_digits, "digits");
-            ui.checkbox(&mut editor.gen_symbols, "symbols");
-            // Show how strong the current password looks, so the effect of the
-            // options (and of typing their own) is visible straight away.
-            if !editor.entry.password.is_empty() {
-                let strength = health::password_strength(&editor.entry.password);
-                ui.separator();
-                ui.colored_label(strength_color(ui, strength), strength.label());
-            }
+            ui.checkbox(&mut editor.gen_digits, "Digits");
+            ui.checkbox(&mut editor.gen_symbols, "Symbols");
         });
         ui.end_row();
 
-        ui.label("Website");
-        ui.add(
-            egui::TextEdit::singleline(&mut editor.entry.url)
-                .hint_text("optional")
+        row_label(ui, "Website");
+        let url = ui.add(
+            theme::input(egui::TextEdit::singleline(&mut editor.entry.url))
+                .hint_text("Optional")
                 .desired_width(width),
         );
+        theme::outline(ui, &url);
         ui.end_row();
 
-        ui.label("Notes");
-        ui.add(
-            egui::TextEdit::multiline(&mut editor.entry.notes)
-                .hint_text("optional")
+        row_label(ui, "Notes");
+        let notes = ui.add(
+            theme::input(egui::TextEdit::multiline(&mut editor.entry.notes))
+                .hint_text("Optional")
                 .desired_rows(3)
                 .desired_width(width),
         );
+        theme::outline(ui, &notes);
         ui.end_row();
 
-        ui.label("2FA secret");
-        let hint = "optional - paste the key or otpauth:// link";
+        row_label(ui, "2FA secret");
+        let hint = "Optional. Paste the key or otpauth:// link";
         let key_box = secret_box(ui, true, &mut editor.entry.totp_secret, false, width, hint);
         take_copied(&key_box, actions);
         ui.end_row();
-    });
 
-    // If they typed a 2FA secret, check it reads as valid and say so, so a bad
-    // paste is caught here rather than when they later ask for a code.
-    let totp = editor.entry.totp_secret.trim();
-    if !totp.is_empty() {
-        match totp::decode_secret(totp) {
-            Ok(_) => {
-                ui.colored_label(ui.visuals().weak_text_color(), "2FA secret looks valid.");
-            }
-            Err(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("2FA secret: {e}"));
-            }
-        }
-    }
-
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        let save = egui::Button::new(egui::RichText::new("Save").strong())
-            .fill(ui.visuals().selection.bg_fill);
-        if ui.add(save).clicked() {
-            actions.push(Action::SaveEditor);
-        }
-        if ui.button("Cancel").clicked() {
-            actions.push(Action::CancelEditor);
+        // If they typed a 2FA secret, check it reads as valid and say so, so a
+        // bad paste is caught here rather than when they later ask for a code.
+        let totp = editor.entry.totp_secret.trim();
+        if !totp.is_empty() {
+            ui.label("");
+            let p = theme::palette(ui);
+            let (text, color) = match totp::decode_secret(totp) {
+                Ok(_) => ("2FA secret looks valid.".to_string(), p.success),
+                Err(e) => (format!("2FA secret: {e}"), p.danger),
+            };
+            let text = egui::RichText::new(text).size(theme::SMALL).color(color);
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                ui.add(egui::Label::new(text).wrap());
+            });
+            ui.end_row();
         }
     });
-    if let Some(error) = &editor.error {
-        ui.colored_label(ui.visuals().error_fg_color, error);
+}
+
+// Letters, digits and symbols each get a color, so a password that has to be
+// typed somewhere by hand can be read off without mistaking one for another.
+fn revealed(ui: &egui::Ui, password: &str) -> egui::text::LayoutJob {
+    let p = theme::palette(ui);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.break_anywhere = true;
+    let font = egui::FontId::monospace(15.0);
+    let mut buffer = [0; 4];
+    for c in password.chars() {
+        let color = match c {
+            c if c.is_numeric() => p.digit,
+            c if c.is_alphabetic() => p.text,
+            _ => p.warn,
+        };
+        let format = egui::TextFormat::simple(font.clone(), color);
+        job.append(c.encode_utf8(&mut buffer), 0.0, format);
     }
+    job
 }
 
 fn details_ui(
@@ -2472,107 +2572,320 @@ fn details_ui(
     actions: &mut Vec<Action>,
 ) {
     let showing = *show_password;
-    ui.heading(printable(&entry.name));
-    ui.add_space(8.0);
+    page_header(
+        ui,
+        |ui| {
+            let (tile, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+            theme::monogram(ui, tile, &printable(&entry.name), true);
+            ui.add_space(theme::XS);
+            ui.add(egui::Label::new(theme::title(printable(&entry.name))).truncate());
+        },
+        |ui| {
+            if ui.add(theme::danger_button(ui, "Delete")).clicked() {
+                actions.push(Action::AskDelete(entry.name.clone()));
+            }
+            if ui.button("Edit").clicked() {
+                actions.push(Action::Edit(entry.name.clone()));
+            }
+        },
+    );
 
     // The same width for every value, or a long one would push the buttons out
     // of the window, and Show would move them.
-    let width = (ui.available_width() - 250.0).clamp(160.0, 300.0);
-    let value = |ui: &mut egui::Ui, label: egui::Label| {
-        ui.horizontal(|ui| {
-            ui.set_width(width);
-            ui.add(label.wrap());
+    let page = ui.available_width().min(PAGE_WIDTH);
+    let width = (page - LABEL_WIDTH - 140.0).max(160.0);
+    let row = |ui: &mut egui::Ui,
+               name: &str,
+               value: &mut dyn FnMut(&mut egui::Ui),
+               buttons: &mut dyn FnMut(&mut egui::Ui)| {
+        ui.scope(|ui| {
+            ui.set_max_width(page);
+            theme::divider(ui);
+            ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
+                row_label(ui, name);
+                ui.horizontal(|ui| {
+                    ui.set_width(width);
+                    value(ui);
+                });
+                buttons(ui);
+            });
         });
     };
-    egui::Grid::new("details").num_columns(3).spacing([12.0, 10.0]).show(ui, |ui| {
-        ui.label("Username");
-        let username = printable(&entry.username);
-        value(ui, egui::Label::new(if username.is_empty() { "-".into() } else { username }));
-        if !entry.username.is_empty() && ui.button("Copy").clicked() {
-            actions.push(Action::CopyUsername(entry.name.clone()));
-        }
-        ui.end_row();
+    let button = |ui: &mut egui::Ui, text: &str| {
+        ui.add(egui::Button::new(text).min_size(egui::vec2(58.0, 28.0))).clicked()
+    };
 
-        ui.label("Password");
-        let text = if showing { entry.password.as_str() } else { HIDDEN };
-        // Selecting it and pressing Ctrl+C would leave it on the clipboard.
-        value(ui, egui::Label::new(egui::RichText::new(text).monospace()).selectable(false));
-        ui.horizontal(|ui| {
-            if ui.button("Copy").clicked() {
+    let username = printable(&entry.username);
+    row(
+        ui,
+        "Username",
+        &mut |ui| {
+            if username.is_empty() {
+                let muted = theme::palette(ui).muted;
+                ui.label(egui::RichText::new("None").color(muted));
+            } else {
+                ui.add(egui::Label::new(username.as_str()).wrap());
+            }
+        },
+        &mut |ui| {
+            if !entry.username.is_empty() && button(ui, "Copy") {
+                actions.push(Action::CopyUsername(entry.name.clone()));
+            }
+        },
+    );
+
+    row(
+        ui,
+        "Password",
+        &mut |ui| {
+            // Selecting it and pressing Ctrl+C would leave it on the clipboard.
+            let text: egui::WidgetText = if showing {
+                revealed(ui, &entry.password).into()
+            } else {
+                egui::RichText::new(HIDDEN).monospace().into()
+            };
+            ui.add(egui::Label::new(text).wrap().selectable(false));
+        },
+        &mut |ui| {
+            if button(ui, "Copy") {
                 actions.push(Action::CopyPassword(entry.name.clone()));
             }
-            ui.toggle_value(show_password, if showing { "Hide" } else { "Show" });
-        });
-        ui.end_row();
+            if button(ui, if showing { "Hide" } else { "Show" }) {
+                *show_password = !showing;
+            }
+        },
+    );
 
-        if !entry.url.is_empty() {
-            ui.label("Website");
-            value(ui, egui::Label::new(printable(&entry.url)));
-            ui.end_row();
-        }
-        if !entry.notes.is_empty() {
-            ui.label("Notes");
-            let lines: Vec<String> = entry.notes.lines().map(printable).collect();
-            value(ui, egui::Label::new(lines.join("\n")));
-            ui.end_row();
-        }
-        if !entry.totp_secret.is_empty() {
-            ui.label("2FA code");
-            match totp::decode_secret(&entry.totp_secret) {
-                Ok(secret) => {
-                    let (code, seconds) = totp::current_code(&secret);
-                    ui.horizontal(|ui| {
-                        ui.set_min_width(width);
+    if !entry.totp_secret.is_empty() {
+        match totp::decode_secret(&entry.totp_secret) {
+            Ok(secret) => {
+                let (code, seconds) = totp::current_code(&secret);
+                row(
+                    ui,
+                    "2FA code",
+                    &mut |ui| {
                         // A space in the middle (123 456) makes it easier to read.
                         let (first, last) = code.split_at(code.len() / 2);
                         let spaced = egui::RichText::new(format!("{first} {last}")).monospace();
-                        ui.add(egui::Label::new(spaced.size(18.0)).selectable(false));
-                        ui.label(format!("({seconds}s)"));
-                    });
-                    if ui.button("Copy").clicked() {
-                        actions.push(Action::CopyTotp(entry.name.clone()));
-                    }
-                }
-                Err(e) => {
-                    ui.colored_label(ui.visuals().error_fg_color, sentence(&e.to_string()));
-                    ui.label("");
-                }
+                        ui.add(egui::Label::new(spaced.size(20.0)).selectable(false));
+                        ui.label(theme::small(ui, format!("{seconds} s left")));
+                    },
+                    &mut |ui| {
+                        if button(ui, "Copy") {
+                            actions.push(Action::CopyTotp(entry.name.clone()));
+                        }
+                    },
+                );
             }
-            ui.end_row();
+            Err(e) => {
+                let why = sentence(&e.to_string());
+                row(
+                    ui,
+                    "2FA code",
+                    &mut |ui| {
+                        let color = theme::palette(ui).danger;
+                        let text = egui::RichText::new(&why).color(color);
+                        ui.add(egui::Label::new(text).wrap());
+                    },
+                    &mut |_| {},
+                );
+            }
         }
+    }
 
-        if let Some(age) = human_age(entry.updated_at) {
-            // Not "changed", because an import only knows when it saved it.
-            ui.label("Password saved");
-            ui.label(age);
-            ui.end_row();
-        }
+    if !entry.url.is_empty() {
+        let url = printable(&entry.url);
+        row(
+            ui,
+            "Website",
+            &mut |ui| {
+                ui.add(egui::Label::new(url.as_str()).wrap());
+            },
+            &mut |_| {},
+        );
+    }
+    if !entry.notes.is_empty() {
+        let lines: Vec<String> = entry.notes.lines().map(printable).collect();
+        let notes = lines.join("\n");
+        row(
+            ui,
+            "Notes",
+            &mut |ui| {
+                ui.add(egui::Label::new(notes.as_str()).wrap());
+            },
+            &mut |_| {},
+        );
+    }
+    ui.scope(|ui| {
+        ui.set_max_width(page);
+        theme::divider(ui);
     });
-
-    ui.add_space(14.0);
-    ui.horizontal(|ui| {
-        if ui.button("Edit").clicked() {
-            actions.push(Action::Edit(entry.name.clone()));
-        }
-        if ui.button("Delete").clicked() {
-            actions.push(Action::AskDelete(entry.name.clone()));
-        }
-    });
+    if let Some(age) = human_age(entry.updated_at) {
+        // Not "changed", because an import only knows when it saved it.
+        ui.horizontal(|ui| {
+            ui.label(theme::small(ui, "Password saved"));
+            ui.label(theme::small(ui, age));
+        });
+    }
 }
 
 // Small helpers
 
-fn scrolled(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, content);
+// Nothing picked, or nothing to pick.
+fn empty_ui(ui: &mut egui::Ui, saved: usize, actions: &mut Vec<Action>) {
+    ui.add_space((ui.available_height() / 4.0).max(theme::XL));
+    ui.vertical_centered(|ui| {
+        theme::logo(ui, 48.0);
+        ui.add_space(theme::S);
+        if saved == 0 {
+            ui.label(theme::title("No logins yet"));
+            ui.label("Add one yourself, or bring them over from a browser or another manager.");
+            ui.add_space(theme::S);
+            if theme::primary(ui, true, "Add your first login").clicked() {
+                actions.push(Action::NewLogin);
+            }
+            if ui.button("Import from a file").clicked() {
+                actions.push(Action::Import);
+            }
+        } else {
+            ui.label(theme::section("Pick a login to see it"));
+            let count = count(saved, "login");
+            ui.label(theme::small(ui, format!("{count} saved. Ctrl+F searches them.")));
+        }
+    });
 }
 
-fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
-    let fill = ui.visuals().selection.bg_fill;
-    let button = egui::Button::new(egui::RichText::new(text).strong().size(15.0))
-        .fill(fill)
-        .min_size(egui::vec2(0.0, 34.0));
-    // "Justified" stretches the button across the column, text in the middle.
-    ui.vertical_centered_justified(|ui| ui.add_enabled(enabled, button).clicked()).inner
+fn sorted_matches<'a>(vault: &'a Vault, search: &str) -> Vec<&'a Entry> {
+    let mut logins: Vec<&Entry> =
+        vault.entries().iter().filter(|e| matches_search(e, search)).collect();
+    logins.sort_by_key(|e| e.name.to_lowercase());
+    logins
+}
+
+fn one_line(
+    ui: &egui::Ui,
+    text: String,
+    size: f32,
+    font: egui::FontFamily,
+    color: egui::Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text,
+        egui::TextFormat::simple(egui::FontId::new(size, font), color),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
+// A login in the sidebar.
+fn login_row(ui: &mut egui::Ui, entry: &Entry, selected: bool) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 46.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let name = printable(&entry.name);
+    response.widget_info(|| {
+        let kind = egui::Role::Button;
+        egui::WidgetInfo::selected(kind, true, selected, &name)
+    });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let p = theme::palette(ui);
+    let fill = if selected { Some(p.selected) } else { response.hovered().then_some(p.control) };
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, 6.0, fill);
+    }
+    if response.has_focus() {
+        let stroke = egui::Stroke::new(2.0, p.accent);
+        ui.painter().rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
+    }
+
+    let tile = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 22.0, rect.center().y),
+        egui::vec2(28.0, 28.0),
+    );
+    theme::monogram(ui, tile, &name, selected);
+
+    let left = rect.left() + 44.0;
+    let width = (rect.right() - left - theme::S).max(10.0);
+    let color = if selected { p.selected_text } else { p.text };
+    let under = if selected { p.selected_text } else { p.muted };
+    let title = one_line(ui, name.clone(), theme::BODY, theme::semibold(), color, width);
+    if entry.username.is_empty() {
+        let top = rect.center().y - title.size().y / 2.0;
+        ui.painter().galley(egui::pos2(left, top), title, color);
+    } else {
+        let user = printable(&entry.username);
+        let user = one_line(ui, user, theme::SMALL, egui::FontFamily::Proportional, under, width);
+        let top = rect.center().y - (title.size().y + user.size().y) / 2.0;
+        let second = top + title.size().y;
+        ui.painter().galley(egui::pos2(left, top), title, color);
+        ui.painter().galley(egui::pos2(left, second), user, under);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(windows)]
+fn flyout_row(ui: &mut egui::Ui, entry: &Entry, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        let (tile, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+        theme::monogram(ui, tile, &printable(&entry.name), false);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = theme::XS;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 16.0;
+                ui.add(egui::Label::new(theme::strong(printable(&entry.name))).truncate());
+                if !entry.username.is_empty() {
+                    let user = theme::small(ui, printable(&entry.username));
+                    ui.add(egui::Label::new(user).truncate());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 24.0;
+                ui.spacing_mut().item_spacing.x = theme::XS;
+                if ui.button("Username").clicked() {
+                    actions.push(Action::CopyUsername(entry.name.clone()));
+                }
+                if ui.button("Password").clicked() {
+                    actions.push(Action::CopyPassword(entry.name.clone()));
+                }
+                if !entry.totp_secret.is_empty() && ui.button("2FA code").clicked() {
+                    actions.push(Action::CopyTotp(entry.name.clone()));
+                }
+            });
+        });
+    });
+}
+
+// A pop-up in front of the window. It scrolls if the window is too small for
+// it. True when Escape or a click outside asks to close it.
+fn dialog(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    title: &str,
+    content: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20));
+    let height = (ctx.content_rect().height() - 90.0).max(200.0);
+    let modal = egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.label(theme::section(title).size(18.0));
+        ui.add_space(theme::XS);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height)
+            .show(ui, content);
+    });
+    modal.should_close()
+}
+
+fn scrolled(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, content);
 }
 
 // A text box for a password or key. egui remembers what a box held before, so
@@ -2588,7 +2901,7 @@ fn secret_box(
 ) -> egui::Response {
     let output = ui
         .add_enabled_ui(enabled, |ui| {
-            egui::TextEdit::singleline(text)
+            theme::input(egui::TextEdit::singleline(text))
                 .password(hidden)
                 .hint_text(hint)
                 .desired_width(width)
@@ -2597,6 +2910,7 @@ fn secret_box(
         .inner;
     let mut state = output.state;
     state.clear_undoer();
+    theme::outline(ui, &output.response.response);
     output.response.response
 }
 
@@ -2621,16 +2935,27 @@ fn backup_list(ui: &mut egui::Ui, list: &Listing, enabled: bool) -> Option<PathB
     let mut chosen = None;
     let backups = &list.backups;
     if backups.iter().any(|b| b.vault_id != backups[0].vault_id) {
-        ui.weak("More than one password file has lived here. Each backup shows which one it is.");
+        theme::hint(
+            ui,
+            "More than one password file has lived here. Each backup shows which one it is.",
+        );
     }
-    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+    let rows = egui::ScrollArea::vertical().max_height(188.0).min_scrolled_height(188.0);
+    rows.show(ui, |ui| {
         for (b, label) in backups.iter().zip(&list.labels) {
             ui.horizontal(|ui| {
-                ui.monospace(label);
-                if ui.add_enabled(enabled, egui::Button::new("Restore")).clicked() {
-                    chosen = Some(b.path.clone());
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(enabled, egui::Button::new("Restore")).clicked() {
+                        chosen = Some(b.path.clone());
+                    }
+                    let left = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.with_layout(left, |ui| {
+                        let text = egui::RichText::new(label).size(theme::SMALL);
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+                });
             });
+            theme::divider(ui);
         }
     });
     chosen
@@ -2716,16 +3041,15 @@ fn import_ui(ui: &mut egui::Ui, view: &ImportView, actions: &mut Vec<Action>) {
         ImportView::Preview { file, plan, details, error } => {
             ui.label(format!("{file}: a {} export.", plan.format.label()));
             import_details(ui, details);
-            ui.add_space(6.0);
-            ui.strong(plan.question());
+            ui.add_space(theme::XS);
+            ui.label(theme::strong(plan.question()));
             if let Some(error) = error {
-                ui.add_space(6.0);
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                theme::banner(ui, theme::Tone::Error, error);
             }
-            ui.add_space(10.0);
+            ui.add_space(theme::S);
             ui.horizontal(|ui| {
                 let yes = if error.is_some() { "Try again" } else { "Import" };
-                if ui.button(yes).clicked() {
+                if theme::primary(ui, true, yes).clicked() {
                     actions.push(Action::ConfirmImport);
                 }
                 if ui.button("Cancel").clicked() {
@@ -2746,7 +3070,7 @@ fn import_ui(ui: &mut egui::Ui, view: &ImportView, actions: &mut Vec<Action>) {
             if outcome.may_delete_file() {
                 ui.label(rest);
             } else {
-                ui.colored_label(ui.visuals().warn_fg_color, rest);
+                theme::banner(ui, theme::Tone::Warn, rest);
             }
         }
     }
@@ -2807,37 +3131,39 @@ fn change_master_ui(ui: &mut egui::Ui, change: &mut ChangeMaster, actions: &mut 
     let busy = matches!(change.step, ChangeStep::Running(_));
     let mut submit = false;
     let width = ui.available_width();
-    ui.label("Current master password");
+    ui.label(theme::strong("Current master password"));
     let first = secret_box(ui, !busy, &mut change.current, true, width, "");
     if !busy && !change.has_focus {
         first.request_focus();
         change.has_focus = true;
     }
-    ui.add_space(6.0);
-    ui.label("New master password");
+    ui.add_space(theme::XS);
+    ui.label(theme::strong("New master password"));
     secret_box(ui, !busy, &mut change.new, true, width, "");
-    ui.label("Type the new one again");
+    ui.label(theme::strong("Type the new one again"));
     let last = secret_box(ui, !busy, &mut change.confirm, true, width, "");
     if last.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         submit = true;
     }
-    ui.weak(format!(
-        "At least {MIN_MASTER_LENGTH} characters. There's no way to recover it if you forget it."
-    ));
+    theme::hint(
+        ui,
+        format!(
+            "At least {MIN_MASTER_LENGTH} characters. There's no way to recover it if you forget \
+             it."
+        ),
+    );
     if let Some(error) = &change.error {
-        ui.add_space(6.0);
-        ui.colored_label(ui.visuals().error_fg_color, error);
+        theme::banner(ui, theme::Tone::Error, error);
     }
     if let ChangeStep::Running(working) = &change.step {
-        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(working.message);
+            ui.add(egui::Label::new(working.message).wrap());
         });
     }
-    ui.add_space(10.0);
+    ui.add_space(theme::S);
     ui.horizontal(|ui| {
-        submit |= ui.add_enabled(!busy, egui::Button::new("Change it")).clicked();
+        submit |= theme::primary(ui, !busy, "Change it").clicked();
         if ui.button("Cancel").clicked() {
             actions.push(Action::HideChangeMaster);
         }
@@ -2849,16 +3175,17 @@ fn change_master_ui(ui: &mut egui::Ui, change: &mut ChangeMaster, actions: &mut 
 
 fn old_copies_ui(ui: &mut egui::Ui, old: &OldCopies, actions: &mut Vec<Action>) {
     if old.checked {
-        ui.label("Your master password was changed.");
+        theme::banner(ui, theme::Tone::Success, "Your master password was changed.");
     } else {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
+        theme::banner(
+            ui,
+            theme::Tone::Warn,
             "Your master password was changed, but the file couldn't be read back to check it. \
              Keep your backups until you have unlocked it with the new one.",
         );
     }
     if let (Some(newest), Some(oldest)) = (old.backups.first(), old.backups.last()) {
-        ui.add_space(8.0);
+        ui.add_space(theme::S);
         let made = match old.backups.len() {
             1 => backup::label(newest.made),
             _ => format!("from {} to {}", backup::label(oldest.made), backup::label(newest.made)),
@@ -2869,32 +3196,37 @@ fn old_copies_ui(ui: &mut egui::Ui, old: &OldCopies, actions: &mut Vec<Action>) 
              now.",
             count(old.backups.len(), "backup"),
         ));
-        ui.add_space(4.0);
-        if ui.button(format!("Delete {}", count(old.backups.len(), "backup"))).clicked() {
+        let label = format!("Delete {}", count(old.backups.len(), "backup"));
+        if theme::destructive(ui, &label).clicked() {
             actions.push(Action::DeleteOldBackups);
         }
     }
     if let Some((message, is_error)) = &old.result {
-        ui.add_space(6.0);
         show_message(ui, message, *is_error);
     }
     if old.elsewhere > 0 {
-        ui.add_space(8.0);
+        ui.add_space(theme::S);
         ui.label(format!(
             "It also opens {} from another location. They may belong to a copy of this file that \
              you still use, so they are kept.",
             count(old.elsewhere, "backup"),
         ));
     }
-    ui.add_space(8.0);
-    ui.weak("Any other copy of the file, such as a .conflict file, opens with the old one.");
+    ui.add_space(theme::S);
+    theme::hint(
+        ui,
+        "Any other copy of the file, such as a .conflict file, opens with the old one.",
+    );
     if old.synced {
-        ui.weak("So does the one on your sync server, until you sync.");
+        theme::hint(ui, "So does the one on your sync server, until you sync.");
     }
     if old.connected {
-        ui.weak("The browser extension needs a new token. Copy it under Browser extension.");
+        theme::hint(
+            ui,
+            "The browser extension needs a new token. Copy it under Browser extension.",
+        );
     }
-    ui.add_space(10.0);
+    ui.add_space(theme::S);
     if ui.button("Close").clicked() {
         actions.push(Action::HideChangeMaster);
     }
@@ -3041,13 +3373,36 @@ fn friendly_sync_error(error: &SyncError) -> String {
     }
 }
 
-fn strength_color(ui: &egui::Ui, strength: health::Strength) -> egui::Color32 {
+fn strength_tone(strength: health::Strength) -> theme::Tone {
     use health::Strength::*;
     match strength {
-        VeryWeak | Weak => ui.visuals().error_fg_color,
-        Fair => ui.visuals().warn_fg_color,
-        Strong | VeryStrong => egui::Color32::from_rgb(40, 160, 70),
+        VeryWeak | Weak => theme::Tone::Error,
+        Fair => theme::Tone::Warn,
+        Strong | VeryStrong => theme::Tone::Success,
     }
+}
+
+// Four bars and the word for them.
+fn strength_meter(ui: &mut egui::Ui, strength: health::Strength) {
+    use health::Strength::*;
+    let p = theme::palette(ui);
+    let (bars, color) = match strength {
+        VeryWeak | Weak => (1, p.danger),
+        Fair => (2, p.warn),
+        Strong => (3, p.success),
+        VeryStrong => (4, p.success),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = 16.0;
+        ui.spacing_mut().item_spacing.x = theme::XS;
+        for bar in 0..4 {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 4.0), egui::Sense::hover());
+            let fill = if bar < bars { color } else { p.border };
+            ui.painter().rect_filled(rect, 2.0, fill);
+        }
+        ui.add_space(theme::XS);
+        ui.label(egui::RichText::new(strength.label()).size(theme::SMALL).color(color));
+    });
 }
 
 fn human_age(updated_at: u64) -> Option<String> {
@@ -3080,25 +3435,28 @@ fn human_age(updated_at: u64) -> Option<String> {
 }
 
 fn breach_result_line(checked: usize, breached: usize) -> String {
-    if breached > 0 {
-        format!("{breached} of your passwords appear in known breaches. See the list below.")
-    } else {
-        format!("No breached passwords found (checked {checked}).")
+    match breached {
+        0 => format!("No breached passwords found (checked {checked})."),
+        1 => "1 of your passwords appears in known breaches. See the list below.".into(),
+        n => format!("{n} of your passwords appear in known breaches. See the list below."),
     }
 }
 
 fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
-    ui.heading("Password health");
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui.button("Re-scan").clicked() {
-            actions.push(Action::ShowHealth);
-        }
-        if ui.button("Back").clicked() {
-            actions.push(Action::HideHealth);
-        }
-    });
-    ui.add_space(10.0);
+    page_header(
+        ui,
+        |ui| {
+            ui.label(theme::title("Password health"));
+        },
+        |ui| {
+            if ui.button("Back").clicked() {
+                actions.push(Action::HideHealth);
+            }
+            if ui.button("Rescan").clicked() {
+                actions.push(Action::ShowHealth);
+            }
+        },
+    );
 
     let summary = health::summarize(&hv.report);
     if hv.report.is_empty() {
@@ -3107,7 +3465,7 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     }
 
     // Headline counts.
-    ui.label(format!("{} checked.", count(summary.total, "login")));
+    ui.label(theme::section(format!("{} checked.", count(summary.total, "login"))));
     let mut parts = Vec::new();
     if summary.weak > 0 {
         parts.push(format!("{} weak", summary.weak));
@@ -3127,62 +3485,68 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     if !parts.is_empty() {
         ui.label(parts.join(", "));
     } else if all_clear {
-        ui.colored_label(egui::Color32::from_rgb(40, 160, 70), "Everything looks good.");
+        ui.colored_label(theme::palette(ui).success, "Everything looks good.");
     } else if !matches!(hv.breach, BreachStatus::Running(_)) {
         ui.label("No other problems found, but the breach check below isn't complete.");
     }
 
-    ui.add_space(12.0);
+    ui.add_space(theme::S);
 
     // The opt-in breach check.
-    ui.group(|ui| {
-        ui.label(egui::RichText::new("Data-breach check").strong());
-        ui.label(
-            "Looks each password up in the Have I Been Pwned database. Only the \
-             first 5 characters of a one-way hash are sent, never the password.",
-        );
-        ui.add_space(4.0);
-        match &hv.breach {
-            BreachStatus::Idle => {
-                if ui.button("Check against known breaches").clicked() {
-                    actions.push(Action::CheckBreaches);
+    let p = theme::palette(ui);
+    egui::Frame::new()
+        .fill(p.sidebar)
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(PAGE_WIDTH - 24.0));
+            ui.label(theme::strong("Data breach check"));
+            theme::hint(
+                ui,
+                "Looks each password up in the Have I Been Pwned database. Only the first 5 \
+                 characters of a one-way hash are sent, never the password.",
+            );
+            match &hv.breach {
+                BreachStatus::Idle => {
+                    if theme::primary(ui, true, "Check for breaches").clicked() {
+                        actions.push(Action::CheckBreaches);
+                    }
+                }
+                BreachStatus::Running(_) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking...");
+                    });
+                }
+                BreachStatus::Done { checked, breached, unchecked } => {
+                    let line = breach_result_line(*checked, *breached);
+                    if *breached > 0 {
+                        ui.colored_label(p.danger, line);
+                    } else if *unchecked == 0 {
+                        ui.colored_label(p.success, line);
+                    } else if *checked > 0 {
+                        ui.label(line);
+                    }
+                    if *unchecked > 0 {
+                        ui.colored_label(
+                            p.warn,
+                            format!("{unchecked} couldn't be checked, so try again in a moment."),
+                        );
+                    }
+                    if ui.button("Check again").clicked() {
+                        actions.push(Action::CheckBreaches);
+                    }
+                }
+                BreachStatus::Failed(message) => {
+                    ui.colored_label(p.danger, message);
+                    if ui.button("Try again").clicked() {
+                        actions.push(Action::CheckBreaches);
+                    }
                 }
             }
-            BreachStatus::Running(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Checking...");
-                });
-            }
-            BreachStatus::Done { checked, breached, unchecked } => {
-                let line = breach_result_line(*checked, *breached);
-                if *breached > 0 {
-                    ui.colored_label(ui.visuals().error_fg_color, line);
-                } else if *unchecked == 0 {
-                    ui.colored_label(egui::Color32::from_rgb(40, 160, 70), line);
-                } else if *checked > 0 {
-                    ui.label(line);
-                }
-                if *unchecked > 0 {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("{unchecked} couldn't be checked, so try again in a moment."),
-                    );
-                }
-                if ui.button("Check again").clicked() {
-                    actions.push(Action::CheckBreaches);
-                }
-            }
-            BreachStatus::Failed(message) => {
-                ui.colored_label(ui.visuals().error_fg_color, message);
-                if ui.button("Try again").clicked() {
-                    actions.push(Action::CheckBreaches);
-                }
-            }
-        }
-    });
+        });
 
-    ui.add_space(12.0);
+    ui.add_space(theme::M);
 
     // The logins that need attention, worst-looking first (breached, then
     // weak, then the rest), each with a plain explanation.
@@ -3197,28 +3561,29 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
         return;
     }
 
-    ui.label(egui::RichText::new("Needs attention").strong());
-    ui.add_space(4.0);
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    ui.label(theme::section("Needs attention"));
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.set_max_width(PAGE_WIDTH);
         for row in flagged {
+            theme::divider(ui);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(printable(&row.name)).strong());
+                let name = theme::quiet(theme::strong(printable(&row.name)));
+                if ui.add(name).on_hover_text("Open this login").clicked() {
+                    actions.push(Action::Select(row.name.clone()));
+                }
                 if row.strength.is_weak() {
-                    ui.colored_label(strength_color(ui, row.strength), row.strength.label());
+                    theme::tag(ui, strength_tone(row.strength), row.strength.label());
                 }
                 if row.reused {
-                    ui.colored_label(ui.visuals().warn_fg_color, "reused");
+                    theme::tag(ui, theme::Tone::Warn, "reused");
                 }
                 if row.old {
-                    ui.colored_label(ui.visuals().warn_fg_color, "over a year old");
+                    theme::tag(ui, theme::Tone::Warn, "over a year old");
                 }
                 if let Some(count) = row.breached
                     && count > 0
                 {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        format!("in breaches ({count}x)"),
-                    );
+                    theme::tag(ui, theme::Tone::Error, format!("in breaches ({count}x)"));
                 }
             });
         }
@@ -3969,7 +4334,7 @@ mod tests {
         let copy = |app: &mut super::App, text: &str| {
             frame(app, 1.0, vec![]);
             let texts = frame(app, 1.0, vec![]);
-            let at = texts.iter().find(|(t, _)| t == text).expect(text).1.center();
+            let at = texts.iter().rfind(|(t, _)| t == text).expect(text).1.center();
             for event in [click(at), click(at)].concat() {
                 frame(app, 0.02, vec![event]);
             }
@@ -4420,6 +4785,7 @@ mod tests {
     #[test]
     fn copying_from_a_shown_password_box_goes_through_the_timer() {
         let ctx = egui::Context::default();
+        super::theme::install(&ctx);
         let mut editor = super::Editor::new(Some(Entry::new("Bank", "somebody", "hunter2")));
         editor.show_password = true;
         let mut actions = Vec::new();

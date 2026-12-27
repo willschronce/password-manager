@@ -1,0 +1,59 @@
+/* The same colors as the desktop app (src/theme.rs). */
+:root {
+  color-scheme: light dark;
+  --surface: #ffffff;
+  --sidebar: #f2f4f3;
+  --field: #ffffff;
+  --border: #dde2e0;
+  --field-border: #8a948f;
+  --control: #ecefee;
+  --control-hover: #e0e5e3;
+  --text: #1a1f1d;
+  --muted: #56605c;
+  --accent: #15803d;
+  --accent-hover: #116932;
+  --good: #15743a;
+  --bad: #b42318;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #1f2122;
+    --sidebar: #191a1b;
+    --field: #161718;
+    --border: #343839;
+    --field-border: #6b7371;
+    --control: #2c2f30;
+    --control-hover: #373b3c;
+    --text: #e6e9e8;
+    --muted: #a1a9a6;
+    --accent-hover: #1a9248;
+    --good: #5fd08a;
+    --bad: #ff8f85;
+  }
+}
+body {
+  font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  color: var(--text);
+  background: var(--surface);
+}
+button {
+  font: inherit;
+  font-weight: 600;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  background: var(--accent);
+  color: #fff;
+}
+button:hover { background: var(--accent-hover); }
+button.secondary {
+  background: var(--control);
+  border-color: var(--border);
+  color: var(--text);
+}
+button.secondary:hover { background: var(--control-hover); }
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

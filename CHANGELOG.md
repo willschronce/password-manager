@@ -7,6 +7,25 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [Unreleased]
+
+### Changed
+
+- A new look for the desktop app, the tray window and the browser extension, in
+  light and dark. They share the green from the icon and one set of buttons.
+- The app has its own fonts built in. Passwords and codes are in one that tells
+  `0` from `O` and `1` from `l`.
+- A shown password colors its digits and symbols, so it's easier to type by hand
+  somewhere else.
+- **Save** and **Cancel** are at the top of the login editor.
+- Empty screens say what to do next.
+
+### Added
+
+- Ctrl+F searches, Ctrl+N starts a new login and Ctrl+S saves it. Enter in the
+  search box opens the first match.
+- Click a name in **Health check** to open that login.
+
 ## [0.11.0] - 2026-12-25
 
 ### After you update

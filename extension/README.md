@@ -59,6 +59,7 @@ The [main README](../README.md#browser-extension) covers everyday use.
 | `popup.html`, `popup.js` | The popup that lists logins and fills one |
 | `options.html`, `options.js` | The settings page, for the token |
 | `connector.js` | Talks to the connector |
+| `theme.css` | Colors and buttons shared by the two pages |
 | `icons/` | The pm logo |
 
 `node --test tests/extension/extension.test.mjs`, run from the project folder, tests
