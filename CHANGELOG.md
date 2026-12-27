@@ -71,6 +71,11 @@ fixes bump the last.
 - `pm-server` stores a SHA-256 with each upload, and pm refuses a copy that was damaged
   since. Older servers, devices and stored files still work. Version 0.11.0 can't read
   what the new `pm-server` stores, so going back means uploading again.
+- On Linux with X11, copying something while an earlier copy was still counting down left
+  the clipboard empty, although pm said it was copied.
+- On Linux, selecting a shown password or 2FA secret in the login editor no longer makes a
+  middle click paste it.
+- In the tray window an error is no longer hidden behind the countdown of an earlier copy.
 
 ## [0.11.0] - 2026-12-25
 

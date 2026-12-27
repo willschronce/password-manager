@@ -1224,13 +1224,8 @@ impl App {
                 let Some(vault) = session.peek() else { return };
 
                 // Before the list, which takes all the room that is left.
-                let line = match (copied, &screen.message) {
-                    (Some(copied), _) => {
-                        let left = whole_seconds(copied.time_left());
-                        Some((format!("Copied. Clipboard clears in {left} s."), false))
-                    }
-                    (None, message) => message.clone(),
-                };
+                let left = copied.as_ref().map(|copied| whole_seconds(copied.time_left()));
+                let line = flyout_line(left, &screen.message);
                 if let Some((message, is_error)) = line {
                     egui::Panel::bottom("flyout_status").show(ui, |ui| {
                         show_message(ui, &message, is_error);
@@ -1241,6 +1236,8 @@ impl App {
                 let search_id = egui::Id::unique("flyout_search");
                 let typing = ui.memory(|m| m.has_focus(search_id));
                 let step = if typing { arrow_step(ui) } else { None };
+                let copy_keys = CopyKeys::take(ui);
+                let find = fresh_shortcut(ui, FIND_KEY);
 
                 let search = ui.add(
                     theme::search_input(egui::TextEdit::singleline(&mut screen.search))
@@ -1253,7 +1250,7 @@ impl App {
                 if search.changed() {
                     screen.highlight = None;
                 }
-                if fresh_shortcut(ui, FIND_KEY) {
+                if find {
                     search.request_focus();
                 }
                 ui.add_space(theme::XS);
@@ -1277,7 +1274,7 @@ impl App {
                     actions.push(Action::CopyPassword(entry.name.clone()));
                 }
                 if let Some(entry) = highlight.and_then(|at| logins.get(at)) {
-                    copy_shortcuts(ui, entry, &mut actions);
+                    copy_keys.copy(entry, &mut actions);
                 }
                 // After the check above, which needs to see the box let go.
                 if ui.memory(|m| m.focused().is_none()) {
@@ -1389,15 +1386,18 @@ impl App {
         let bar = |fill| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(12, 8));
 
         // Keyboard shortcuts, unless a pop-up is in front.
-        let popup = screen.finder.is_some()
-            || screen.confirm_delete.is_some()
+        let asking = screen.confirm_delete.is_some()
             || screen.import.is_some()
             || screen.connector_panel
             || screen.change_master.is_some()
             || screen.replaced.is_some()
             || screen.restore_panel.is_some()
-            || screen.sync_panel
-            || egui::Popup::is_any_open(ui.ctx());
+            || screen.sync_panel;
+        // Saving or syncing can end in a question while the finder is open.
+        if asking {
+            screen.finder = None;
+        }
+        let popup = asking || screen.finder.is_some() || egui::Popup::is_any_open(ui.ctx());
         let pressed =
             |key| !popup && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
         let find = pressed(egui::Key::F);
@@ -1409,7 +1409,7 @@ impl App {
             && screen.health.is_none()
             && let Some(entry) = screen.selected.as_deref().and_then(|name| vault.find(name))
         {
-            copy_shortcuts(ui, entry, &mut actions);
+            CopyKeys::take(ui).copy(entry, &mut actions);
         }
         if pressed(egui::Key::N) {
             actions.push(Action::NewLogin);
@@ -2142,15 +2142,28 @@ impl App {
     }
 
     fn copy(&mut self, secret: &str, clear_after: Duration, done: String, what: Option<Copied>) {
-        self.clear_clipboard();
         self.main_screen.message = Some(match CopiedSecret::copy(secret, clear_after) {
             Ok(copied) => {
+                self.forget_copied();
                 self.copied = Some(copied);
                 self.last_copy = what.map(|what| LastCopy { what, at: Instant::now() });
                 (done, false)
             }
-            Err(e) => (format!("Couldn't copy: {e}"), true),
+            Err(e) => {
+                self.clear_clipboard();
+                (format!("Couldn't copy: {e}"), true)
+            }
         });
+    }
+
+    // Something else was just copied over it. Clearing it before that instead would
+    // lose the new copy on Linux: X11 reports the clearing late, and arboard then
+    // drops whatever it holds.
+    fn forget_copied(&mut self) {
+        self.last_copy = None;
+        if let Some(copied) = self.copied.take() {
+            copied.replaced();
+        }
     }
 
     fn feedback(&self) -> Option<Feedback> {
@@ -2303,15 +2316,17 @@ impl App {
                 if let Some(entry) = vault.find(&name) {
                     let username = entry.username.clone();
                     let what = Copied::Username(entry.name.clone());
-                    // The timer for a password copied before this is over.
-                    self.clear_clipboard();
                     let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(username));
                     self.main_screen.message = Some(match copied {
                         Ok(()) => {
+                            self.forget_copied();
                             self.last_copy = Some(LastCopy { what, at: Instant::now() });
                             ("Copied the username.".into(), false)
                         }
-                        Err(e) => (format!("Couldn't copy: {e}"), true),
+                        Err(e) => {
+                            self.clear_clipboard();
+                            (format!("Couldn't copy: {e}"), true)
+                        }
                     });
                 }
             }
@@ -3097,17 +3112,35 @@ fn fresh_shortcut(ui: &egui::Ui, wanted: egui::Key) -> bool {
     fresh
 }
 
-// The same as pressing the copy buttons of this login.
-fn copy_shortcuts(ui: &egui::Ui, entry: &Entry, actions: &mut Vec<Action>) {
-    let name = || entry.name.clone();
-    if fresh_shortcut(ui, egui::Key::U) && !entry.username.is_empty() {
-        actions.push(Action::CopyUsername(name()));
+// Ctrl+U, Ctrl+P and Ctrl+T. Taken before a search box is drawn, because Ctrl+U
+// empties a text box, and used after it, when it is clear which login is meant.
+struct CopyKeys {
+    username: bool,
+    password: bool,
+    code: bool,
+}
+
+impl CopyKeys {
+    fn take(ui: &egui::Ui) -> CopyKeys {
+        CopyKeys {
+            username: fresh_shortcut(ui, egui::Key::U),
+            password: fresh_shortcut(ui, egui::Key::P),
+            code: fresh_shortcut(ui, egui::Key::T),
+        }
     }
-    if fresh_shortcut(ui, egui::Key::P) {
-        actions.push(Action::CopyPassword(name()));
-    }
-    if fresh_shortcut(ui, egui::Key::T) && !entry.totp_secret.is_empty() {
-        actions.push(Action::CopyTotp(name()));
+
+    // The same as pressing the copy buttons of this login.
+    fn copy(self, entry: &Entry, actions: &mut Vec<Action>) {
+        let name = || entry.name.clone();
+        if self.username && !entry.username.is_empty() {
+            actions.push(Action::CopyUsername(name()));
+        }
+        if self.password {
+            actions.push(Action::CopyPassword(name()));
+        }
+        if self.code && !entry.totp_secret.is_empty() {
+            actions.push(Action::CopyTotp(name()));
+        }
     }
 }
 
@@ -3227,6 +3260,17 @@ fn login_row(ui: &mut egui::Ui, entry: &Entry, selected: bool) -> egui::Response
     }
 }
 
+// The bottom line of the tray window. An error is newer than the copy that is still
+// counting down, because a copy that works replaces it.
+#[cfg(any(windows, test))]
+fn flyout_line(left: Option<u64>, message: &Option<(String, bool)>) -> Option<(String, bool)> {
+    match (left, message) {
+        (_, Some((_, true))) => message.clone(),
+        (Some(left), _) => Some((format!("Copied. Clipboard clears in {left} s."), false)),
+        (None, _) => message.clone(),
+    }
+}
+
 #[cfg(any(windows, test))]
 const FLYOUT_BUTTON: f32 = 40.0;
 
@@ -3320,10 +3364,7 @@ fn finder_ui(
             actions.push(Action::HideFinder);
         }
         let step = arrow_step(ui);
-        let before = found(vault, &finder.search);
-        if let Some(entry) = before.get(finder.picked) {
-            copy_shortcuts(ui, entry, actions);
-        }
+        let copy_keys = CopyKeys::take(ui);
 
         let search = ui.add(
             theme::search_input(egui::TextEdit::singleline(&mut finder.search))
@@ -3342,6 +3383,9 @@ fn finder_ui(
         }
         finder.picked = finder.picked.min(logins.len().saturating_sub(1));
         let entry = logins.get(finder.picked).copied();
+        if let Some(entry) = entry {
+            copy_keys.copy(entry, actions);
+        }
         if search.lost_focus()
             && fresh_enter(ui)
             && let Some(entry) = entry
@@ -3477,21 +3521,22 @@ fn secret_box(
     output.response.response
 }
 
-// Ctrl+C in a box that shows its secret. egui would leave it on the clipboard
-// for good, and in the clipboard history.
-fn take_copied(shown: &egui::Response, actions: &mut Vec<Action>) {
-    if !shown.has_focus() {
-        return;
-    }
-    shown.ctx.output_mut(|output| {
-        output.commands.retain_mut(|command| match command {
+// What a box that shows its secret asked to copy, from `before` on. egui would leave
+// it on the clipboard for good, and in the clipboard history. On Linux it also puts
+// selected text where a middle click pastes it, and nothing clears that.
+fn take_copied(ui: &egui::Ui, before: usize, actions: &mut Vec<Action>) {
+    let asked = ui.output_mut(|output| output.commands.split_off(before));
+    let mut others = Vec::new();
+    for command in asked {
+        match command {
             egui::OutputCommand::CopyText(text) => {
-                actions.push(Action::CopyTyped(Zeroizing::new(std::mem::take(text))));
-                false
+                actions.push(Action::CopyTyped(Zeroizing::new(text)));
             }
-            _ => true,
-        });
-    });
+            egui::OutputCommand::TextSelectionSettled(text) => drop(Zeroizing::new(text)),
+            other => others.push(other),
+        }
+    }
+    ui.output_mut(|output| output.commands.extend(others));
 }
 
 // As wide with either word, so nothing moves when it is pressed.
@@ -3513,8 +3558,9 @@ fn secret_field(
     actions: &mut Vec<Action>,
 ) {
     ui.horizontal(|ui| {
-        let shown = secret_box(ui, true, text, !*showing, width - SHOW_WIDTH - theme::S, hint);
-        take_copied(&shown, actions);
+        let before = ui.output(|output| output.commands.len());
+        secret_box(ui, true, text, !*showing, width - SHOW_WIDTH - theme::S, hint);
+        take_copied(ui, before, actions);
         let label = if *showing { "Hide" } else { "Show" };
         let button = ui.add(show_pill(*showing));
         // There are two of these, so a screen reader says which one it is.
@@ -5063,6 +5109,9 @@ mod tests {
         fn clipboard() -> String {
             arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default()
         }
+        // The window keeps the clipboard open for as long as it runs. Without this a
+        // virtual display also restarts between two copies, when nobody is connected.
+        let mut window = arboard::Clipboard::new().unwrap();
         let mut app = open_app("clipboard", &["Email"]);
         let mut entry = Entry::new("Email", "me", "hunter2");
         entry.totp_secret = "JBSWY3DPEHPK3PXP".into();
@@ -5080,10 +5129,18 @@ mod tests {
             assert!((about - 2..=about).contains(&left), "{left} s for {about}");
             let shown = app.feedback().expect("its button says so").seconds.unwrap();
             assert!((left..=left + 1).contains(&shown), "{shown} s for {left}");
+            // Losing the clipboard is noticed a moment later, on another thread.
+            std::thread::sleep(Duration::from_millis(50));
+            match about {
+                20 => assert_eq!(clipboard(), "hunter2"),
+                30 => assert_eq!(clipboard().len(), 6, "the code"),
+                _ => assert_eq!(clipboard(), token(&app)),
+            }
         }
-        assert_eq!(clipboard(), token(&app));
 
         app.apply(Action::CopyUsername("Email".into()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(clipboard(), "me");
         assert!(app.copied.is_none(), "no countdown for a name");
         assert_eq!(app.feedback().unwrap().seconds, None);
 
@@ -5101,6 +5158,132 @@ mod tests {
         assert!(app.clearing.is_none());
         assert_eq!(app.lock_screen.error, None);
         assert_eq!(clipboard(), "");
+
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        app.apply(Action::CopyPassword("Email".into()));
+        window.set_text("a shopping list").unwrap();
+        app.lock(None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(clipboard(), "a shopping list", "only the secret is cleared");
+        assert_eq!(app.lock_screen.error, None);
+    }
+
+    #[test]
+    fn selecting_a_shown_password_does_not_copy_it() {
+        let ctx = egui::Context::default();
+        super::theme::install(&ctx);
+        let mut editor = super::Editor::new(Some(Entry::new("Bank", "somebody", "hunter2")));
+        editor.show_password = true;
+        let mut settled = Vec::new();
+        let all = || Some(key(egui::Key::A, egui::Modifiers::COMMAND));
+        let tab = || Some(key(egui::Key::Tab, egui::Modifiers::NONE));
+        for event in [None, tab(), all(), tab(), all(), None, tab(), None] {
+            let input = egui::RawInput { events: Vec::from_iter(event), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                super::editor_ui(ui, &mut editor, &mut Vec::new());
+            });
+            output.textures_delta.clear();
+            settled.extend(output.platform_output.commands.into_iter().filter_map(|c| match c {
+                egui::OutputCommand::TextSelectionSettled(text) => Some(text),
+                _ => None,
+            }));
+        }
+        assert!(settled.contains(&"somebody".to_string()), "got: {settled:?}");
+        assert!(!settled.contains(&"hunter2".to_string()), "a middle click would paste it");
+    }
+
+    #[test]
+    fn copying_a_username_in_the_tray_window_keeps_the_search() {
+        let mut app = open_app("flyout-ctrl-u", &["Bank", "Email"]);
+        flyout_frame(&mut app, vec![]);
+        flyout_frame(&mut app, vec![]);
+        flyout_frame(&mut app, vec![egui::Event::Text("ema".into())]);
+        assert_eq!(app.main_screen.search, "ema");
+        // As Windows and Linux send it. A text box goes by the first of the two.
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        flyout_frame(&mut app, vec![key(egui::Key::U, ctrl)]);
+        assert_eq!(app.main_screen.search, "ema");
+        // Without a display the copy fails, and the message says that.
+        assert!(app.main_screen.message.is_some(), "a copy was asked for");
+    }
+
+    #[test]
+    fn an_error_in_the_tray_window_is_not_hidden_by_the_countdown() {
+        let error = Some(("Two-factor secret problem".to_string(), true));
+        let (line, failed) = super::flyout_line(Some(12), &error).unwrap();
+        assert!(failed && line.contains("problem"), "got: {line}");
+        let copied = Some(("Copied the 2FA code.".to_string(), false));
+        assert!(super::flyout_line(Some(12), &copied).unwrap().0.contains("12 s"));
+        assert_eq!(super::flyout_line(None, &copied), copied);
+    }
+
+    #[test]
+    fn copy_shortcuts_do_nothing_when_something_else_is_in_front() {
+        type Open = fn(&mut super::App);
+        let cases: [(&str, bool, Open); 10] = [
+            ("the login itself", true, |_| {}),
+            ("the editor", false, |app| app.apply(Action::Edit("Email".into()))),
+            ("the health check", false, |app| app.apply(Action::ShowHealth)),
+            ("the delete question", false, |app| app.apply(Action::AskDelete("Email".into()))),
+            ("sync", false, |app| app.apply(Action::ShowSyncPanel)),
+            ("backups", false, |app| app.apply(Action::ShowRestorePanel)),
+            ("the master password", false, |app| app.apply(Action::ShowChangeMaster)),
+            ("the extension", false, |app| app.apply(Action::ShowConnectorPanel)),
+            ("no login", false, |app| app.main_screen.selected = None),
+            ("the lock screen", false, |app| app.lock(None)),
+        ];
+        for (what, copies, open) in cases {
+            let mut app = open_app("in-front", &["Email"]);
+            app.apply(Action::Select("Email".into()));
+            open(&mut app);
+            for pressed in [egui::Key::U, egui::Key::P] {
+                app.main_screen.message = None;
+                frame(&mut app, 0.1, vec![key(pressed, egui::Modifiers::COMMAND)]);
+                let mut release = key(pressed, egui::Modifiers::COMMAND);
+                if let egui::Event::Key { pressed, .. } = &mut release {
+                    *pressed = false;
+                }
+                assert_eq!(app.main_screen.message.is_some(), copies, "{what}");
+                frame(&mut app, 0.1, vec![release]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_screen_reader_gets_no_hidden_secret() {
+        let ctx = egui::Context::default();
+        super::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut vault = vault();
+        let mut entry = Entry::new("Email", "somebody", "hunter2");
+        entry.totp_secret = "JBSWY3DPEHPK3PXP".into();
+        vault.add_entry(entry.clone());
+        let mut editor = super::Editor::new(Some(entry.clone()));
+        let mut finder = Finder::default();
+        let mut told = String::new();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::details_ui(ui, &entry, &mut false, None, &mut Vec::new());
+                super::editor_ui(ui, &mut editor, &mut Vec::new());
+                super::finder_ui(ui, &mut finder, &vault, None, &mut Vec::new());
+            });
+            output.textures_delta.clear();
+            told += &format!("{:?}", output.platform_output.accesskit_update);
+            told += &format!("{:?}", output.platform_output.events);
+        }
+        assert!(told.contains("somebody"), "it does read the screen");
+        assert!(!told.contains("hunter2") && !told.contains("JBSWY3DP"));
+    }
+
+    #[test]
+    fn a_pop_up_that_comes_later_closes_the_finder() {
+        let mut app = open_app("finder-behind", &["Email"]);
+        app.apply(Action::ShowFinder);
+        frame(&mut app, 0.1, vec![]);
+        app.main_screen.replaced = Some(super::Replaced::default());
+        frame(&mut app, 0.1, vec![key(egui::Key::P, egui::Modifiers::COMMAND)]);
+        assert!(app.main_screen.finder.is_none());
+        assert!(app.main_screen.message.is_none() && app.copied.is_none(), "it copied");
     }
 
     // Answers one lookup with each of these, and takes its time.
@@ -6093,6 +6276,12 @@ mod tests {
         assert_eq!(press(vec![ctrl(egui::Key::P)]), "password Wi-Fi");
         assert_eq!(press(vec![ctrl(egui::Key::U)]), "", "it has no username");
         assert_eq!(press(vec![ctrl(egui::Key::T)]), "", "and no code");
+        let typed = egui::Event::Text("ema".into());
+        assert_eq!(
+            press(vec![typed, ctrl(egui::Key::P)]),
+            "password Email",
+            "what was typed counts, also in the same moment"
+        );
         press(vec![egui::Event::Text("nothing like it".into())]);
         assert_eq!(press(vec![ctrl(egui::Key::P)]), "");
     }

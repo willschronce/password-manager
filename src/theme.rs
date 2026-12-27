@@ -463,7 +463,8 @@ impl Pill {
         match self.look {
             Look::Primary => (p.accent, p.accent_hover, none, Color32::WHITE),
             Look::Destructive => (p.danger_fill, rgb(0x912018), none, Color32::WHITE),
-            Look::Done => (p.selected, p.selected, none, p.selected_text),
+            // The edge shows it on a picked row, which has the same fill.
+            Look::Done => (p.selected, p.selected, p.success, p.selected_text),
             Look::Bare if self.selected => (p.selected, p.selected, none, p.selected_text),
             Look::Bare => (none, p.control, none, text),
             Look::Soft => (p.control, p.control_hover, p.border, text),
@@ -679,4 +680,17 @@ pub fn logo(ui: &mut egui::Ui, size: f32) {
         texture
     });
     ui.add(egui::Image::new(&texture).fit_to_exact_size(vec2(size, size)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_button_can_be_seen_on_a_picked_row() {
+        for p in [&LIGHT, &DARK] {
+            let (fill, _, edge, _) = pill("20").done().colors(p);
+            assert!(fill != p.selected || (edge != p.selected && edge.a() > 0));
+        }
+    }
 }

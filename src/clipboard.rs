@@ -70,6 +70,12 @@ impl CopiedSecret {
         self.start_clearing()
     }
 
+    // Something else was copied over it, so there is nothing left to clear. Looking
+    // would clear the same password if that is what was copied.
+    pub fn replaced(mut self) {
+        self.settled = true;
+    }
+
     fn start_clearing(&mut self) -> Clearing {
         let (sender, result) = mpsc::channel();
         if try_clear(&mut self.clipboard, &self.secret) {
