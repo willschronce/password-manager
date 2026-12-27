@@ -924,7 +924,7 @@ fn offer_to_delete_old_backups(
     if let (Some(newest), Some(oldest)) = (neither.first(), neither.last()) {
         println!(
             "\n{} of this location, made {}, can't be opened with the old or the new master\n\
-             password. They are from an earlier password, or from another file that was here.",
+             password. They may be from an earlier password, or from another file that was here.",
             count(neither.len(), "backup"),
             backup::made_between(oldest, newest),
         );

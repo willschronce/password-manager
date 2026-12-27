@@ -3396,7 +3396,7 @@ fn old_copies_ui(ui: &mut egui::Ui, old: &OldCopies, actions: &mut Vec<Action>) 
         ui.add_space(theme::S);
         let backups = count(old.neither.len(), "backup");
         ui.label(format!(
-            "{backups} here, made {}, can't be opened with the old or the new one. They are from \
+            "{backups} here, made {}, can't be opened with the old or the new one. They may be from \
              an earlier master password, or from another file that was here. If someone may know \
              that password, delete them. Keep them if you still need them.",
             backup::made_between(oldest, newest),

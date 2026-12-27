@@ -1,3 +1,4 @@
+use crate::browser::token_matches;
 use crate::{Vault, backup, http, location};
 use std::fs;
 use std::io::Read;
@@ -13,6 +14,7 @@ pub const VERSION_HEADER: &str = "X-Vault-Version";
 pub const BASE_VERSION_HEADER: &str = "X-Vault-Base-Version";
 
 const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
+const SHORT_TOKEN: usize = 16;
 const KEEP_FINGERPRINTS: usize = 100;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -436,7 +438,7 @@ fn check(head: &RequestHead, expected_token: Option<&str>) -> Result<Wanted, Ser
 
     if let Some(expected) = expected_token {
         let sent = head.authorization.as_deref().and_then(|h| h.strip_prefix("Bearer "));
-        if sent != Some(expected) {
+        if !token_matches(expected, sent) {
             return Err(ServerResponse::status(401, "unauthorized"));
         }
     } else if !head.host.as_deref().is_some_and(is_address_or_localhost) {
@@ -512,6 +514,19 @@ pub fn listen(addr: &str, has_token: bool, allow_no_token: bool) -> Result<TcpLi
     }
     // Bind what was checked, so a name can't resolve to something else now.
     TcpListener::bind(&addrs[..]).map_err(|e| e.to_string())
+}
+
+// Only a warning, because refusing to start would break a server that has run
+// like this for a while.
+pub fn short_token_warning(token: &str, listening_on: SocketAddr) -> Option<String> {
+    let short = token.chars().count() < SHORT_TOKEN;
+    (short && !only_this_computer(&[listening_on])).then(|| {
+        format!(
+            "Warning: PM_SERVER_TOKEN is shorter than {SHORT_TOKEN} characters, and other devices \
+             can reach this address and try to guess it. A longer one is safer. This makes one: \
+             pm-cli generate --length 40 --no-symbols"
+        )
+    })
 }
 
 fn only_this_computer(addrs: &[SocketAddr]) -> bool {
@@ -979,6 +994,18 @@ mod tests {
         assert!(listen("0.0.0.0:0", false, false).is_err());
         assert!(listen("127.0.0.1:0", false, false).is_ok());
         assert!(listen("localhost:0", false, false).is_ok());
+    }
+
+    #[test]
+    fn a_short_token_is_warned_about_only_where_others_can_try_it() {
+        let warns = |token: &str, address: &str| {
+            short_token_warning(token, address.parse().unwrap()).is_some()
+        };
+        assert!(warns("s3cret", "0.0.0.0:8080"));
+        assert!(warns("fifteen letters", "192.168.1.5:8080"));
+        assert!(!warns("sixteen letters!", "0.0.0.0:8080"));
+        assert!(!warns("s3cret", "127.0.0.1:8080"));
+        assert!(!warns("s3cret", "[::1]:8080"));
     }
 
     #[test]

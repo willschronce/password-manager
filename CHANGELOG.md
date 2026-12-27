@@ -39,6 +39,8 @@ fixes bump the last.
   the replaced file held no logins. Now it holds all of them.
 - After a new master password, pm also finds the backups that neither the old nor the new
   one opens, such as those from two passwords ago, and offers to delete them.
+- `pm-server` compares the access token in constant time, and warns when a token under 16
+  characters guards an address that other devices can reach. It still starts.
 
 ## [0.11.0] - 2026-12-25
 
