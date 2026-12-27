@@ -41,6 +41,8 @@ fixes bump the last.
   one opens, such as those from two passwords ago, and offers to delete them.
 - `pm-server` compares the access token in constant time, and warns when a token under 16
   characters guards an address that other devices can reach. It still starts.
+- The browser connector stops handing out logins at the same moment the app is due to lock.
+  Before, a hidden window or a computer that just woke up could answer a little longer.
 
 ## [0.11.0] - 2026-12-25
 

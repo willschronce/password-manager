@@ -15,6 +15,7 @@ use serde_json::json;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::session::IdleTimer;
 use crate::vault::Vault;
 use crate::{http, location};
 
@@ -370,11 +371,19 @@ pub struct ConnectorState {
     pub logins: LoginSnapshot,
     // How long nobody may use it before a request finds it locked.
     pub idle_limit: Option<Duration>,
+    // The app's own timer. Its window may be hidden and not get to the lock in
+    // time, and a request must not be answered after that.
+    pub locks_with: Option<IdleTimer>,
 }
 
 impl ConnectorState {
     pub fn new(token: Zeroizing<String>) -> ConnectorState {
-        ConnectorState { token, logins: LoginSnapshot::locked(), idle_limit: None }
+        ConnectorState {
+            token,
+            logins: LoginSnapshot::locked(),
+            idle_limit: None,
+            locks_with: None,
+        }
     }
 }
 
@@ -597,7 +606,8 @@ fn respond_to(
         let mut state = lock_state(state);
         // Right after the computer wakes, a request can come before the owner's
         // own check. Answering it would also restart the idle time.
-        if state.idle_limit.is_some_and(|limit| idle_for(activity, limit)) {
+        let app_locks = state.locks_with.as_ref().is_some_and(|t| t.time_left().is_zero());
+        if app_locks || state.idle_limit.is_some_and(|limit| idle_for(activity, limit)) {
             state.logins.clear();
         }
         handle_request(
@@ -647,6 +657,7 @@ impl ConnectorServer {
         addr: &str,
         token: Zeroizing<String>,
         records: Vec<LoginRecord>,
+        locks_with: IdleTimer,
     ) -> std::io::Result<ConnectorServer> {
         let listener = TcpListener::bind(addr)?;
         // The address actually bound, so a test can ask for port 0.
@@ -654,6 +665,7 @@ impl ConnectorServer {
 
         let mut connector_state = ConnectorState::new(token.clone());
         connector_state.logins = LoginSnapshot::open(records);
+        connector_state.locks_with = Some(locks_with);
         let state = Arc::new(Mutex::new(connector_state));
         let server = http::Server::new(LIMITS);
         let activity = Arc::new(AtomicU64::new(now_millis()));
@@ -1224,10 +1236,41 @@ mod tests {
         }
     }
 
+    fn timer() -> IdleTimer {
+        IdleTimer::new(crate::DEFAULT_IDLE_TIMEOUT)
+    }
+
+    #[test]
+    fn the_connector_locks_when_the_app_is_due_to_even_if_the_app_is_late() {
+        let vault = Vault::create("master", KdfParams::fast_for_tests()).unwrap();
+        let mut session = crate::Session::new(vault, Duration::from_millis(1500));
+        let server = ConnectorServer::start(
+            "127.0.0.1:0",
+            secret_token(),
+            one_login(),
+            session.idle_timer(),
+        )
+        .unwrap();
+        let url = format!("{}/logins?origin=https://github.com", server.url());
+        let offered = || get(&url, Some("secret-token")).1.contains("GitHub");
+
+        thread::sleep(Duration::from_millis(900));
+        session.touch();
+        thread::sleep(Duration::from_millis(900));
+        assert!(offered(), "using the app gives both more time");
+        // That request doesn't, and nothing here checks the session.
+        thread::sleep(Duration::from_millis(900));
+        assert!(!offered());
+        assert!(!lock_state(&server.state).logins.unlocked);
+        // Neither do logins the app hands over late.
+        server.update_logins(one_login());
+        assert!(!offered());
+    }
+
     #[test]
     fn in_app_server_serves_status_and_matching_logins() {
         let mut server =
-            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login(), timer()).unwrap();
         let base = server.url().to_string();
 
         // /status needs no token and answers the challenge.
@@ -1258,7 +1301,7 @@ mod tests {
     #[test]
     fn in_app_server_update_logins_is_reflected() {
         let mut server =
-            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login(), timer()).unwrap();
         let base = server.url().to_string();
 
         server.update_logins(Vec::new());
@@ -1273,7 +1316,7 @@ mod tests {
     #[test]
     fn in_app_server_takes_a_new_token() {
         let mut server =
-            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login(), timer()).unwrap();
         let url = format!("{}/logins?origin=https://github.com", server.url());
 
         server.set_token(Zeroizing::new("new-token".to_string()));
@@ -1324,7 +1367,7 @@ mod tests {
         use std::io::Write;
 
         let mut server =
-            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login(), timer()).unwrap();
         let address = server.url().strip_prefix("http://").unwrap().to_string();
         let mut client = std::net::TcpStream::connect(&address).unwrap();
         client.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
@@ -1399,7 +1442,7 @@ mod tests {
     #[test]
     fn in_app_server_stops_listening_after_stop() {
         let mut server =
-            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login()).unwrap();
+            ConnectorServer::start("127.0.0.1:0", secret_token(), one_login(), timer()).unwrap();
         let base = server.url().to_string();
         assert_eq!(get(&format!("{base}/status"), None).0, 200);
 

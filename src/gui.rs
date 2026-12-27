@@ -2135,7 +2135,11 @@ impl App {
         ) {
             self.forget_typed_text();
         }
-        let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let timer = session.idle_timer();
+        let Some(vault) = session.peek() else {
             return;
         };
         let screen = &mut self.main_screen;
@@ -2250,6 +2254,7 @@ impl App {
                         browser::DEFAULT_ADDR,
                         cfg.token(vault),
                         records,
+                        timer,
                     ) {
                         Ok(server) => {
                             self.connector = Some(server);
@@ -4478,11 +4483,13 @@ mod tests {
 
     fn connect(app: &mut super::App) {
         let path = app.path();
-        let vault = app.session.as_mut().unwrap().peek().unwrap();
+        let session = app.session.as_mut().unwrap();
+        let timer = session.idle_timer();
+        let vault = session.peek().unwrap();
         let token = browser::BrowserConfig::load_or_create(&path).unwrap().token(vault);
         let records = super::App::connector_records(vault);
         // Not the usual port, which the real app may be using.
-        let server = browser::ConnectorServer::start("127.0.0.1:0", token, records).unwrap();
+        let server = browser::ConnectorServer::start("127.0.0.1:0", token, records, timer).unwrap();
         app.connector = Some(server);
     }
 

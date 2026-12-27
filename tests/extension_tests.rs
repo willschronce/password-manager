@@ -1,6 +1,7 @@
 use std::process::Command;
 
 use password_manager::browser::{ConnectorServer, LoginRecord};
+use password_manager::{DEFAULT_IDLE_TIMEOUT, IdleTimer};
 
 // The extension's own scripts, run by node, talking to the real connector.
 #[test]
@@ -17,8 +18,10 @@ fn the_extension_and_the_connector_understand_each_other() {
         username: "zoë@bank.example".into(),
         password: "pä\"ss\\wörd €1".into(),
     };
+    let timer = IdleTimer::new(DEFAULT_IDLE_TIMEOUT);
     let connector =
-        ConnectorServer::start("127.0.0.1:0", token.to_string().into(), vec![login]).unwrap();
+        ConnectorServer::start("127.0.0.1:0", token.to_string().into(), vec![login], timer)
+            .unwrap();
 
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/extension");
     for script in ["real_connector.mjs", "extension.test.mjs"] {
