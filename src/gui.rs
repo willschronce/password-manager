@@ -842,6 +842,8 @@ impl App {
     fn enter_compact(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
         self.compact = true;
+        // The box in the full app may have had the keyboard, and this is another one.
+        self.lock_screen.focus_password = true;
         let size = egui::Vec2::from(FLYOUT_SIZE);
         // The startup minimum is for the full app; the flyout is smaller, so
         // lower it first or the resize below is clamped.
