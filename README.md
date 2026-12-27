@@ -179,7 +179,7 @@ Before a change, pm saves a copy of the file as it was. It keeps the newest 10
 copies, plus the first and last one of each day for 30 days. If pm can't
 write a backup during an ordinary edit, it still saves the edit and warns you. A new master password, a restore or a download from your
 sync server stops instead. To go back to one,
-click **Restore from backup** or run `pm-cli restore`. Your current file is backed
+click **More**, then **Restore from backup**, or run `pm-cli restore`. Your current file is backed
 up first, so you can undo a restore.
 
 Good to know:
@@ -200,7 +200,8 @@ Good to know:
 
 ## Import
 
-Export your logins as a CSV file, then click **Import** in the app or run
+Export your logins as a CSV file, then click **More** and **Import logins** in
+the app, or run
 `pm-cli import FILE`.
 
 | From | Where to export | What comes along |
@@ -299,8 +300,8 @@ Limits:
 The extension fills logins in Chrome, Edge and Firefox (128 or newer) when you
 click. It's built into the app and isn't in any extension store.
 
-1. In the app, click **Browser extension**, then **Save for Chrome or Edge** or
-   **Save for Firefox**. pm shows the folder, and **Copy folder path** copies it.
+1. In the app, click **More**, **Browser extension**, then **Save for Chrome or Edge**
+   or **Save for Firefox**. pm shows the folder, and **Copy folder path** copies it.
 2. Load it:
    - **Chrome or Edge:** open `chrome://extensions` or `edge://extensions`, turn on
      **Developer mode**, click **Load unpacked** and pick the folder.

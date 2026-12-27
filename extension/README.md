@@ -8,8 +8,8 @@ only, so your password file stays there.
 
 The extension is built into the desktop app. This folder is its source.
 
-1. In pm, click **Browser extension**, then **Save for Chrome or Edge** or **Save for
-   Firefox**. pm shows where it saved the files, in `%APPDATA%\pm` on Windows.
+1. In pm, click **More**, **Browser extension**, then **Save for Chrome or Edge** or
+   **Save for Firefox**. pm shows where it saved the files, in `%APPDATA%\pm` on Windows.
 2. Load the folder:
    - **Chrome or Edge:** open `chrome://extensions` or `edge://extensions`, turn on
      **Developer mode**, click **Load unpacked** and pick `pm-extension-chrome`. You can

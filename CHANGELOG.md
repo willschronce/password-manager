@@ -22,6 +22,17 @@ fixes bump the last.
 - The password generator fits on one line when the window is wide enough.
 - **Save** and **Cancel** are at the top of the login editor.
 - Empty screens say what to do next.
+- **Import logins**, **Browser extension**, **Restore from backup** and **Change master
+  password** are together under **More**. The arrow keys and Enter work there too. The
+  bottom line of the window says when the browser extension is on.
+- The two-factor secret is hidden in the login editor until you press **Show**, like the
+  password.
+- In the tray window the copy buttons line up at the right edge, and usernames get the
+  space that's left. A login without a username has no **User** button.
+- Questions from a sync start with what happened, with the choices right under them.
+- Only one button on a page is green.
+- A very long name in **Health check** no longer pushes its warnings out of the window.
+- Point at a login whose name or username is cut off to read all of it.
 
 ### Added
 

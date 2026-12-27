@@ -36,6 +36,7 @@ pub struct Palette {
     pub muted: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
+    pub focus: Color32,
     pub selected: Color32,
     pub selected_text: Color32,
     pub success: Color32,
@@ -54,13 +55,14 @@ const LIGHT: Palette = Palette {
     sidebar: rgb(0xf2f4f3),
     field: rgb(0xffffff),
     border: rgb(0xdde2e0),
-    field_border: rgb(0x8a948f),
+    field_border: rgb(0x7f8a85),
     control: rgb(0xecefee),
     control_hover: rgb(0xe0e5e3),
     text: rgb(0x1a1f1d),
     muted: rgb(0x56605c),
     accent: rgb(0x15803d),
     accent_hover: rgb(0x116932),
+    focus: rgb(0x15803d),
     selected: rgb(0xd9eee0),
     selected_text: rgb(0x0f4d25),
     success: rgb(0x15743a),
@@ -81,7 +83,8 @@ const DARK: Palette = Palette {
     text: rgb(0xe6e9e8),
     muted: rgb(0xa1a9a6),
     accent: rgb(0x15803d),
-    accent_hover: rgb(0x1a9248),
+    accent_hover: rgb(0x116932),
+    focus: rgb(0x5fd08a),
     selected: rgb(0x22402e),
     selected_text: rgb(0xbdf0ce),
     success: rgb(0x5fd08a),
@@ -192,7 +195,7 @@ fn apply(style: &mut egui::Style, p: &Palette) {
         (&mut widgets.inactive, p.control, Stroke::NONE),
         (&mut widgets.hovered, p.control_hover, Stroke::new(1.0, p.field_border)),
         // Also what a widget with the keyboard focus looks like.
-        (&mut widgets.active, p.control_hover, Stroke::new(2.0, p.accent)),
+        (&mut widgets.active, p.control_hover, Stroke::new(2.0, p.focus)),
         (&mut widgets.open, p.control_hover, Stroke::new(1.0, p.field_border)),
     ] {
         state.bg_fill = fill;
@@ -275,6 +278,12 @@ pub fn destructive(ui: &mut egui::Ui, label: &str) -> egui::Response {
     filled(ui, true, label, p.danger_fill, rgb(0x912018), vec2(0.0, 30.0))
 }
 
+// The same, where it is offered next to what the window is really about.
+pub fn destructive_choice(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let text = strong(label).color(palette(ui).danger);
+    ui.add(egui::Button::new(text))
+}
+
 // Opens the way to something that can't be taken back.
 pub fn danger_button(ui: &egui::Ui, label: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(label.to_string()).color(palette(ui).danger))
@@ -316,6 +325,30 @@ pub fn banner(ui: &mut egui::Ui, tone: Tone, text: impl Into<String>) {
             ui.set_width(ui.available_width());
             let text_color = if matches!(tone, Tone::Info) { p.text } else { color };
             ui.add(egui::Label::new(egui::RichText::new(text).color(text_color)).wrap());
+        });
+}
+
+// A longer message that ends in a choice. The first sentence says what happened
+// and gets the color, so the rest reads as ordinary text.
+pub fn notice(ui: &mut egui::Ui, tone: Tone, text: &str, choices: impl FnOnce(&mut egui::Ui)) {
+    let p = palette(ui);
+    let color = tone_color(p, tone);
+    let (first, rest) = match text.split_once(". ") {
+        Some((first, rest)) => (format!("{first}."), rest),
+        None => (text.to_string(), ""),
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.07))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(RADIUS))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(strong(first).color(color)).wrap());
+            if !rest.is_empty() {
+                ui.add(egui::Label::new(rest).wrap());
+            }
+            choices(ui);
         });
 }
 

@@ -473,8 +473,8 @@ fn percent_decode(s: &str) -> String {
 // tell https from http. They only know how to show a list of logins, so the
 // answer is a list with one line that says what to do.
 fn outdated_extension(allow_origin: Option<String>) -> ConnectorResponse {
-    let message = "Update the extension: in pm, click Browser extension, save the files again, \
-                   then reload the extension in your browser.";
+    let message = "Update the extension: in pm, click More, Browser extension, save the files \
+                   again, then reload the extension in your browser.";
     json_response(
         200,
         json!({
