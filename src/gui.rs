@@ -571,15 +571,42 @@ enum Action {
 
 #[cfg(any(windows, test))]
 const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
-#[cfg(windows)]
-const TASKBAR: f32 = 48.0; // room for a typical Windows taskbar
 
+// The part of the main screen that the taskbar leaves free, in pixels.
 #[cfg(windows)]
-fn flyout_position(monitor: egui::Vec2, window: egui::Vec2) -> egui::Pos2 {
-    const EDGE: f32 = 12.0; // gap from the screen edge
-    let x = (monitor.x - window.x - EDGE).max(EDGE);
-    let y = (monitor.y - window.y - TASKBAR - EDGE).max(EDGE);
-    egui::pos2(x, y)
+fn work_area() -> Option<egui::Rect> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, value: *mut i32, flags: u32) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x30;
+    let mut sides = [0; 4];
+    let answered = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, sides.as_mut_ptr(), 0) };
+    let [left, top, right, bottom] = sides.map(|side| side as f32);
+    (answered != 0)
+        .then(|| egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)))
+}
+
+// Where the tray window goes: beside the clock, above the taskbar. `window`
+// includes the title bar and the edges Windows adds.
+#[cfg(any(windows, test))]
+fn flyout_position(work: egui::Rect, window: egui::Vec2) -> egui::Pos2 {
+    // Those edges are invisible and about 7 wide, so this looks like 12.
+    const EDGE: f32 = 5.0;
+    (work.max - window - egui::Vec2::splat(EDGE)).max(work.min)
+}
+
+// The size and the place of the full app: in the middle, and shorter if the
+// screen has no room for all of it. `frame` is the title bar and the edges.
+#[cfg(any(windows, test))]
+fn full_placement(
+    work: egui::Rect,
+    frame: egui::Vec2,
+    wanted: egui::Vec2,
+) -> (egui::Vec2, egui::Pos2) {
+    let room = (work.size() - frame).max(FULL_MIN_SIZE.into());
+    let size = wanted.min(room);
+    (size, (work.center() - (size + frame) / 2.0).max(work.min))
 }
 
 impl App {
@@ -823,10 +850,21 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
         ));
-        if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(flyout_position(monitor, size)));
+        if let Some((work, frame)) = Self::room_on_screen(ctx) {
+            let position = flyout_position(work, size + frame);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
         }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    // The free part of the screen, and what the window's own frame adds to it.
+    #[cfg(windows)]
+    fn room_on_screen(ctx: &egui::Context) -> Option<(egui::Rect, egui::Vec2)> {
+        let work = work_area()? / ctx.pixels_per_point();
+        let rects = ctx.input(|i| i.viewport().outer_rect.zip(i.viewport().inner_rect));
+        let frame =
+            rects.map_or(egui::vec2(16.0, 39.0), |(outer, inner)| outer.size() - inner.size());
+        Some((work, frame))
     }
 
     #[cfg(windows)]
@@ -834,19 +872,15 @@ impl App {
         use egui::ViewportCommand;
         self.compact = false;
         self.lock_screen.focus_password = true;
-        let monitor = ctx.input(|i| i.viewport().monitor_size);
-        let mut size = egui::Vec2::from(points(self.settings.window));
-        // It may have been a larger screen last time.
-        if let Some(monitor) = monitor {
-            size = size.min(monitor - egui::vec2(0.0, 2.0 * TASKBAR)).max(FULL_MIN_SIZE.into());
-        }
+        let wanted = egui::Vec2::from(points(self.settings.window));
+        let placement =
+            Self::room_on_screen(ctx).map(|(work, frame)| full_placement(work, frame, wanted));
+        let size = placement.map_or(wanted, |(size, _)| size);
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(FULL_MIN_SIZE.into()));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-        if let Some(monitor) = monitor {
-            let x = ((monitor.x - size.x) / 2.0).max(0.0);
-            let y = ((monitor.y - size.y) / 2.0).max(0.0);
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+        if let Some((_, position)) = placement {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
         }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
@@ -4829,28 +4863,43 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn flyout_sits_in_the_bottom_right() {
-        use super::{egui, flyout_position};
-        let monitor = egui::vec2(1920.0, 1080.0);
-        let window = egui::vec2(360.0, 470.0);
-        let pos = flyout_position(monitor, window);
-        // Anchored toward the bottom-right, inside the screen, clear of the edge.
-        assert!(pos.x > monitor.x / 2.0, "should hug the right: {pos:?}");
-        assert!(pos.y > monitor.y / 2.0, "should hug the bottom: {pos:?}");
-        assert!(pos.x + window.x <= monitor.x, "should stay on screen: {pos:?}");
-        assert!(pos.y + window.y <= monitor.y, "should stay on screen: {pos:?}");
+    fn work_area(width: f32, height: f32) -> super::egui::Rect {
+        super::egui::Rect::from_min_size(super::egui::Pos2::ZERO, super::egui::vec2(width, height))
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn flyout_sits_in_the_bottom_right_above_the_taskbar() {
+        use super::{egui, flyout_position};
+        let work = work_area(1920.0, 1032.0);
+        let window = egui::vec2(376.0, 509.0);
+        let placed = egui::Rect::from_min_size(flyout_position(work, window), window);
+        assert!(work.contains_rect(placed), "should not cover the taskbar: {placed:?}");
+        assert!(work.max.x - placed.max.x < 12.0, "should hug the right: {placed:?}");
+        assert!(work.max.y - placed.max.y < 12.0, "should hug the bottom: {placed:?}");
+    }
+
     #[test]
     fn flyout_stays_on_a_tiny_screen() {
         use super::{egui, flyout_position};
-        // On a screen smaller than the window, it clamps to the margin, never
-        // off into negative coordinates.
-        let pos = flyout_position(egui::vec2(200.0, 200.0), egui::vec2(360.0, 470.0));
-        assert!(pos.x >= 0.0 && pos.y >= 0.0, "never off-screen: {pos:?}");
+        let pos = flyout_position(work_area(200.0, 200.0), egui::vec2(376.0, 509.0));
+        assert_eq!(pos, egui::Pos2::ZERO);
+    }
+
+    #[test]
+    fn the_full_app_is_never_behind_the_taskbar() {
+        use super::{egui, full_placement};
+        const FULL_SIZE: [f32; 2] = [900.0, 600.0];
+        let frame = egui::vec2(16.0, 39.0);
+        // A 1920x1080 screen at 100, 150 and 175 percent.
+        for (width, height, fits) in
+            [(1920.0, 1032.0, true), (1280.0, 672.0, true), (1097.0, 569.0, false)]
+        {
+            let work = work_area(width, height);
+            let (size, position) = full_placement(work, frame, FULL_SIZE.into());
+            let placed = egui::Rect::from_min_size(position, size + frame);
+            assert!(work.contains_rect(placed), "{placed:?} in {work:?}");
+            assert_eq!(size == egui::Vec2::from(FULL_SIZE), fits);
+        }
     }
 
     fn temp_app(name: &str) -> super::App {
