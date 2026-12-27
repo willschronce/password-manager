@@ -35,6 +35,8 @@ fixes bump the last.
 ### Fixed
 
 - The memory used to work out the key from your master password is wiped afterwards.
+- If something else replaced the password file while `pm-cli connect` ran, the backup of
+  the replaced file held no logins. Now it holds all of them.
 
 ## [0.11.0] - 2026-12-25
 

@@ -1005,6 +1005,26 @@ fn the_connector_follows_the_file_and_locks_when_its_key_changes() {
 }
 
 #[test]
+fn a_file_replaced_under_the_connector_is_backed_up_with_its_logins() {
+    let dir = temp_folder("connect-replaced");
+    let vault = dir.join("test.vault");
+    let master = format!("{MASTER}\n");
+    assert!(pm(&vault, &["init"], &master).status.success());
+    assert!(pm(&vault, &["add", "First", "-g"], &master).status.success());
+    let older = std::fs::read(&vault).unwrap();
+    assert!(pm(&vault, &["add", "Second", "-g"], &master).status.success());
+
+    let mut connector = Connector::start(&vault, &[]);
+    std::fs::write(&vault, &older).unwrap();
+    wait_for(&mut connector.child, "1 login ready now");
+
+    let newest = backup_files(&dir).pop().unwrap();
+    let listed = text(&pm(&newest, &["list"], &master).stdout);
+    assert!(listed.contains("First") && listed.contains("Second"), "{listed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_connector_still_locks_when_nothing_reads_its_output() {
     let dir = temp_folder("connect-quiet");
     let vault = dir.join("test.vault");

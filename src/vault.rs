@@ -106,6 +106,8 @@ pub struct Vault {
     // The header of the file this was read from or last saved as. Every save
     // draws a new nonce, so no two files share one. None if there is no file.
     on_disk: Option<Vec<u8>>,
+    // What the file held, still encrypted, once take_entries has emptied this.
+    taken: Option<Vec<u8>>,
 }
 
 impl Vault {
@@ -153,6 +155,7 @@ impl Vault {
             handle,
             entries: Vec::new(),
             on_disk: None,
+            taken: None,
         })
     }
 
@@ -242,10 +245,14 @@ impl Vault {
             handle: header.handle,
             entries,
             on_disk: Some(raw_header(file)?),
+            taken: None,
         })
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        if self.taken.is_some() {
+            return Err(VaultError::Internal("this copy was emptied, so it can't be saved"));
+        }
         let mut data_nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut data_nonce);
 
@@ -357,7 +364,10 @@ impl Vault {
 
         if let Some(known) = &self.on_disk {
             // Without a backup folder this fails, and the next save says so.
-            let bytes = self.to_bytes()?;
+            let bytes = match &self.taken {
+                Some(bytes) => bytes.clone(),
+                None => self.to_bytes()?,
+            };
             let _ = backup::keep_replaced(path, backups, known, &bytes, SystemTime::now());
         }
 
@@ -373,6 +383,7 @@ impl Vault {
             self.handle = header.handle;
         }
         self.entries = entries;
+        self.taken = None;
         self.on_disk = Some(on_disk);
         Ok(true)
     }
@@ -415,6 +426,14 @@ impl Vault {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    // Leaves this without logins but able to follow the file. It keeps them
+    // encrypted, because a reload backs up what the file held before.
+    pub fn take_entries(&mut self) -> Result<Vec<Entry>, VaultError> {
+        let bytes = self.to_bytes()?;
+        self.taken = Some(bytes);
+        Ok(std::mem::take(&mut self.entries))
     }
 
     pub fn find(&self, name: &str) -> Option<&Entry> {
@@ -960,6 +979,29 @@ mod tests {
         let found = backup::opened_by(&open, &path, &backups);
         assert_eq!(found.len(), 2);
         assert_ne!(found[0].vault_id, found[1].vault_id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_emptied_copy_backs_up_the_logins_and_is_never_saved() {
+        let root = temp_folder("emptied");
+        let (mut vault, path, backups) = saved_vault(&root);
+        let first = fs::read(&path).unwrap();
+        vault.update_in(&path, &backups, add("Bank")).unwrap();
+        let newest = vault.clone();
+        assert_eq!(vault.take_entries().unwrap().len(), 2);
+        assert!(vault.entries().is_empty());
+        assert!(vault.to_bytes().is_err());
+        assert!(vault.update_in(&path, &backups, add("Shop")).is_err());
+        assert_eq!(newest.count_entries_in(&fs::read(&path).unwrap()), Some(2));
+
+        // A synced folder puts an old file back.
+        fs::write(&path, &first).unwrap();
+        assert!(vault.reload_in(&path, &backups).unwrap());
+        assert_eq!(vault.entries().len(), 1);
+        assert!(vault.to_bytes().is_ok());
+        let kept = &backup::list(&path, &backups)[0];
+        assert_eq!(newest.count_entries_in(&fs::read(&kept.path).unwrap()), Some(2));
         let _ = fs::remove_dir_all(&root);
     }
 

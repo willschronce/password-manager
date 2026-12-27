@@ -1124,7 +1124,7 @@ fn run_connect(
     .map_err(|e| format!("couldn't read or create the connector token: {e}"))?;
 
     let token = config.token(&vault);
-    let records = take_logins(&mut vault);
+    let records = take_logins(&mut vault)?;
     let ready = count(records.len(), "login");
     let mut state = browser::ConnectorState::new(token.clone());
     state.logins = browser::LoginSnapshot::open(records);
@@ -1182,7 +1182,9 @@ fn keep_current(
 
         match vault.reload_if_changed(path) {
             Ok(true) => {
-                let records = take_logins(&mut vault);
+                let Ok(records) = take_logins(&mut vault) else {
+                    return "because the password file couldn't be read again.";
+                };
                 say(format_args!(
                     "The password file was changed. {} ready now.",
                     count(records.len(), "login")
@@ -1220,21 +1222,15 @@ fn say(text: std::fmt::Arguments) {
 
 // Leaves the vault empty in memory. Its key stays, to read the file again when
 // it changes, but the notes and two-factor keys aren't needed here.
-fn take_logins(vault: &mut Vault) -> Vec<browser::LoginRecord> {
-    let records = vault
-        .entries()
-        .iter()
-        .map(|e| browser::LoginRecord {
-            name: e.name.clone(),
-            url: e.url.clone(),
-            username: e.username.clone(),
-            password: e.password.clone(),
-        })
-        .collect();
-    while let Some(name) = vault.entries().last().map(|e| e.name.clone()) {
-        vault.remove_entry(&name);
-    }
-    records
+fn take_logins(vault: &mut Vault) -> Result<Vec<browser::LoginRecord>, VaultError> {
+    let entries = vault.take_entries()?;
+    let record = |e: &Entry| browser::LoginRecord {
+        name: e.name.clone(),
+        url: e.url.clone(),
+        username: e.username.clone(),
+        password: e.password.clone(),
+    };
+    Ok(entries.iter().map(record).collect())
 }
 
 // Helpers shared by the commands
