@@ -13,6 +13,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
+use password_manager::backup::Backup;
 use password_manager::browser::BrowserConfig;
 use password_manager::clipboard::{CLIPBOARD_CLEAR_AFTER, CopiedSecret};
 use password_manager::printable::printable;
@@ -885,10 +886,10 @@ fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
                 .into(),
         );
     }
-    vault.lock();
     println!("Master password changed. The file was read back and opens with it.");
 
-    offer_to_delete_old_backups(path, input, &old)?;
+    offer_to_delete_old_backups(path, input, &old, &vault)?;
+    vault.lock();
     println!(
         "\nAny other copy of the file, such as a .conflict file, opens with the old password."
     );
@@ -901,27 +902,36 @@ fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
     Ok(())
 }
 
-fn offer_to_delete_old_backups(path: &Path, input: &mut Input, old: &Vault) -> AppResult<()> {
+fn offer_to_delete_old_backups(
+    path: &Path,
+    input: &mut Input,
+    old: &Vault,
+    new: &Vault,
+) -> AppResult<()> {
     let found = backup::opened_by(old, path, &backup::default_dir());
     let (elsewhere, here): (Vec<_>, Vec<_>) = found.into_iter().partition(|b| b.elsewhere);
 
     if let (Some(newest), Some(oldest)) = (here.first(), here.last()) {
-        let made = match here.len() {
-            1 => backup::label(newest.made),
-            _ => format!("from {} to {}", backup::label(oldest.made), backup::label(newest.made)),
-        };
         println!(
-            "\nThe old master password still opens {} of this file, made {made}.",
+            "\nThe old master password still opens {} of this file, made {}.",
             count(here.len(), "backup"),
+            backup::made_between(oldest, newest),
         );
         println!("Without them you can't go back to how the file was before now.");
-        if input.confirm("Delete them? [y/N] ")? {
-            backup::delete(&here)
-                .map_err(|e| format!("the password was changed, but not every backup went: {e}"))?;
-            println!("Deleted {}.", count(here.len(), "backup"));
-        } else {
-            println!("Kept them.");
-        }
+        delete_if_wanted(input, &here)?;
+    }
+    let neither = backup::opened_by_neither(old, new, path, &backup::default_dir());
+    if let (Some(newest), Some(oldest)) = (neither.first(), neither.last()) {
+        println!(
+            "\n{} of this location, made {}, can't be opened with the old or the new master\n\
+             password. They are from an earlier password, or from another file that was here.",
+            count(neither.len(), "backup"),
+            backup::made_between(oldest, newest),
+        );
+        println!(
+            "If someone may know that password, delete them. Keep them if you still need them."
+        );
+        delete_if_wanted(input, &neither)?;
     }
     // They may be the only backups of a copied file that is still in use.
     if !elsewhere.is_empty() {
@@ -934,6 +944,17 @@ fn offer_to_delete_old_backups(path: &Path, input: &mut Input, old: &Vault) -> A
         for folder in folders {
             println!("  {}", shown(folder));
         }
+    }
+    Ok(())
+}
+
+fn delete_if_wanted(input: &mut Input, backups: &[Backup]) -> AppResult<()> {
+    if input.confirm("Delete them? [y/N] ")? {
+        backup::delete(backups)
+            .map_err(|e| format!("the password was changed, but not every backup went: {e}"))?;
+        println!("Deleted {}.", count(backups.len(), "backup"));
+    } else {
+        println!("Kept them.");
     }
     Ok(())
 }

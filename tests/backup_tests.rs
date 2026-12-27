@@ -294,6 +294,12 @@ fn a_password_change_finds_exactly_the_backups_the_old_password_opens() {
     let labels = backup::labels(&elsewhere, None);
     assert!(labels[0].contains("from another location"), "got: {labels:?}");
 
+    // The other location's backups aren't counted, whoever can open them.
+    save_like_the_app(&new_vault(), &copy, &dir, noon());
+    let neither = backup::opened_by_neither(&old, &vault, &path, &dir);
+    assert_eq!(neither.len(), 2);
+    assert!(neither.iter().all(|b| b.vault_id == stranger.id()));
+
     backup::delete(&here).unwrap();
     backup::delete(&here).unwrap();
     assert!(elsewhere[0].path.exists());

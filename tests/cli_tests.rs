@@ -753,12 +753,22 @@ fn a_new_master_password_offers_to_delete_the_backups_the_old_one_opens() {
     let listed = pm(&vault, &["list"], &format!("{NEWER}\n"));
     assert!(text(&listed.stdout).contains("Email"));
 
-    // The ones the first password opens don't open with the second one, so they
-    // aren't offered again.
-    let out = pm(&vault, &["passwd"], &format!("{NEWER}\n{MASTER}\ny\n"));
-    assert!(text(&out.stdout).contains("Deleted 1 backup."), "{}", text(&out.stdout));
+    // The two kept ones open with neither password now, so they are a question
+    // of their own.
+    const THIRD: &str = "a third master password";
+    let out = pm(&vault, &["passwd"], &format!("{NEWER}\n{THIRD}\ny\n"));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("Deleted 1 backup."), "{stdout}");
+    assert!(stdout.contains("2 backups of this location"), "{stdout}");
+    assert!(stdout.contains("the old or the new master"), "{stdout}");
+    assert!(stdout.contains("Kept them."), "{stdout}");
+    assert_eq!(backup_files(&dir).len(), 3);
+
+    let out = pm(&vault, &["passwd"], &format!("{THIRD}\n{MASTER}\ny\ny\n"));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("Deleted 2 backups."), "{stdout}");
     let left = backup_files(&dir);
-    assert_eq!(left.len(), 3);
+    assert_eq!(left.len(), 1);
     assert_eq!(left.iter().filter(|f| of_the_copy(f)).count(), 1);
     assert!(pm(&vault, &["list"], &master).status.success());
     let _ = std::fs::remove_dir_all(&dir);

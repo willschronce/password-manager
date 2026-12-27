@@ -338,6 +338,8 @@ enum ChangeStep {
 #[derive(Default)]
 struct OldCopies {
     backups: Vec<Backup>,
+    // Backups of this location that neither password opens.
+    neither: Vec<Backup>,
     elsewhere: usize,
     // Whether the saved file opened again.
     checked: bool,
@@ -471,6 +473,7 @@ enum Action {
     HideChangeMaster,
     ChangeMaster,
     DeleteOldBackups,
+    DeleteOtherBackups,
     ShowRestorePanel,
     HideRestorePanel,
     Restore(PathBuf),
@@ -1989,8 +1992,13 @@ impl App {
             false => Vec::new(),
         };
         let (elsewhere, backups): (Vec<_>, Vec<_>) = found.into_iter().partition(|b| b.elsewhere);
+        let neither = match checked {
+            true => backup::opened_by_neither(&old, vault, &path, &self.backup_dir),
+            false => Vec::new(),
+        };
         form.step = ChangeStep::Changed(OldCopies {
             backups,
+            neither,
             elsewhere: elsewhere.len(),
             checked,
             synced: SyncState::sidecar_path(&path).exists(),
@@ -2143,14 +2151,18 @@ impl App {
             Action::GoBack => screen.replaced = None,
             Action::ShowChangeMaster => screen.change_master = Some(ChangeMaster::default()),
             Action::HideChangeMaster => screen.change_master = None,
-            Action::DeleteOldBackups => {
+            Action::DeleteOldBackups | Action::DeleteOtherBackups => {
                 if let Some(ChangeMaster { step: ChangeStep::Changed(old), .. }) =
                     &mut screen.change_master
                 {
-                    let deleted = backup::delete(&old.backups);
+                    let chosen = match action {
+                        Action::DeleteOldBackups => &mut old.backups,
+                        _ => &mut old.neither,
+                    };
+                    let deleted = backup::delete(chosen);
                     old.result = Some(match deleted {
                         Ok(()) => {
-                            let gone = std::mem::take(&mut old.backups);
+                            let gone = std::mem::take(chosen);
                             (format!("Deleted {}.", count(gone.len(), "backup")), false)
                         }
                         Err(e) => (format!("Couldn't delete every backup: {e}"), true),
@@ -3368,10 +3380,7 @@ fn old_copies_ui(ui: &mut egui::Ui, old: &OldCopies, actions: &mut Vec<Action>) 
     }
     if let (Some(newest), Some(oldest)) = (old.backups.first(), old.backups.last()) {
         ui.add_space(theme::S);
-        let made = match old.backups.len() {
-            1 => backup::label(newest.made),
-            _ => format!("from {} to {}", backup::label(oldest.made), backup::label(newest.made)),
-        };
+        let made = backup::made_between(oldest, newest);
         ui.label(format!(
             "The old one still opens {} of this file, made {made}. If someone may know the old \
              one, delete what it opens. Without that you can't go back to how the file was before \
@@ -3381,6 +3390,20 @@ fn old_copies_ui(ui: &mut egui::Ui, old: &OldCopies, actions: &mut Vec<Action>) 
         let label = format!("Delete {}", count(old.backups.len(), "backup"));
         if theme::destructive(ui, &label).clicked() {
             actions.push(Action::DeleteOldBackups);
+        }
+    }
+    if let (Some(newest), Some(oldest)) = (old.neither.first(), old.neither.last()) {
+        ui.add_space(theme::S);
+        let backups = count(old.neither.len(), "backup");
+        ui.label(format!(
+            "{backups} here, made {}, can't be opened with the old or the new one. They are from \
+             an earlier master password, or from another file that was here. If someone may know \
+             that password, delete them. Keep them if you still need them.",
+            backup::made_between(oldest, newest),
+        ));
+        // The same words as the button above would read as the same backups.
+        if theme::destructive(ui, &format!("Delete {backups} neither one opens")).clicked() {
+            actions.push(Action::DeleteOtherBackups);
         }
     }
     if let Some((message, is_error)) = &old.result {
@@ -4830,6 +4853,29 @@ mod tests {
         app.apply(Action::SaveEditor);
         let saved = Vault::open_file(&app.path(), NEW_MASTER).unwrap();
         assert_eq!(password_in(&saved, "Email"), "after");
+    }
+
+    #[test]
+    fn a_new_master_password_offers_the_backups_that_neither_one_opens() {
+        let mut app = open_app("master-twice", &["Email"]);
+        ask_for_new_master(&mut app, MASTER, NEW_MASTER, NEW_MASTER);
+        wait_for_change(&mut app);
+        assert!(!screen_text(&mut app).contains("neither one opens"));
+        app.apply(Action::HideChangeMaster);
+
+        let third = "a third master password";
+        ask_for_new_master(&mut app, NEW_MASTER, third, third);
+        wait_for_change(&mut app);
+        let text = screen_text(&mut app);
+        assert!(text.contains("The old one still opens 1 backup of"), "got: {text}");
+        assert!(text.contains("Delete 1 backup neither one opens"), "got: {text}");
+
+        app.apply(Action::DeleteOtherBackups);
+        let text = screen_text(&mut app);
+        assert!(text.contains("Deleted 1 backup."), "got: {text}");
+        assert!(!text.contains("neither one opens"), "got: {text}");
+        let left = password_manager::backup::list(&app.path(), &app.backup_dir);
+        assert_eq!(left.len(), 1, "the one from the old password is a separate choice");
     }
 
     #[test]

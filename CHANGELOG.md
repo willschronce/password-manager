@@ -37,6 +37,8 @@ fixes bump the last.
 - The memory used to work out the key from your master password is wiped afterwards.
 - If something else replaced the password file while `pm-cli connect` ran, the backup of
   the replaced file held no logins. Now it holds all of them.
+- After a new master password, pm also finds the backups that neither the old nor the new
+  one opens, such as those from two passwords ago, and offers to delete them.
 
 ## [0.11.0] - 2026-12-25
 
