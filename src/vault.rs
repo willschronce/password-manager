@@ -507,9 +507,14 @@ impl Vault {
         self.decrypt(file).is_some()
     }
 
+    // `opens` for a thread that has no business with the logins.
+    pub fn key_check(&self) -> impl Fn(&[u8]) -> bool + Send + use<> {
+        let vault_key = self.vault_key.clone();
+        move |file| decrypt_file(&vault_key, file).is_some()
+    }
+
     fn decrypt(&self, file: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        let (header, encrypted_entries) = Header::parse(file).ok()?;
-        decrypt_entries(&self.vault_key, &header, file, encrypted_entries)
+        decrypt_file(&self.vault_key, file)
     }
 
     // Tied to the vault key, so a salt planted by another program gives it
@@ -534,6 +539,11 @@ impl Vault {
 fn raw_header(file: &[u8]) -> Result<Vec<u8>, VaultError> {
     let (_, encrypted_entries) = Header::parse(file)?;
     Ok(file[..file.len() - encrypted_entries.len()].to_vec())
+}
+
+fn decrypt_file(vault_key: &[u8; KEY_LEN], file: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let (header, encrypted_entries) = Header::parse(file).ok()?;
+    decrypt_entries(vault_key, &header, file, encrypted_entries)
 }
 
 // The whole header (however long) is the associated data, so a change to ANY
@@ -842,11 +852,13 @@ mod tests {
 
     #[test]
     fn a_new_vault_never_replaces_the_old_one_on_the_server_unasked() {
-        use crate::sync::{Force, SyncError, SyncOutcome, VaultStore, fingerprint, sync};
+        use crate::sync::{
+            Force, ServerCopy, SyncError, SyncOutcome, VaultStore, fingerprint, sync,
+        };
         struct Server(Vec<u8>);
         impl VaultStore for Server {
-            fn get(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError> {
-                Ok(Some((self.0.clone(), 3)))
+            fn get(&self) -> Result<Option<ServerCopy>, SyncError> {
+                Ok(Some(ServerCopy { blob: self.0.clone(), version: 3, hash: None }))
             }
             fn put(&self, _: u64, _: &[u8]) -> Result<u64, SyncError> {
                 panic!("uploaded over the old vault");

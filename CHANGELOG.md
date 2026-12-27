@@ -43,6 +43,12 @@ fixes bump the last.
   characters guards an address that other devices can reach. It still starts.
 - The browser connector stops handing out logins at the same moment the app is due to lock.
   Before, a hidden window or a computer that just woke up could answer a little longer.
+- The app no longer replaces your file with a server copy that its key doesn't open. It
+  asks first, because the copy may be damaged or not yours, or the master password was
+  changed on another device.
+- `pm-server` stores a SHA-256 with each upload, and pm refuses a copy that was damaged
+  since. Older servers, devices and stored files still work. Version 0.11.0 can't read
+  what the new `pm-server` stores, so going back means uploading again.
 
 ## [0.11.0] - 2026-12-25
 

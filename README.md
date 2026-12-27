@@ -135,7 +135,7 @@ ciphers or hashes of its own. HTTPS and security keys use other libraries.
 | Someone has the file and your master password | Only with a security key | Without one, those two are all it takes |
 | Someone learns your master password and you change it | Partly | Old copies of the file still open with the old password. pm offers to delete your old backups |
 | Someone edits the file | Yes | It won't open. Swapping in a whole older copy of it is something pm can't always notice |
-| Your sync server is stolen or hostile | Partly | Your logins stay encrypted, but it holds a copy to guess against, and it can delete the file or offer an older one |
+| Your sync server is stolen or hostile | Partly | Your logins stay encrypted, but it holds a copy to guess against, and it can delete the file or offer an older or different one. The app asks before it takes a copy your key doesn't open. `pm-cli` can't check that |
 | Someone uses your computer while pm is unlocked | Partly | It locks after five idle minutes. Until then they can read everything |
 | Another app reads the clipboard | Partly | Copied secrets are cleared after 20 to 60 seconds and kept out of Windows clipboard history. Until then, any app can read them |
 | Another program asks for logins through the browser connector | Partly | It needs the token, but the browser keeps the token unencrypted in the extension's storage |
@@ -250,13 +250,25 @@ After that, `pm-cli sync` is enough. The app reads the same variable if you set 
 before starting pm.
 
 **3. Add a new device.** If it has no password file yet, `pm-cli sync --url ...`
-downloads it. In the app, set up a new file with any master password, sync, and
+downloads it. In the app, set up a new file with any master password and sync. pm
+says that the server's copy doesn't open with that password, which is right here, so
 choose **Keep the server's**. It then opens with your usual master password.
 
 If only one side changed, sync copies it to the other. If both changed, or the
 server's copy is older, missing, damaged or not what this device expected, nothing
 moves and pm asks what to do. It backs up the copy you don't keep. After a download
 the app locks, so unlock it again to see the changes.
+
+pm checks the server's copy before it replaces yours:
+
+- The app tries it with the key of the file you have open. If it doesn't fit, it asks
+  first. That's normal after you changed the master password on another device. If you
+  didn't, the copy may be damaged or not yours.
+- `pm-cli sync` never asks for your master password, so it can't try the key. It
+  checks that the copy looks like a password file and matches the SHA-256 that
+  `pm-server` stored with the upload. That catches damage, but not a server that
+  gives you someone else's file on purpose. Copies uploaded to version 0.11.0 or
+  older have no SHA-256 until the next upload.
 
 Limits:
 

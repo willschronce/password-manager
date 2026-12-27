@@ -844,7 +844,7 @@ fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult
                 _ => " (the server's is saved on this computer first)",
             };
             println!("  pm-cli sync --push   upload your copy{kept}");
-            if question.can_keep_server() {
+            if question.keep_server().is_some() {
                 println!(
                     "  pm-cli sync --pull   take the server's copy (yours is backed up first)"
                 );

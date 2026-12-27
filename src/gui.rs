@@ -375,7 +375,7 @@ enum SyncStatus {
     Done(String),
     Question {
         text: String,
-        can_keep_server: bool,
+        keep_server: Option<Force>,
     },
     Failed(String),
 }
@@ -383,7 +383,7 @@ enum SyncStatus {
 #[derive(Debug)]
 enum SyncReply {
     Done { line: String, relock: bool },
-    Question { text: String, can_keep_server: bool },
+    Question { text: String, keep_server: Option<Force> },
     Failed(String),
 }
 
@@ -495,7 +495,7 @@ enum Action {
     HideSyncPanel,
     SyncNow,
     SyncKeepMine,
-    SyncKeepServer,
+    SyncKeepServer(Force),
 }
 
 #[cfg(any(windows, test))]
@@ -895,8 +895,8 @@ impl App {
                     self.lock(Some(format!("{line} Unlock again to see the latest.")));
                 }
             }
-            SyncReply::Question { text, can_keep_server } => {
-                self.show_sync_result(SyncStatus::Question { text, can_keep_server });
+            SyncReply::Question { text, keep_server } => {
+                self.show_sync_result(SyncStatus::Question { text, keep_server });
             }
             SyncReply::Failed(err) => self.show_sync_result(SyncStatus::Failed(err)),
         }
@@ -1767,15 +1767,15 @@ impl App {
                     }
                     SyncStatus::Done(line) => theme::banner(ui, theme::Tone::Success, line),
                     SyncStatus::Failed(err) => theme::banner(ui, theme::Tone::Error, err),
-                    SyncStatus::Question { text, can_keep_server } => {
+                    SyncStatus::Question { text, keep_server } => {
                         theme::banner(ui, theme::Tone::Warn, text);
-                        if *can_keep_server {
+                        if let Some(how) = keep_server {
                             ui.horizontal(|ui| {
                                 if ui.button("Keep mine").clicked() {
                                     actions.push(Action::SyncKeepMine);
                                 }
                                 if ui.button("Keep the server's").clicked() {
-                                    actions.push(Action::SyncKeepServer);
+                                    actions.push(Action::SyncKeepServer(*how));
                                 }
                             });
                             theme::hint(ui, "The copy you don't keep is backed up first.");
@@ -2363,10 +2363,14 @@ impl App {
                 screen.sync_panel = true;
             }
             Action::HideSyncPanel => screen.sync_panel = false,
-            Action::SyncNow => start_sync_worker(screen, &path, &self.sync_token, Force::Auto),
-            Action::SyncKeepMine => start_sync_worker(screen, &path, &self.sync_token, Force::Push),
-            Action::SyncKeepServer => {
-                start_sync_worker(screen, &path, &self.sync_token, Force::Pull)
+            Action::SyncNow => {
+                start_sync_worker(screen, &path, &self.sync_token, Force::Auto, vault)
+            }
+            Action::SyncKeepMine => {
+                start_sync_worker(screen, &path, &self.sync_token, Force::Push, vault)
+            }
+            Action::SyncKeepServer(how) => {
+                start_sync_worker(screen, &path, &self.sync_token, how, vault)
             }
             Action::CheckBreaches => {
                 if let Some(hv) = screen.health.as_mut() {
@@ -3501,18 +3505,26 @@ fn start_sync_worker(
     path: &std::path::Path,
     token: &Zeroizing<String>,
     force: Force,
+    vault: &Vault,
 ) {
     let path = path.to_path_buf();
+    let opens = vault.key_check();
     let url = screen.sync.server.clone();
     let token = token.clone();
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let _ = sender.send(run_sync_once(&path, &url, &token, force));
+        let _ = sender.send(run_sync_once(&path, &url, &token, force, &opens));
     });
     screen.sync.status = SyncStatus::Running(receiver);
 }
 
-fn run_sync_once(path: &std::path::Path, url: &str, token: &str, force: Force) -> SyncReply {
+fn run_sync_once(
+    path: &std::path::Path,
+    url: &str,
+    token: &str,
+    force: Force,
+    opens: &dyn Fn(&[u8]) -> bool,
+) -> SyncReply {
     let mut state = match SyncState::load(path) {
         Ok(state) => state.unwrap_or_default(),
         Err(e) => return SyncReply::Failed(friendly_sync_error(&e)),
@@ -3529,7 +3541,7 @@ fn run_sync_once(path: &std::path::Path, url: &str, token: &str, force: Force) -
 
     let store = HttpStore::new(&state.url, sync::client_token(token));
 
-    let outcome = match sync::sync(&store, path, &mut state, force) {
+    let outcome = match sync::sync_checked(&store, path, &mut state, force, opens) {
         Ok(outcome) => outcome,
         // Another device uploaded at the same moment.
         Err(SyncError::Conflict { server_version }) => SyncOutcome::Conflict { server_version },
@@ -3544,7 +3556,7 @@ fn run_sync_once(path: &std::path::Path, url: &str, token: &str, force: Force) -
 
 fn sync_reply_for(outcome: SyncOutcome) -> SyncReply {
     if let Some(text) = outcome.question() {
-        return SyncReply::Question { text, can_keep_server: outcome.can_keep_server() };
+        return SyncReply::Question { text, keep_server: outcome.keep_server() };
     }
     let (line, relock, kept) = match outcome {
         SyncOutcome::Pushed { backed_up, .. } => {
@@ -3924,17 +3936,17 @@ mod tests {
             (SyncOutcome::Conflict { server_version: 2 }, true),
             (SyncOutcome::ServerChanged { server_version: 2 }, true),
             (SyncOutcome::OlderCopy { server_version: 2 }, true),
+            (SyncOutcome::UnopenedServerCopy { server_version: 2 }, true),
             (SyncOutcome::ServerEmpty, false),
             (SyncOutcome::UnusableServerCopy { server_version: 2, why }, false),
         ] {
-            let SyncReply::Question { text, can_keep_server } = sync_reply_for(outcome) else {
+            let SyncReply::Question { text, keep_server } = sync_reply_for(outcome) else {
                 panic!("nothing was moved, so this is a question");
             };
-            assert_eq!(can_keep_server, both, "for: {text}");
+            assert_eq!(keep_server.is_some(), both, "for: {text}");
             let mut app = open_app("question", &[]);
             app.main_screen.sync_panel = true;
-            app.main_screen.sync.status =
-                SyncStatus::Question { text: text.clone(), can_keep_server };
+            app.main_screen.sync.status = SyncStatus::Question { text: text.clone(), keep_server };
             let shown = screen_text(&mut app);
             assert_eq!(shown.contains("Keep the server's"), both, "got: {shown}");
             assert_eq!(shown.contains("Upload mine"), !both, "got: {shown}");
@@ -3961,7 +3973,7 @@ mod tests {
         let storage = sync::ServerStorage::new(app.path().with_file_name("server"));
         std::thread::spawn(move || sync::serve(server, storage, Some("s3cret".into())));
 
-        let refused = run_sync_once(&app.path(), &url, "", Force::Auto);
+        let refused = run_sync_once(&app.path(), &url, "", Force::Auto, &|_| true);
         assert!(
             matches!(&refused, SyncReply::Failed(why) if why.contains("access token")),
             "got: {refused:?}"
@@ -3993,6 +4005,68 @@ mod tests {
     }
 
     #[test]
+    fn a_download_this_window_cannot_open_waits_for_an_answer() {
+        fn synced(app: &mut super::App, action: Action) -> String {
+            app.apply(action);
+            for _ in 0..500 {
+                app.check_sync_work();
+                match &app.main_screen.sync.status {
+                    SyncStatus::Running(_) => {}
+                    SyncStatus::Question { text, .. } => return text.clone(),
+                    SyncStatus::Done(line) | SyncStatus::Failed(line) => return line.clone(),
+                    SyncStatus::Idle => return app.lock_screen.notice.clone().unwrap_or_default(),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the sync never finished");
+        }
+        let server = sync::listen("127.0.0.1:0", true, false).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let mut app = open_app("sync-foreign", &["Email"]);
+        let storage = sync::ServerStorage::new(app.path().with_file_name("server"));
+        std::thread::spawn(move || sync::serve(server, storage, None));
+        app.main_screen.sync.server = url.clone();
+        assert!(synced(&mut app, Action::SyncNow).contains("Uploaded"));
+
+        // Another device changes the master password, then something damages it.
+        let ours = std::fs::read(app.path()).unwrap();
+        let mut changed = on_disk(&app);
+        changed.change_master_password(NEW_MASTER, None).unwrap();
+        let theirs = changed.to_bytes().unwrap();
+        let mut damaged = ours.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let store = sync::HttpStore::new(&url, None);
+        for (version, blob) in [(1, &damaged), (2, &theirs)] {
+            sync::VaultStore::put(&store, version, blob).unwrap();
+            let asked = synced(&mut app, Action::SyncNow);
+            assert!(asked.contains("changed on another device"), "got: {asked}");
+            assert!(asked.contains("damaged"), "got: {asked}");
+            assert_eq!(std::fs::read(app.path()).unwrap(), ours);
+        }
+
+        let told = synced(&mut app, Action::SyncKeepServer(Force::PullUnopened));
+        assert!(told.contains("Downloaded") && app.session.is_none(), "got: {told}");
+        assert!(opens_with(&app, NEW_MASTER));
+
+        // A change made with the key this window has comes in as before.
+        app.session = Some(Session::new(
+            Vault::open_file(&app.path(), NEW_MASTER).unwrap(),
+            DEFAULT_IDLE_TIMEOUT,
+        ));
+        app.main_screen.sync.server = url.clone();
+        changed.add_entry(Entry::new("Shop", "me", "pw"));
+        let newer = changed.to_bytes().unwrap();
+        sync::VaultStore::put(&store, 3, &newer).unwrap();
+        assert!(synced(&mut app, Action::SyncNow).contains("Downloaded"));
+        assert_eq!(std::fs::read(app.path()).unwrap(), newer);
+
+        // A sync keeps its backups in the usual folder.
+        let usual = password_manager::backup::default_dir();
+        password_manager::backup::delete(&password_manager::backup::list(&app.path(), &usual))
+            .unwrap();
+    }
+
+    #[test]
     fn an_unreachable_server_reads_plainly() {
         use super::{SyncError, friendly_sync_error};
         let line = friendly_sync_error(&SyncError::Network("connection refused".into()));
@@ -4006,7 +4080,7 @@ mod tests {
         // A path with no saved sync state, and no address typed: it should ask
         // for the address and never try to connect.
         let path = std::env::temp_dir().join(format!("pm-sync-test-{}.pmv", std::process::id()));
-        match run_sync_once(&path, "", "", Force::Auto) {
+        match run_sync_once(&path, "", "", Force::Auto, &|_| true) {
             SyncReply::Failed(line) => {
                 assert!(line.to_lowercase().contains("address"), "got: {line}");
             }
@@ -4992,7 +5066,8 @@ mod tests {
     #[test]
     fn a_sync_that_ends_with_its_window_closed_still_says_how() {
         let mut app = open_app("sync-closed", &[]);
-        let question = || SyncReply::Question { text: "Which one?".into(), can_keep_server: true };
+        let question =
+            || SyncReply::Question { text: "Which one?".into(), keep_server: Some(Force::Pull) };
         for (reply, expected) in [
             (SyncReply::Failed("No answer.".into()), "No answer."),
             (question(), "Not synced yet. Open Sync and press Sync now."),
