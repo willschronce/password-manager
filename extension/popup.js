@@ -104,7 +104,9 @@ function renderLogins(cfg, tabId, origin, result) {
     const user = document.createElement("div");
     user.className = "user";
     user.textContent = login.username || "(no username)";
-    text.setAttribute("data-initial", (login.name || origin).trim().charAt(0).toUpperCase());
+    // Array.from keeps a character made of two code units, such as an emoji, whole.
+    const [initial = ""] = Array.from((login.name || origin).trim());
+    text.setAttribute("data-initial", initial.toUpperCase());
     text.append(name, user);
 
     const btn = document.createElement("button");

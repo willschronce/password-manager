@@ -302,6 +302,11 @@ struct MainScreen {
     sync_panel: bool,
     sync: SyncView,
     import: Option<ImportView>,
+    // Which row of the tray window the arrow keys are on.
+    #[cfg(any(windows, test))]
+    highlight: Option<usize>,
+    // Scroll the list to the selected login, after the arrows moved it.
+    reveal: bool,
 }
 
 // The password file is gone, or is one this window's key can't open. Nothing can
@@ -490,7 +495,7 @@ enum Action {
     SyncKeepServer,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
 #[cfg(windows)]
 const FULL_SIZE: [f32; 2] = [900.0, 600.0];
@@ -1016,8 +1021,7 @@ impl App {
                         self.start_new = true;
                     }
                 } else {
-                    ui.label("There's no password file here yet, so you'll set up a new one.");
-                    ui.add_space(theme::S);
+                    ui.label(theme::section("Set up a new password file"));
                     ui.label(theme::strong("Choose a master password"));
                     let response = secret_box(ui, !busy, &mut screen.master, true, width, "");
                     if !busy && screen.focus_password {
@@ -1117,7 +1121,7 @@ impl App {
 
     // The compact flyout (Windows only)
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     fn compact_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<Action> = Vec::new();
@@ -1173,17 +1177,45 @@ impl App {
                     });
                 }
 
+                // Up and Down pick a login while the search box has the keyboard.
+                let search_id = egui::Id::unique("flyout_search");
+                let typing = ui.memory(|m| m.has_focus(search_id));
+                let step = if typing { arrow_step(ui) } else { None };
+
                 let search = ui.add(
                     theme::input(egui::TextEdit::singleline(&mut screen.search))
+                        .id(search_id)
                         .hint_text("Search")
                         .desired_width(f32::INFINITY),
                 );
                 theme::outline(ui, &search);
+                if search.changed() {
+                    screen.highlight = None;
+                }
                 ui.add_space(theme::XS);
 
-                let mut logins: Vec<&Entry> =
-                    vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
-                logins.sort_by_key(|e| e.name.to_lowercase());
+                let logins = sorted_matches(vault, &screen.search);
+                // Nothing is picked until something is typed or an arrow is
+                // pressed, so a stray Enter copies nothing.
+                let last = logins.len().saturating_sub(1);
+                let mut highlight = screen
+                    .highlight
+                    .or((!screen.search.is_empty()).then_some(0))
+                    .map(|at| at.min(last));
+                if let Some(step) = step {
+                    highlight = Some(moved(highlight, step, logins.len()));
+                    screen.highlight = highlight;
+                }
+                if search.lost_focus()
+                    && fresh_enter(ui)
+                    && let Some(entry) = highlight.and_then(|at| logins.get(at))
+                {
+                    actions.push(Action::CopyPassword(entry.name.clone()));
+                }
+                // After the check above, which needs to see the box let go.
+                if ui.memory(|m| m.focused().is_none()) {
+                    search.request_focus();
+                }
 
                 if logins.is_empty() {
                     let text = match vault.entries().is_empty() {
@@ -1193,9 +1225,13 @@ impl App {
                     theme::hint(ui, text);
                 } else {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        for entry in logins {
-                            flyout_row(ui, entry, &mut actions);
-                            theme::divider(ui);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (at, entry) in logins.into_iter().enumerate() {
+                            let picked = highlight == Some(at);
+                            let row = flyout_row(ui, entry, picked, &mut actions);
+                            if picked && step.is_some() {
+                                row.scroll_to_me(None);
+                            }
                         }
                     });
                 }
@@ -1256,9 +1292,12 @@ impl App {
         if unlock {
             self.start_unlock(&ctx);
         }
+        #[cfg(windows)]
         if open_full {
             self.enter_full(&ctx);
         }
+        #[cfg(not(windows))]
+        let _ = open_full;
     }
 
     // The main screen (unlocked)
@@ -1298,6 +1337,29 @@ impl App {
             actions.push(Action::SaveEditor);
         }
 
+        // Up and Down move through the list, but not while the keyboard is in
+        // some other box.
+        let search_id = egui::Id::unique("search");
+        let focused = ui.memory(|m| m.focused());
+        let on_row = vault.entries().iter().any(|e| focused == Some(row_id(e)));
+        let listening = !popup
+            && screen.editor.is_none()
+            && screen.health.is_none()
+            && (focused.is_none() || focused == Some(search_id) || on_row);
+        if listening && let Some(step) = arrow_step(ui) {
+            let logins = sorted_matches(vault, &screen.search);
+            let at = logins.iter().position(|e| is_selected(screen.selected.as_deref(), e));
+            if !logins.is_empty() {
+                let entry = logins[moved(at, step, logins.len())];
+                actions.push(Action::Select(entry.name.clone()));
+                screen.reveal = true;
+                if on_row {
+                    ui.memory_mut(|m| m.request_focus(row_id(entry)));
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
         // Top bar: search and the things that concern the whole file.
         egui::Panel::top("top_bar").frame(bar(p.sidebar)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1307,6 +1369,7 @@ impl App {
                 let search = ui
                     .add(
                         theme::input(egui::TextEdit::singleline(&mut screen.search))
+                            .id(search_id)
                             .hint_text("Search")
                             .desired_width(room.clamp(80.0, 240.0)),
                     )
@@ -1315,10 +1378,11 @@ impl App {
                 if find {
                     search.request_focus();
                 }
-                // Enter opens the first match.
-                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let first = sorted_matches(vault, &screen.search).first().copied();
-                    if let Some(entry) = first {
+                // Enter opens the first match, unless one of them is open already.
+                if search.lost_focus() && fresh_enter(ui) {
+                    let logins = sorted_matches(vault, &screen.search);
+                    let open = logins.iter().any(|e| is_selected(screen.selected.as_deref(), e));
+                    if let Some(entry) = logins.first().filter(|_| !open) {
                         actions.push(Action::Select(entry.name.clone()));
                     }
                 }
@@ -1326,7 +1390,12 @@ impl App {
                     if ui.add(theme::quiet("Lock")).clicked() {
                         actions.push(Action::Lock);
                     }
-                    if theme::primary(ui, true, "New login").on_hover_text("Ctrl+N").clicked() {
+                    // An empty vault has its own button for this in the middle.
+                    let new_login = match vault.entries().is_empty() {
+                        true => ui.button("New login"),
+                        false => theme::primary(ui, true, "New login"),
+                    };
+                    if new_login.on_hover_text("Ctrl+N").clicked() {
                         actions.push(Action::NewLogin);
                     }
                     ui.add_space(theme::S);
@@ -1426,14 +1495,24 @@ impl App {
                         screen.search.clear();
                     }
                 }
+                let reveal = std::mem::take(&mut screen.reveal);
+                // Letter headings only help once the list is long.
+                let grouped = logins.len() >= GROUP_FROM;
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    let mut group = None;
                     for entry in logins {
-                        let selected = screen
-                            .selected
-                            .as_deref()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(&entry.name));
-                        if login_row(ui, entry, selected).clicked() {
+                        let letter = initial(&entry.name);
+                        if grouped && group != Some(letter) {
+                            group = Some(letter);
+                            group_heading(ui, letter);
+                        }
+                        let selected = is_selected(screen.selected.as_deref(), entry);
+                        let row = login_row(ui, entry, selected);
+                        if selected && reveal {
+                            row.scroll_to_me(None);
+                        }
+                        if row.clicked() {
                             actions.push(Action::Select(entry.name.clone()));
                         }
                     }
@@ -2479,25 +2558,18 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
         }
 
         ui.label("");
-        ui.horizontal(|ui| {
-            if ui.button("Generate").clicked() {
-                let opts =
-                    PasswordOptions { digits: editor.gen_digits, symbols: editor.gen_symbols };
-                let new_password = generate_password_with(editor.generate_length, opts);
-                editor.entry.password.clear();
-                editor.entry.password.push_str(&new_password);
-            }
-            // Narrower in a small window, so the row still fits.
-            ui.spacing_mut().slider_width = (width - 240.0).clamp(60.0, 160.0);
-            ui.add(egui::Slider::new(&mut editor.generate_length, 8..=64).text("characters"));
-        });
-        ui.end_row();
-
-        ui.label("");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut editor.gen_digits, "Digits");
-            ui.checkbox(&mut editor.gen_symbols, "Symbols");
-        });
+        // Two lines in a small window, so nothing is pushed off the side.
+        if width >= 430.0 {
+            ui.horizontal(|ui| {
+                generate_controls(ui, editor);
+                generate_options(ui, editor);
+            });
+        } else {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| generate_controls(ui, editor));
+                ui.horizontal(|ui| generate_options(ui, editor));
+            });
+        }
         ui.end_row();
 
         row_label(ui, "Website");
@@ -2509,7 +2581,8 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
         theme::outline(ui, &url);
         ui.end_row();
 
-        row_label(ui, "Notes");
+        // Level with the first line of the box, not the middle of it.
+        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| row_label(ui, "Notes"));
         let notes = ui.add(
             theme::input(egui::TextEdit::multiline(&mut editor.entry.notes))
                 .hint_text("Optional")
@@ -2543,6 +2616,22 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
             ui.end_row();
         }
     });
+}
+
+fn generate_controls(ui: &mut egui::Ui, editor: &mut Editor) {
+    if ui.button("Generate").clicked() {
+        let opts = PasswordOptions { digits: editor.gen_digits, symbols: editor.gen_symbols };
+        let new_password = generate_password_with(editor.generate_length, opts);
+        editor.entry.password.clear();
+        editor.entry.password.push_str(&new_password);
+    }
+    ui.spacing_mut().slider_width = 90.0;
+    ui.add(egui::Slider::new(&mut editor.generate_length, 8..=64).text("chars"));
+}
+
+fn generate_options(ui: &mut egui::Ui, editor: &mut Editor) {
+    ui.checkbox(&mut editor.gen_digits, "Digits");
+    ui.checkbox(&mut editor.gen_symbols, "Symbols");
 }
 
 // Letters, digits and symbols each get a color, so a password that has to be
@@ -2756,11 +2845,62 @@ fn empty_ui(ui: &mut egui::Ui, saved: usize, actions: &mut Vec<Action>) {
     });
 }
 
+// How many logins it takes before the sidebar gets letter headings.
+const GROUP_FROM: usize = 10;
+
+// The letter a login is filed under. Names that start with no letter share '#'.
+fn initial(name: &str) -> char {
+    let first = printable(name).chars().find(|c| c.is_alphanumeric());
+    match first {
+        Some(c) if c.is_alphabetic() => c.to_uppercase().next().unwrap_or(c),
+        _ => '#',
+    }
+}
+
 fn sorted_matches<'a>(vault: &'a Vault, search: &str) -> Vec<&'a Entry> {
     let mut logins: Vec<&Entry> =
         vault.entries().iter().filter(|e| matches_search(e, search)).collect();
-    logins.sort_by_key(|e| e.name.to_lowercase());
+    logins.sort_by_cached_key(|e| (initial(&e.name), e.name.to_lowercase()));
     logins
+}
+
+fn is_selected(selected: Option<&str>, entry: &Entry) -> bool {
+    selected.is_some_and(|s| s.eq_ignore_ascii_case(&entry.name))
+}
+
+// -1 for Up, 1 for Down. The key is taken, so no box acts on it too.
+fn arrow_step(ui: &egui::Ui) -> Option<isize> {
+    ui.input_mut(|i| {
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            Some(1)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            Some(-1)
+        } else {
+            None
+        }
+    })
+}
+
+// Where an arrow goes from here. It stops at both ends.
+fn moved(at: Option<usize>, step: isize, len: usize) -> usize {
+    let last = len.saturating_sub(1);
+    match at {
+        Some(at) => at.saturating_add_signed(step).min(last),
+        None if step > 0 => 0,
+        None => last,
+    }
+}
+
+// Enter pressed now, not one still being held from the box before.
+fn fresh_enter(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }
+            )
+        })
+    })
 }
 
 fn one_line(
@@ -2779,42 +2919,21 @@ fn one_line(
     ui.painter().layout_job(job)
 }
 
-// A login in the sidebar.
-fn login_row(ui: &mut egui::Ui, entry: &Entry, selected: bool) -> egui::Response {
-    let size = egui::vec2(ui.available_width(), 46.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let name = printable(&entry.name);
-    response.widget_info(|| {
-        let kind = egui::Role::Button;
-        egui::WidgetInfo::selected(kind, true, selected, &name)
-    });
-    if response.gained_focus() {
-        response.scroll_to_me(None);
-    }
-    if !ui.is_rect_visible(rect) {
-        return response;
-    }
+// The tile, name and username of a login, inside `rect`.
+fn paint_login(ui: &egui::Ui, rect: egui::Rect, entry: &Entry, tile: f32, selected: bool) {
     let p = theme::palette(ui);
-    let fill = if selected { Some(p.selected) } else { response.hovered().then_some(p.control) };
-    if let Some(fill) = fill {
-        ui.painter().rect_filled(rect, 6.0, fill);
-    }
-    if response.has_focus() {
-        let stroke = egui::Stroke::new(2.0, p.accent);
-        ui.painter().rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
-    }
-
-    let tile = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 22.0, rect.center().y),
-        egui::vec2(28.0, 28.0),
+    let name = printable(&entry.name);
+    let square = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + theme::S + tile / 2.0, rect.center().y),
+        egui::vec2(tile, tile),
     );
-    theme::monogram(ui, tile, &name, selected);
+    theme::monogram(ui, square, &name, selected);
 
-    let left = rect.left() + 44.0;
-    let width = (rect.right() - left - theme::S).max(10.0);
+    let left = square.right() + theme::S;
+    let width = (rect.right() - left - theme::XS).max(10.0);
     let color = if selected { p.selected_text } else { p.text };
     let under = if selected { p.selected_text } else { p.muted };
-    let title = one_line(ui, name.clone(), theme::BODY, theme::semibold(), color, width);
+    let title = one_line(ui, name, theme::BODY, theme::semibold(), color, width);
     if entry.username.is_empty() {
         let top = rect.center().y - title.size().y / 2.0;
         ui.painter().galley(egui::pos2(left, top), title, color);
@@ -2826,39 +2945,102 @@ fn login_row(ui: &mut egui::Ui, entry: &Entry, selected: bool) -> egui::Response
         ui.painter().galley(egui::pos2(left, top), title, color);
         ui.painter().galley(egui::pos2(left, second), user, under);
     }
+}
+
+fn row_id(entry: &Entry) -> egui::Id {
+    egui::Id::unique(("login_row", entry.name.as_str()))
+}
+
+fn group_heading(ui: &mut egui::Ui, letter: char) {
+    let size = egui::vec2(ui.available_width(), 22.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left() + theme::S, rect.bottom() - 3.0),
+        egui::Align2::LEFT_BOTTOM,
+        letter,
+        egui::FontId::new(theme::SMALL, theme::semibold()),
+        theme::palette(ui).muted,
+    );
+}
+
+// A login in the sidebar.
+fn login_row(ui: &mut egui::Ui, entry: &Entry, selected: bool) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 44.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let id = row_id(entry);
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let name = printable(&entry.name);
+    response.widget_info(|| {
+        let kind = egui::Role::Button;
+        egui::WidgetInfo::selected(kind, true, selected, &name)
+    });
+    if response.has_focus() {
+        // The arrows move the selection, not egui's focus.
+        let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let p = theme::palette(ui);
+    let fill = if selected { Some(p.selected) } else { response.hovered().then_some(p.control) };
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, 6.0, fill);
+    }
+    if response.has_focus() {
+        let stroke = egui::Stroke::new(2.0, p.accent);
+        ui.painter().rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
+    }
+    paint_login(ui, rect, entry, 28.0, selected);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-#[cfg(windows)]
-fn flyout_row(ui: &mut egui::Ui, entry: &Entry, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        let (tile, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-        theme::monogram(ui, tile, &printable(&entry.name), false);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = theme::XS;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 16.0;
-                ui.add(egui::Label::new(theme::strong(printable(&entry.name))).truncate());
-                if !entry.username.is_empty() {
-                    let user = theme::small(ui, printable(&entry.username));
-                    ui.add(egui::Label::new(user).truncate());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 24.0;
-                ui.spacing_mut().item_spacing.x = theme::XS;
-                if ui.button("Username").clicked() {
-                    actions.push(Action::CopyUsername(entry.name.clone()));
-                }
-                if ui.button("Password").clicked() {
-                    actions.push(Action::CopyPassword(entry.name.clone()));
-                }
-                if !entry.totp_secret.is_empty() && ui.button("2FA code").clicked() {
-                    actions.push(Action::CopyTotp(entry.name.clone()));
-                }
-            });
-        });
-    });
+// One login in the tray window: who it is, and its copy buttons on the same line.
+#[cfg(any(windows, test))]
+fn flyout_row(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    picked: bool,
+    actions: &mut Vec<Action>,
+) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 40.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = theme::palette(ui);
+    if picked {
+        ui.painter().rect_filled(rect, 6.0, p.selected);
+    } else if ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect, 6.0, p.control);
+    }
+
+    let buttons = egui::UiBuilder::new()
+        .max_rect(rect.shrink2(egui::vec2(theme::XS, 0.0)))
+        .layout(egui::Layout::right_to_left(egui::Align::Center));
+    let mut row = ui.new_child(buttons);
+    row.spacing_mut().item_spacing.x = theme::XS;
+    row.spacing_mut().button_padding.x = theme::S;
+    row.spacing_mut().interact_size = egui::vec2(0.0, 26.0);
+    let button = |ui: &mut egui::Ui, text: &str, hint: &str| {
+        let text = egui::RichText::new(text).size(theme::SMALL);
+        let button = egui::Button::new(text).min_size(egui::vec2(42.0, 26.0));
+        ui.add(button).on_hover_text(hint).clicked()
+    };
+    // Its place is kept when there is no code, so the columns line up.
+    if entry.totp_secret.is_empty() {
+        row.add_space(42.0 + theme::XS);
+    } else if button(&mut row, "2FA", "Copy the 2FA code") {
+        actions.push(Action::CopyTotp(entry.name.clone()));
+    }
+    if button(&mut row, "Pass", "Copy the password") {
+        actions.push(Action::CopyPassword(entry.name.clone()));
+    }
+    if button(&mut row, "User", "Copy the username") {
+        actions.push(Action::CopyUsername(entry.name.clone()));
+    }
+
+    let mut who = rect;
+    who.max.x = row.min_rect().left();
+    paint_login(ui, who, entry, 26.0, picked);
+    response
 }
 
 // A pop-up in front of the window. It scrolls if the window is too small for
@@ -4836,7 +5018,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn the_flyout_shows_its_message_below_a_long_list() {
         let names: Vec<String> = (0..40).map(|i| format!("Login {i}")).collect();
@@ -4977,5 +5158,120 @@ mod tests {
         let mut app = temp_app("moved");
         app.moved_notice = Some("Your password file was moved to X".into());
         assert!(screen_text(&mut app).contains("moved to X"));
+    }
+
+    fn arrow(app: &mut super::App, key_pressed: egui::Key) {
+        frame(app, 0.1, vec![key(key_pressed, egui::Modifiers::NONE)]);
+    }
+
+    #[test]
+    fn the_arrows_move_through_the_list_and_stop_at_its_ends() {
+        let mut app = open_app("arrows", &["Bank", "Email", "Shop"]);
+        let selected = |app: &super::App| app.main_screen.selected.clone().unwrap_or_default();
+        frame(&mut app, 0.1, vec![]);
+
+        for name in ["Bank", "Email", "Shop", "Shop"] {
+            arrow(&mut app, egui::Key::ArrowDown);
+            assert_eq!(selected(&app), name);
+        }
+        app.main_screen.show_password = true;
+        arrow(&mut app, egui::Key::ArrowUp);
+        assert_eq!(selected(&app), "Email");
+        assert!(!app.main_screen.show_password, "the next password starts hidden");
+
+        // In the editor the arrows belong to its boxes.
+        app.apply(Action::Edit("Email".into()));
+        frame(&mut app, 0.1, vec![]);
+        arrow(&mut app, egui::Key::ArrowDown);
+        assert_eq!(selected(&app), "Email");
+        assert!(app.main_screen.editor.is_some());
+
+        // And nothing moves behind a pop-up.
+        app.apply(Action::CancelEditor);
+        app.apply(Action::AskDelete("Email".into()));
+        frame(&mut app, 0.1, vec![]);
+        arrow(&mut app, egui::Key::ArrowDown);
+        assert_eq!(selected(&app), "Email");
+    }
+
+    #[test]
+    fn a_focused_row_takes_the_focus_along_with_the_arrows() {
+        let mut app = open_app("row-focus", &["Bank", "Email", "Shop"]);
+        frame(&mut app, 0.1, vec![]);
+        arrow(&mut app, egui::Key::ArrowDown);
+        let first = app.session.as_mut().unwrap().peek().unwrap().find("Bank").unwrap().clone();
+        app.ctx.memory_mut(|m| m.request_focus(super::row_id(&first)));
+        for _ in 0..2 {
+            frame(&mut app, 0.1, vec![]);
+        }
+        for name in ["Email", "Shop"] {
+            arrow(&mut app, egui::Key::ArrowDown);
+            frame(&mut app, 0.1, vec![]);
+            assert_eq!(app.main_screen.selected.as_deref(), Some(name));
+            let entry = Entry::new(name, "", "");
+            assert_eq!(app.ctx.memory(|m| m.focused()), Some(super::row_id(&entry)));
+        }
+    }
+
+    #[test]
+    fn a_long_list_is_grouped_by_letter() {
+        let names: Vec<String> = (0..12).map(|i| format!("{} site", (b'a' + i) as char)).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.push("1Password");
+        names.push("~box");
+        let mut app = open_app("groups", &names);
+        let text = screen_text(&mut app);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"A") && lines.contains(&"B") && lines.contains(&"#"), "{text}");
+        assert_eq!(lines.iter().filter(|line| **line == "#").count(), 1, "{text}");
+    }
+
+    fn flyout_frame(app: &mut super::App, events: Vec<egui::Event>) {
+        let ctx = app.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::from(super::FLYOUT_SIZE),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.compact_ui(ui)).textures_delta.clear();
+    }
+
+    fn flyout_press(app: &mut super::App, pressed: egui::Key) {
+        flyout_frame(app, vec![]);
+        flyout_frame(app, vec![]);
+        flyout_frame(app, vec![key(pressed, egui::Modifiers::NONE)]);
+        // Without this egui counts the next press as the key still held.
+        let mut release = key(pressed, egui::Modifiers::NONE);
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        flyout_frame(app, vec![release]);
+    }
+
+    #[test]
+    fn the_tray_window_picks_nothing_until_asked() {
+        let mut app = open_app("flyout-keys", &["Bank", "Email"]);
+        flyout_press(&mut app, egui::Key::Enter);
+        assert!(app.main_screen.message.is_none() && app.copied.is_none());
+
+        for at in [0, 1, 1] {
+            flyout_press(&mut app, egui::Key::ArrowDown);
+            assert_eq!(app.main_screen.highlight, Some(at));
+        }
+    }
+
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn enter_in_the_tray_window_copies_the_picked_password() {
+        let mut app = open_app("flyout-enter", &["Bank", "Email"]);
+        flyout_press(&mut app, egui::Key::ArrowDown);
+        flyout_press(&mut app, egui::Key::ArrowDown);
+        flyout_press(&mut app, egui::Key::Enter);
+        let (message, failed) = app.main_screen.message.clone().expect("a copy was tried");
+        assert!(!failed && message.contains("Email"), "got: {message}");
+        app.clear_clipboard();
     }
 }

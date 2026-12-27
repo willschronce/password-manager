@@ -89,7 +89,8 @@ your logins again. To quit, right-click the icon.
 - Sync between your devices through your own server.
 - Lock after five idle minutes, and clear copied passwords after 20 seconds.
 - Keyboard shortcuts in the app: Ctrl+F to search, Ctrl+N for a new login and
-  Ctrl+S to save it.
+  Ctrl+S to save it, and Up and Down to move through the list. In the small
+  window, pick a login with the arrows and press Enter to copy its password.
 
 ### Password health
 

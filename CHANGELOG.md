@@ -17,6 +17,9 @@ fixes bump the last.
   `0` from `O` and `1` from `l`.
 - A shown password colors its digits and symbols, so it's easier to type by hand
   somewhere else.
+- The tray window shows each login on one row, with **User**, **Pass** and **2FA**
+  buttons, so about twice as many fit.
+- The password generator fits on one line when the window is wide enough.
 - **Save** and **Cancel** are at the top of the login editor.
 - Empty screens say what to do next.
 
@@ -24,6 +27,9 @@ fixes bump the last.
 
 - Ctrl+F searches, Ctrl+N starts a new login and Ctrl+S saves it. Enter in the
   search box opens the first match.
+- Up and Down move through the list. In the tray window they pick a login, and
+  Enter copies its password.
+- A list of ten or more logins gets letter headings.
 - Click a name in **Health check** to open that login.
 
 ## [0.11.0] - 2026-12-25
