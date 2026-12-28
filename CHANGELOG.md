@@ -71,6 +71,11 @@ fixes bump the last.
 
 ### Fixed
 
+- On Windows, the tray window no longer covers the clock and the full app stays clear of
+  the taskbar.
+- Clicking the tray icon works when the window was minimized or maximized, and the cursor
+  is in the password box when it opens.
+- The app no longer shows a large window for a moment when it starts.
 - The memory used to work out the key from your master password is wiped afterwards.
 - If something else replaced the password file while `pm-cli connect` ran, the backup of
   the replaced file held no logins. Now it holds all of them.
