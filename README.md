@@ -68,7 +68,8 @@ For v0.10.0 and older this command fails, because those releases have none.
    appears next to the clock. If you don't see it, look behind the small arrow there.
 2. Click the icon, then **Open full app**.
 3. Choose a master password of at least 12 characters. A few random words work
-   well. **There's no way to recover it**, so don't lose it.
+   well, and **Suggest a passphrase** picks them for you. **There's no way to recover
+   it**, so write it down and don't lose it.
 4. Click **New login** to add your first login, or **Import** to bring them in
    from a browser or another manager.
 
@@ -79,7 +80,7 @@ your logins again. To quit, right-click the icon.
 ## Features
 
 - Search your logins and copy a username or password with one click.
-- Generate passwords, with or without digits and symbols.
+- Generate passwords, or passphrases of random words, and see how strong they are.
 - Show two-factor (TOTP) codes with a countdown ring that turns amber near the end.
 - Find weak, reused and old passwords, and check for known data breaches if you
   ask for it.
@@ -89,6 +90,7 @@ your logins again. To quit, right-click the icon.
 - Sync between your devices through your own server.
 - Lock after five idle minutes, and clear copied passwords after 20 seconds.
 - Find a login from the keyboard: Ctrl+K, a few letters, Enter.
+- Follow the light or dark theme of the system, or pick one under **More**, **Settings**.
 
 | Keys | What they do |
 |---|---|
@@ -98,12 +100,34 @@ your logins again. To quit, right-click the icon.
 | Ctrl+N, Ctrl+S | Start a new login, save it |
 | Up, Down | Move through the list. In the small window, Enter then copies the password |
 
+### Passwords and passphrases
+
+The generator makes random characters or random words. **Words** takes 4 to 10 of them
+from [EFF's large word list](https://www.eff.org/dice), which has 7,776. You choose what
+goes between them, and can add capitals and a number for sites that insist on those.
+
+The figure in bits is how hard the result is to guess for someone who knows the list and
+your options. Every bit doubles the number of guesses. Six words are about 77 bits, and
+each one more adds about 13. Capitals add nothing, because every word gets one. The figure is
+only true for what the generator picks, not for words you think of yourself.
+
+When you choose a master password, **Suggest a passphrase** offers at least six words. Write them
+down before you go on. If you lose them, nobody can open the file.
+
 ### Password health
 
 **Health check** in the app, or `pm-cli health`, looks for three things: weak
-passwords (short, or with few kinds of characters), passwords used for more than
-one login, and passwords you last changed over a year ago. This runs on your
-computer. The strength rating is a simple guide, not a guarantee.
+passwords, passwords used for more than one login, and passwords you last changed
+over a year ago. This runs on your computer.
+
+The strength rating is a simple guide, not a guarantee. It goes by the length and the
+kinds of characters, except when a password is made of words:
+
+- With only words from the generator's list, the number of different words counts, not
+  the letters. Three are weak, four fair, five strong and six very strong. So `Password1234`
+  is weak, although it's long enough and has capitals and digits.
+- A phrase with other words in it is never rated better than fair, because pm can't tell
+  random words from a well-known line.
 
 The **breach check** is separate and only runs when you ask. It looks up each
 password in [Have I Been Pwned](https://haveibeenpwned.com/) by sending the first
@@ -172,6 +196,7 @@ Everything is in `%APPDATA%\pm` (on Linux, `~/.local/share/pm`):
 |---|---|
 | `my-passwords.pmv` | Your password file, called the *vault* in the source code |
 | `backups` | Earlier copies of it |
+| `settings.json` | The theme, the generator's options and the size of the window. Nothing about your logins is in it. If it's missing or damaged, pm uses the defaults |
 | `my-passwords.pmv.lock` | Keeps two programs from saving at once. Leave it there |
 | `my-passwords.pmv.sync.json` | Your sync server's address and notes on the last sync |
 | `my-passwords.pmv.browser.json` | A random number used to make the extension's token. It isn't the token |
@@ -365,7 +390,7 @@ unzipped it to. PowerShell needs `.\` in front: `.\pm-cli list`.
 | `pm-cli sync` | Sync with your server. `--url` sets it, `--push` keeps your copy, `--pull` the server's |
 | `pm-cli open` | Unlock once and type commands. Locks after 5 idle minutes |
 | `pm-cli connect` | Run the browser connector without the app. Locks after 15 idle minutes. `--reset-token` makes a new token |
-| `pm-cli generate` | Print a random password. `--length`, `--no-digits` and `--no-symbols` change it |
+| `pm-cli generate` | Print a random password. `--length`, `--no-digits` and `--no-symbols` change it. `--words 6` makes a passphrase, with `--separator`, `--capitals` and `--number` |
 
 `--file PATH` picks another password file, and `pm-cli COMMAND --help` shows every
 option. Commands exit with 0 if they worked, 1 if they failed and 2 if you mistyped
@@ -433,8 +458,10 @@ src/
   import.rs               CSV import
   totp.rs, health.rs      two-factor codes and password checks
   hardware.rs, hardware/  security keys
-  generator.rs, clipboard.rs, printable.rs, logo.rs, error.rs, lib.rs
-assets/fonts/             the fonts built into the app, with their licenses
+  generator.rs            random passwords and passphrases
+  settings.rs             the settings file
+  clipboard.rs, printable.rs, logo.rs, error.rs, lib.rs
+assets/                   the fonts and the word list built in, with their licenses
 extension/                the browser extension
 tests/                    tests for the vault, backups, sync, command line,
                           network listeners and extension
@@ -459,4 +486,8 @@ on every pull request and every push to `main`.
 
 Released under the MIT License. See [LICENSE](LICENSE). The app includes the IBM
 Plex Sans and JetBrains Mono fonts, under the SIL Open Font License. Their license
-files are in [assets/fonts](assets/fonts).
+files are in [assets/fonts](assets/fonts). The word list is the
+[EFF large word list](https://www.eff.org/dice) by Joseph Bonneau and the Electronic
+Frontier Foundation, unchanged, under the
+[Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/) license. Its
+license file is in [assets/words](assets/words).

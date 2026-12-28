@@ -32,6 +32,8 @@ pub const SMALL_PILL: f32 = 28.0;
 
 // How long a button takes to answer the mouse. Pop-ups fade in as fast.
 const MOTION: f32 = 0.12;
+// The picked choice of a group slides a little longer, because it moves further.
+const SLIDE: f32 = 0.18;
 
 pub struct Palette {
     pub surface: Color32,
@@ -539,6 +541,92 @@ impl egui::Widget for Pill {
         ui.painter().galley(egui::pos2(left, top), galley, text);
         response
     }
+}
+
+// A few choices in one pill, with a smaller pill that slides to the picked one. Each
+// has a value, what it says, and what a screen reader calls it. True when it changed.
+pub fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    salt: &str,
+    value: &mut T,
+    options: &[(T, &str, &str)],
+) -> bool {
+    const EDGE: f32 = 3.0;
+    let p = palette(ui);
+    let id = ui.scope_id().with(salt);
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|(_, label, _)| {
+            let font = FontId::new(BODY, FontFamily::Proportional);
+            let text = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
+            (text.size().x + 28.0).max(PILL)
+        })
+        .collect();
+    let size = vec2(widths.iter().sum::<f32>() + 2.0 * EDGE, PILL);
+    let (track, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+
+    let mut changed = false;
+    let mut parts = Vec::new();
+    let mut left = track.left() + EDGE;
+    for (at, ((option, label, name), width)) in options.iter().zip(&widths).enumerate() {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(left, track.top() + EDGE),
+            vec2(*width, PILL - 2.0 * EDGE),
+        );
+        left += width;
+        let response = ui.interact(rect, id.with(at), egui::Sense::click());
+        if response.clicked() && *value != *option {
+            *value = *option;
+            changed = true;
+        }
+        parts.push((response, *option, *label, *name));
+    }
+    let on = ui.is_enabled();
+    for (response, option, _, name) in &parts {
+        let picked = *option == *value;
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, on, picked, *name));
+    }
+    if !ui.is_rect_visible(track) {
+        return changed;
+    }
+
+    let round = |rect: egui::Rect| CornerRadius::same((rect.height() / 2.0) as u8);
+    let inside = egui::StrokeKind::Inside;
+    ui.painter().rect(track, round(track), p.control, Stroke::new(1.0, p.border), inside);
+    if let Some((response, ..)) = parts.iter().find(|(_, option, ..)| *option == *value) {
+        // Measured from the track, so that it doesn't slide when the page moves.
+        let time = if ui.style().animation_time > 0.0 { SLIDE } else { 0.0 };
+        let slide = |salt, to| ui.ctx().animate_value_with_time(id.with(salt), to, time);
+        let left = slide("left", response.rect.left() - track.left());
+        let width = slide("width", response.rect.width());
+        let press = ui.ctx().animate_bool_responsive(
+            id.with("press"),
+            parts.iter().any(|(response, ..)| response.is_pointer_button_down_on()),
+        );
+        let thumb = egui::Rect::from_min_size(
+            egui::pos2(track.left() + left, response.rect.top()),
+            vec2(width, response.rect.height()),
+        )
+        .shrink2(vec2(2.0, 1.0) * press);
+        ui.painter().rect(thumb, round(thumb), p.selected, Stroke::new(1.0, p.success), inside);
+    }
+    for (response, option, label, _) in &parts {
+        let color = match (*option == *value, response.hovered()) {
+            (true, _) => p.selected_text,
+            (false, true) => p.text,
+            (false, false) => p.muted,
+        };
+        let font = FontId::new(BODY, FontFamily::Proportional);
+        let center = response.rect.center();
+        ui.painter().text(center, egui::Align2::CENTER_CENTER, label, font, color);
+        if response.has_focus() {
+            let rect = response.rect.expand(1.5);
+            let ring = Stroke::new(1.5, p.focus);
+            ui.painter().rect_stroke(rect, round(rect), ring, egui::StrokeKind::Outside);
+        }
+    }
+    changed
 }
 
 pub fn button(ui: &mut egui::Ui, label: &str) -> egui::Response {

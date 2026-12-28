@@ -14,17 +14,19 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use include_dir::{Dir, include_dir};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use password_manager::backup::{Backup, Listing};
 use password_manager::clipboard::{Clearing, CopiedSecret};
 use password_manager::import::{self, ImportError, ImportPlan, Outcome, ParsedCsv};
 use password_manager::printable::printable;
+use password_manager::settings::{self, Kind, Settings};
 use password_manager::sync::{self, Force, HttpStore, SyncError, SyncOutcome, SyncState};
 use password_manager::{
     DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, KdfParams,
-    PasswordOptions, Session, Updated, Vault, VaultError, backup, browser, clipboard,
-    connect_hardware_key, default_hardware_method, generate_password_with, health, location, totp,
+    MAX_WORDS, MIN_WORDS, PassphraseOptions, Separator, Session, Updated, Vault, VaultError,
+    backup, browser, clipboard, connect_hardware_key, default_hardware_method, generate_passphrase,
+    generate_password_with, health, location, totp,
 };
 
 mod theme;
@@ -36,7 +38,7 @@ const MIN_MASTER_LENGTH: usize = 12;
 const HIDDEN: &str = "••••••••••••";
 
 // The top bar and the browser extension pop-up just fit in this.
-const FULL_MIN_SIZE: [f32; 2] = [760.0, 520.0];
+const FULL_MIN_SIZE: [f32; 2] = points(settings::SMALLEST_WINDOW);
 
 const LAST_TRY: Duration = Duration::from_secs(3);
 
@@ -202,10 +204,11 @@ fn main() -> eframe::Result {
     // An optional file name after the program name picks the vault file.
     let startup = location::startup(std::env::args_os().nth(1).map(PathBuf::from));
     let vault_path = startup.vault.display().to_string();
+    let settings = Settings::load(&location::data_dir());
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Password Manager")
-        .with_inner_size([900.0, 600.0])
+        .with_inner_size(points(settings.window))
         .with_min_inner_size(FULL_MIN_SIZE)
         .with_icon(egui::IconData {
             rgba: password_manager::logo::rgba(256),
@@ -237,6 +240,7 @@ fn main() -> eframe::Result {
             let mut app = App::new(creation.egui_ctx.clone(), vault_path);
             app.moved_notice = startup.message;
             app.others = startup.others;
+            app.use_settings(settings);
             // The tray icon has to be made on the window's own thread.
             #[cfg(windows)]
             {
@@ -247,6 +251,10 @@ fn main() -> eframe::Result {
     )
 }
 
+const fn points(size: [u32; 2]) -> [f32; 2] {
+    [size[0] as f32, size[1] as f32]
+}
+
 // The app's state: everything the window needs to remember between redraws.
 
 struct App {
@@ -254,6 +262,12 @@ struct App {
     vault_path: String,
     backup_dir: PathBuf,
     data_dir: PathBuf,
+    settings: Settings,
+    // What the settings file holds, or would if it could be written.
+    saved_settings: Settings,
+    // Choices that may still be changing, such as while a slider is dragged.
+    unsaved_settings: Option<(Settings, Instant)>,
+    settings_error: Option<String>,
     // Why the last save has no backup. Stays until a save has one.
     backup_warning: Option<String>,
     moved_notice: Option<String>,
@@ -334,6 +348,8 @@ struct LockedBackups {
 struct LockScreen {
     master: Zeroizing<String>,
     confirm: Zeroizing<String>,
+    // The options of a suggested passphrase, while it is what the first box holds.
+    suggested: Option<PassphraseOptions>,
     use_hardware_key: bool,
     error: Option<String>,
     notice: Option<String>,
@@ -353,6 +369,7 @@ struct MainScreen {
     change_master: Option<ChangeMaster>,
     health: Option<HealthView>,
     connector_panel: bool,
+    settings_panel: bool,
     extension_saved: Option<(ExtensionFlavor, PathBuf)>,
     // Counting the logins decrypts every backup, so this is made once, when the
     // pop-up opens.
@@ -386,6 +403,7 @@ struct ChangeMaster {
     current: Zeroizing<String>,
     new: Zeroizing<String>,
     confirm: Zeroizing<String>,
+    suggested: Option<PassphraseOptions>,
     has_focus: bool,
     error: Option<String>,
     step: ChangeStep,
@@ -477,9 +495,6 @@ struct Editor {
     entry: Entry,
     show_password: bool,
     show_totp: bool,
-    generate_length: usize,
-    gen_digits: bool,
-    gen_symbols: bool,
     error: Option<String>,
     // What a save that failed tried to write. It gets one more try before the
     // idle lock.
@@ -548,6 +563,8 @@ enum Action {
     ShowHealth,
     HideHealth,
     CheckBreaches,
+    ShowSettings,
+    HideSettings,
     ShowConnectorPanel,
     HideConnectorPanel,
     StartConnector,
@@ -570,8 +587,6 @@ enum Action {
 const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
 #[cfg(windows)]
 const FLYOUT_MIN_SIZE: [f32; 2] = [300.0, 340.0];
-#[cfg(any(windows, test))]
-const FULL_SIZE: [f32; 2] = [900.0, 600.0];
 
 // What the title bar and the edges add on Windows 11, until it can be measured.
 #[cfg(windows)]
@@ -605,9 +620,13 @@ fn flyout_position(work: egui::Rect, window: egui::Vec2) -> egui::Pos2 {
 // The size and the place of the full app: in the middle, and shorter if the
 // screen has no room for all of it. `frame` is the title bar and the edges.
 #[cfg(any(windows, test))]
-fn full_placement(work: egui::Rect, frame: egui::Vec2) -> (egui::Vec2, egui::Pos2) {
+fn full_placement(
+    work: egui::Rect,
+    frame: egui::Vec2,
+    wanted: egui::Vec2,
+) -> (egui::Vec2, egui::Pos2) {
     let room = (work.size() - frame).max(FULL_MIN_SIZE.into());
-    let size = egui::Vec2::from(FULL_SIZE).min(room);
+    let size = wanted.min(room);
     (size, (work.center() - (size + frame) / 2.0).max(work.min))
 }
 
@@ -619,6 +638,10 @@ impl App {
             vault_path,
             backup_dir: backup::default_dir(),
             data_dir: location::data_dir(),
+            settings: Settings::default(),
+            saved_settings: Settings::default(),
+            unsaved_settings: None,
+            settings_error: None,
             backup_warning: None,
             moved_notice: None,
             others: Vec::new(),
@@ -643,6 +666,33 @@ impl App {
             #[cfg(windows)]
             compact: true,
         }
+    }
+
+    fn use_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+        self.saved_settings = settings;
+        set_theme(&self.ctx, settings.theme);
+    }
+
+    // Saves a changed choice once it has settled. A file that can't be written is
+    // tried again at the next change, and until then the choice holds for this run.
+    fn keep_settings(&mut self, now: Instant, closing: bool) {
+        const SETTLED: Duration = Duration::from_millis(500);
+        if self.settings == self.saved_settings {
+            self.unsaved_settings = None;
+            return;
+        }
+        let since = match self.unsaved_settings {
+            Some((settings, since)) if settings == self.settings => since,
+            _ => now,
+        };
+        self.unsaved_settings = Some((self.settings, since));
+        if !closing && now.saturating_duration_since(since) < SETTLED {
+            return;
+        }
+        self.unsaved_settings = None;
+        self.saved_settings = self.settings;
+        self.settings_error = self.settings.save(&self.data_dir).err().map(|e| e.to_string());
     }
 
     fn locked_backups(&mut self) -> Rc<Listing> {
@@ -847,8 +897,10 @@ impl App {
         use egui::ViewportCommand;
         self.compact = false;
         self.lock_screen.focus_password = true;
-        let placement = Self::room_on_screen(ctx).map(|(work, frame)| full_placement(work, frame));
-        let size = placement.map_or(FULL_SIZE.into(), |(size, _)| size);
+        let wanted = egui::Vec2::from(points(self.settings.window));
+        let placement =
+            Self::room_on_screen(ctx).map(|(work, frame)| full_placement(work, frame, wanted));
+        let size = placement.map_or(wanted, |(size, _)| size);
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(FULL_MIN_SIZE.into()));
@@ -912,6 +964,7 @@ impl App {
 
         let master = std::mem::take(&mut screen.master);
         screen.confirm = Zeroizing::default();
+        screen.suggested = None;
         let use_key = screen.use_hardware_key;
         let message = if use_key {
             "Setting up your password file. If your security key is blinking, touch it."
@@ -1146,18 +1199,26 @@ impl App {
                         response.request_focus();
                         screen.focus_password = false;
                     }
+                    let LockScreen { master, confirm, suggested, .. } = screen;
+                    if response.changed() {
+                        *suggested = None;
+                    }
+                    let options = self.settings.generator.passphrase();
+                    suggest_ui(ui, !busy, options, suggested, master, confirm);
                     ui.label(theme::strong("Type it again"));
                     let response = secret_box(ui, !busy, &mut screen.confirm, true, width, "");
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         create_clicked = true;
                     }
-                    theme::hint(
-                        ui,
-                        format!(
-                            "At least {MIN_MASTER_LENGTH} characters. A few random words work \
-                             well. There's no way to recover it if you forget it."
-                        ),
-                    );
+                    if screen.suggested.is_none() {
+                        theme::hint(
+                            ui,
+                            format!(
+                                "At least {MIN_MASTER_LENGTH} characters. A few random words work \
+                                 well. There's no way to recover it if you forget it."
+                            ),
+                        );
+                    }
                     if HARDWARE_KEY_SUPPORTED {
                         ui.add_enabled(
                             !busy,
@@ -1434,7 +1495,15 @@ impl App {
         // Split `self` into its parts, so we can use the vault and the screen
         // state at the same time.
         let App {
-            session, main_screen: screen, copied, connector, backup_warning, sync_token, ..
+            session,
+            main_screen: screen,
+            copied,
+            connector,
+            backup_warning,
+            sync_token,
+            settings,
+            settings_error,
+            ..
         } = self;
         let Some(session) = session.as_mut() else {
             return;
@@ -1449,6 +1518,7 @@ impl App {
         let asking = screen.confirm_delete.is_some()
             || screen.import.is_some()
             || screen.connector_panel
+            || screen.settings_panel
             || screen.change_master.is_some()
             || screen.replaced.is_some()
             || screen.restore_panel.is_some()
@@ -1641,7 +1711,7 @@ impl App {
             if let Some(hv) = screen.health.as_ref() {
                 health_ui(ui, hv, &mut actions);
             } else if let Some(editor) = screen.editor.as_mut() {
-                scrolled(ui, |ui| editor_ui(ui, editor, &mut actions));
+                scrolled(ui, |ui| editor_ui(ui, editor, &mut settings.generator, &mut actions));
             } else if let Some(entry) = screen.selected.as_deref().and_then(|name| vault.find(name))
             {
                 scrolled(ui, |ui| {
@@ -1777,11 +1847,22 @@ impl App {
             }
         }
 
+        // The settings pop-up.
+        if screen.settings_panel {
+            let closed = dialog(ui.ctx(), "settings", 440.0, "Settings", |ui| {
+                settings_ui(ui, settings, settings_error.as_deref(), &mut actions);
+            });
+            if closed {
+                screen.settings_panel = false;
+            }
+        }
+
         // The master password pop-up.
         if let Some(change) = &mut screen.change_master {
             let title = "Change master password";
             let closed = dialog(ui.ctx(), "change_master", 400.0, title, |ui| {
-                change_master_ui(ui, change, &mut actions);
+                let options = settings.generator.passphrase();
+                change_master_ui(ui, change, options, &mut actions);
             });
             if closed {
                 actions.push(Action::HideChangeMaster);
@@ -2079,6 +2160,7 @@ impl App {
         let current = std::mem::take(&mut form.current);
         let new = std::mem::take(&mut form.new);
         form.confirm = Zeroizing::default();
+        form.suggested = None;
         let method = vault.hardware_method_used();
         let message = match method {
             Some(_) => "Changing it. Touch your security key each time it blinks.",
@@ -2419,6 +2501,8 @@ impl App {
                 screen.health = Some(HealthView { report, breach: BreachStatus::Idle });
             }
             Action::HideHealth => screen.health = None,
+            Action::ShowSettings => screen.settings_panel = true,
+            Action::HideSettings => screen.settings_panel = false,
             Action::ShowConnectorPanel => screen.connector_panel = true,
             Action::HideConnectorPanel => screen.connector_panel = false,
             Action::StartConnector => match browser::BrowserConfig::load_or_create(&path) {
@@ -2572,6 +2656,15 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
 
+        #[cfg(windows)]
+        let full = !self.compact;
+        #[cfg(not(windows))]
+        let full = true;
+        if full && let Some(size) = ctx.input(|i| size_to_keep(i.viewport())) {
+            self.settings.window = size;
+        }
+        self.keep_settings(Instant::now(), ctx.input(|i| i.viewport().close_requested()));
+
         self.check_background_work();
         self.check_change_work();
         self.check_breach_work();
@@ -2618,6 +2711,25 @@ impl eframe::App for App {
     }
 }
 
+// The window's size, unless it is maximized or not the full window at the moment.
+fn size_to_keep(window: &egui::ViewportInfo) -> Option<[u32; 2]> {
+    if [window.maximized, window.minimized, window.fullscreen].contains(&Some(true)) {
+        return None;
+    }
+    let size = window.inner_rect?.size();
+    let size = [size.x.round() as u32, size.y.round() as u32];
+    let [width, height] = settings::SMALLEST_WINDOW;
+    (size[0] >= width && size[1] >= height).then_some(size)
+}
+
+fn set_theme(ctx: &egui::Context, theme: settings::Theme) {
+    ctx.set_theme(match theme {
+        settings::Theme::System => egui::ThemePreference::System,
+        settings::Theme::Light => egui::ThemePreference::Light,
+        settings::Theme::Dark => egui::ThemePreference::Dark,
+    });
+}
+
 // Pieces of the main screen
 
 // The things done once in a while. The arrow keys work in it, and Escape goes
@@ -2647,6 +2759,8 @@ fn more_menu(ui: &mut egui::Ui, connector_on: bool, actions: &mut Vec<Action>) {
         theme::divider(ui);
         item(ui, "Restore from backup", false, Action::ShowRestorePanel);
         item(ui, "Change master password", false, Action::ShowChangeMaster);
+        theme::divider(ui);
+        item(ui, "Settings", false, Action::ShowSettings);
     });
     if menu.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         response.request_focus();
@@ -2660,9 +2774,6 @@ impl Editor {
             original,
             show_password: false,
             show_totp: false,
-            generate_length: 20,
-            gen_digits: true,
-            gen_symbols: true,
             error: None,
             failed: None,
             focus_name: true,
@@ -2739,7 +2850,12 @@ fn top_label(ui: &mut egui::Ui, text: &str) {
     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| row_label(ui, text));
 }
 
-fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) {
+fn editor_ui(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    generator: &mut settings::Generator,
+    actions: &mut Vec<Action>,
+) {
     let heading = if editor.original.is_some() { "Edit login" } else { "New login" };
     page_header(
         ui,
@@ -2795,18 +2911,22 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
             if !editor.entry.password.is_empty() {
                 strength_meter(ui, health::password_strength(&editor.entry.password));
             }
-            // Two lines in a small window, so nothing is pushed off the side.
-            if width >= 430.0 {
-                ui.horizontal(|ui| {
-                    generate_controls(ui, editor);
-                    ui.add_space(theme::XS);
-                    generate_options(ui, editor);
-                });
-            } else {
-                ui.horizontal(|ui| generate_controls(ui, editor));
-                ui.horizontal(|ui| generate_options(ui, editor));
-            }
-            ui.add_space(theme::S);
+            ui.horizontal(|ui| {
+                if theme::button(ui, "Generate").clicked() {
+                    let new = match generator.kind {
+                        Kind::Password => {
+                            generate_password_with(generator.length, generator.password())
+                        }
+                        Kind::Words => generate_passphrase(generator.passphrase()),
+                    };
+                    // Wiped first, because growing leaves the old one behind.
+                    editor.entry.password.zeroize();
+                    editor.entry.password.push_str(&new);
+                }
+                kind_choice(ui, generator, width);
+            });
+            generator_options(ui, generator, width);
+            ui.add_space(theme::XS);
         });
         ui.end_row();
 
@@ -2855,21 +2975,181 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) 
     });
 }
 
-fn generate_controls(ui: &mut egui::Ui, editor: &mut Editor) {
-    if theme::button(ui, "Generate").clicked() {
-        let opts = PasswordOptions { digits: editor.gen_digits, symbols: editor.gen_symbols };
-        let new_password = generate_password_with(editor.generate_length, opts);
-        editor.entry.password.clear();
-        editor.entry.password.push_str(&new_password);
+// Room for the generator's options on one line. A small window gets two, so nothing
+// is pushed off the side.
+const ONE_LINE: f32 = 430.0;
+
+fn kind_choice(ui: &mut egui::Ui, generator: &mut settings::Generator, width: f32) {
+    let kinds =
+        [(Kind::Password, "Password", "Random characters"), (Kind::Words, "Words", "Random words")];
+    theme::choice(ui, "kind", &mut generator.kind, &kinds);
+    if width >= ONE_LINE {
+        bits_label(ui, generator.bits());
     }
-    ui.spacing_mut().slider_width = 90.0;
-    ui.spacing_mut().interact_size.y = 28.0;
-    ui.add(egui::Slider::new(&mut editor.generate_length, 8..=64).text("chars"));
 }
 
-fn generate_options(ui: &mut egui::Ui, editor: &mut Editor) {
-    ui.checkbox(&mut editor.gen_digits, "Digits");
-    ui.checkbox(&mut editor.gen_symbols, "Symbols");
+fn generator_options(ui: &mut egui::Ui, generator: &mut settings::Generator, width: f32) {
+    let one_line = width >= ONE_LINE;
+    let words = generator.kind == Kind::Words;
+    let boxes = |ui: &mut egui::Ui, generator: &mut settings::Generator| {
+        if words {
+            ui.checkbox(&mut generator.capitals, "Capitals");
+            ui.checkbox(&mut generator.number, "Number");
+        } else {
+            ui.checkbox(&mut generator.digits, "Digits");
+            ui.checkbox(&mut generator.symbols, "Symbols");
+        }
+    };
+    let row = |ui: &mut egui::Ui, content: &mut dyn FnMut(&mut egui::Ui)| {
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 28.0;
+            ui.horizontal(content);
+        });
+    };
+    row(ui, &mut |ui| {
+        if words {
+            words_slider(ui, &mut generator.words);
+        } else {
+            let lengths = 8..=settings::LONGEST_PASSWORD;
+            short_slider(ui, egui::Slider::new(&mut generator.length, lengths).text("chars"));
+        }
+        if one_line {
+            ui.add_space(theme::XS);
+            boxes(ui, generator);
+        }
+    });
+    if !one_line {
+        row(ui, &mut |ui| boxes(ui, generator));
+    }
+    if words {
+        ui.horizontal(|ui| {
+            let separators = [
+                (Separator::Dash, "-", "Dash"),
+                (Separator::Dot, ".", "Dot"),
+                (Separator::Underscore, "_", "Underscore"),
+                (Separator::Space, "space", "Space"),
+            ];
+            theme::choice(ui, "separator", &mut generator.separator, &separators);
+            ui.label(theme::small(ui, "between words"));
+        });
+    }
+    if !one_line {
+        bits_label(ui, generator.bits());
+    }
+}
+
+fn short_slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) {
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = 90.0;
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.add(slider);
+    });
+}
+
+fn words_slider(ui: &mut egui::Ui, words: &mut usize) {
+    short_slider(ui, egui::Slider::new(words, MIN_WORDS..=MAX_WORDS).text("words"));
+}
+
+// Rounded down, so that it never promises more than there is.
+fn bits_label(ui: &mut egui::Ui, bits: f64) {
+    ui.label(theme::small(ui, format!("About {} bits", bits.floor()))).on_hover_text(
+        "How hard it is to guess what these options make, even for someone who knows the options. \
+         Every bit doubles the number of guesses.",
+    );
+}
+
+fn settings_ui(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    error: Option<&str>,
+    actions: &mut Vec<Action>,
+) {
+    ui.label(theme::strong("Theme"));
+    let themes = [
+        (settings::Theme::System, "System", "Same as the system"),
+        (settings::Theme::Light, "Light", "Light"),
+        (settings::Theme::Dark, "Dark", "Dark"),
+    ];
+    if theme::choice(ui, "theme", &mut settings.theme, &themes) {
+        set_theme(ui.ctx(), settings.theme);
+    }
+    ui.add_space(theme::S);
+
+    ui.label(theme::strong("Password generator"));
+    let width = ui.available_width();
+    ui.horizontal(|ui| kind_choice(ui, &mut settings.generator, width));
+    generator_options(ui, &mut settings.generator, width);
+    ui.add_space(theme::S);
+
+    theme::divider(ui);
+    theme::hint(
+        ui,
+        "pm also remembers the size of this window. These choices are in settings.json, apart \
+         from your passwords, and nothing in it is secret.",
+    );
+    theme::hint(ui, "The word list is by EFF, used under CC BY 3.0.");
+    if let Some(error) = error {
+        let text = format!(
+            "Couldn't save your choices, so they last until you quit pm: {}",
+            sentence(error)
+        );
+        theme::banner(ui, theme::Tone::Warn, text);
+    }
+    ui.add_space(theme::XS);
+    if theme::button(ui, "Close").clicked() {
+        actions.push(Action::HideSettings);
+    }
+}
+
+// Offers a passphrase for a new master password. It goes in the first box only: typing
+// it again is what shows that it was written down right. The number of words is not
+// saved, because the settings file shouldn't say anything about a master password.
+fn suggest_ui(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    options: PassphraseOptions,
+    suggested: &mut Option<PassphraseOptions>,
+    master: &mut Zeroizing<String>,
+    confirm: &mut Zeroizing<String>,
+) {
+    let mut again = false;
+    if let Some(options) = suggested {
+        let p = theme::palette(ui);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Not selectable, because egui would leave a copy on the clipboard.
+                let phrase = egui::RichText::new(master.as_str()).monospace().size(15.0);
+                ui.add(egui::Label::new(phrase).selectable(false).wrap());
+                strength_meter(ui, health::password_strength(master));
+                bits_label(ui, options.bits());
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        let before = options.words;
+                        words_slider(ui, &mut options.words);
+                        again = options.words != before;
+                        again |= theme::button(ui, "Another").clicked();
+                    });
+                });
+            });
+        theme::banner(
+            ui,
+            theme::Tone::Warn,
+            "Write it down and keep it somewhere safe. If you lose it, nobody can recover it or \
+             your passwords.",
+        );
+    } else if ui.add_enabled(enabled, theme::pill("Suggest a passphrase")).clicked() {
+        *suggested = Some(PassphraseOptions { words: options.words.max(6), ..options });
+        again = true;
+    }
+    if again && let Some(options) = *suggested {
+        *master = generate_passphrase(options);
+        *confirm = Zeroizing::default();
+    }
 }
 
 // Letters, digits and symbols each get a color, so a password that has to be
@@ -3824,7 +4104,12 @@ fn with_new_master(
     Ok(vault)
 }
 
-fn change_master_ui(ui: &mut egui::Ui, change: &mut ChangeMaster, actions: &mut Vec<Action>) {
+fn change_master_ui(
+    ui: &mut egui::Ui,
+    change: &mut ChangeMaster,
+    options: PassphraseOptions,
+    actions: &mut Vec<Action>,
+) {
     if let ChangeStep::Changed(old) = &change.step {
         old_copies_ui(ui, old, actions);
         return;
@@ -3840,19 +4125,25 @@ fn change_master_ui(ui: &mut egui::Ui, change: &mut ChangeMaster, actions: &mut 
     }
     ui.add_space(theme::XS);
     ui.label(theme::strong("New master password"));
-    secret_box(ui, !busy, &mut change.new, true, width, "");
+    if secret_box(ui, !busy, &mut change.new, true, width, "").changed() {
+        change.suggested = None;
+    }
+    let ChangeMaster { new, confirm, suggested, .. } = change;
+    suggest_ui(ui, !busy, options, suggested, new, confirm);
     ui.label(theme::strong("Type the new one again"));
     let last = secret_box(ui, !busy, &mut change.confirm, true, width, "");
     if last.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         submit = true;
     }
-    theme::hint(
-        ui,
-        format!(
-            "At least {MIN_MASTER_LENGTH} characters. There's no way to recover it if you forget \
-             it."
-        ),
-    );
+    if change.suggested.is_none() {
+        theme::hint(
+            ui,
+            format!(
+                "At least {MIN_MASTER_LENGTH} characters. There's no way to recover it if you \
+                 forget it."
+            ),
+        );
+    }
     if let Some(error) = &change.error {
         theme::banner(ui, theme::Tone::Error, error);
     }
@@ -4367,9 +4658,9 @@ mod tests {
     use password_manager::{DEFAULT_IDLE_TIMEOUT, Entry, KdfParams, Session, Vault};
 
     use super::{
-        Action, BreachStatus, ChangeStep, Copied, Feedback, Finder, Force, ImportView, LastCopy,
-        SyncOutcome, SyncReply, SyncStatus, breach_result_line, browser, egui, run_sync_once, sync,
-        sync_reply_for,
+        Action, BreachStatus, ChangeStep, Copied, Feedback, Finder, Force, ImportView, Kind,
+        LastCopy, Settings, SyncOutcome, SyncReply, SyncStatus, breach_result_line, browser, egui,
+        run_sync_once, settings, sync, sync_reply_for,
     };
 
     #[test]
@@ -4622,14 +4913,15 @@ mod tests {
 
     #[test]
     fn the_full_app_is_never_behind_the_taskbar() {
-        use super::{FULL_SIZE, egui, full_placement};
+        use super::{egui, full_placement};
+        const FULL_SIZE: [f32; 2] = [900.0, 600.0];
         let frame = egui::vec2(16.0, 39.0);
         // A 1920x1080 screen at 100, 150 and 175 percent.
         for (width, height, fits) in
             [(1920.0, 1032.0, true), (1280.0, 672.0, true), (1097.0, 569.0, false)]
         {
             let work = work_area(width, height);
-            let (size, position) = full_placement(work, frame);
+            let (size, position) = full_placement(work, frame, FULL_SIZE.into());
             let placed = egui::Rect::from_min_size(position, size + frame);
             assert!(work.contains_rect(placed), "{placed:?} in {work:?}");
             assert_eq!(size == egui::Vec2::from(FULL_SIZE), fits);
@@ -4694,7 +4986,7 @@ mod tests {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(860.0, 560.0),
+                egui::vec2(900.0, 600.0),
             )),
             time: Some(ctx.input(|i| i.time) + secs),
             events,
@@ -5254,7 +5546,7 @@ mod tests {
         for event in [None, tab(), all(), tab(), all(), None, tab(), None] {
             let input = egui::RawInput { events: Vec::from_iter(event), ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
-                super::editor_ui(ui, &mut editor, &mut Vec::new());
+                super::editor_ui(ui, &mut editor, &mut Default::default(), &mut Vec::new());
             });
             output.textures_delta.clear();
             settled.extend(output.platform_output.commands.into_iter().filter_map(|c| match c {
@@ -5338,7 +5630,7 @@ mod tests {
         for _ in 0..3 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 super::details_ui(ui, &entry, &mut false, None, &mut Vec::new());
-                super::editor_ui(ui, &mut editor, &mut Vec::new());
+                super::editor_ui(ui, &mut editor, &mut Default::default(), &mut Vec::new());
                 super::finder_ui(ui, &mut finder, &vault, None, &mut Vec::new());
             });
             output.textures_delta.clear();
@@ -5844,7 +6136,7 @@ mod tests {
             for event in [None, tab, Some(select), Some(egui::Event::Copy)] {
                 let input = egui::RawInput { events: Vec::from_iter(event), ..Default::default() };
                 let mut output = ctx.run_ui(input, |ui| {
-                    super::editor_ui(ui, &mut editor, &mut actions);
+                    super::editor_ui(ui, &mut editor, &mut Default::default(), &mut actions);
                 });
                 output.textures_delta.clear();
                 seen.extend(output.platform_output.commands.into_iter().filter_map(|c| match c {
@@ -6411,5 +6703,135 @@ mod tests {
     fn the_last_five_seconds_of_a_code_look_different() {
         let ring = |seconds| super::theme::running_out(seconds);
         assert!(!ring(30) && !ring(6) && ring(5) && ring(1));
+    }
+
+    fn press_on(app: &mut super::App, label: &str) {
+        screen_text(app);
+        let texts = frame(app, 0.1, vec![]);
+        let at = texts.iter().rfind(|(text, _)| text == label);
+        let at = at.unwrap_or_else(|| panic!("no {label} in {texts:?}")).1.center();
+        for event in click(at) {
+            frame(app, 0.1, vec![event]);
+        }
+    }
+
+    #[test]
+    fn the_generator_makes_words_or_characters_and_shows_what_they_are_worth() {
+        let mut app = open_app("words", &["Email"]);
+        app.apply(Action::Edit("Email".into()));
+        assert!(screen_text(&mut app).contains("About 123 bits"));
+        press_on(&mut app, "Generate");
+        let typed =
+            |app: &super::App| app.main_screen.editor.as_ref().unwrap().entry.password.clone();
+        assert_eq!(typed(&app).len(), 20);
+
+        press_on(&mut app, "Words");
+        assert_eq!(app.settings.generator.kind, Kind::Words);
+        press_on(&mut app, "Generate");
+        assert!(typed(&app).matches('-').count() >= 5, "{}", typed(&app));
+        let text = screen_text(&mut app);
+        assert!(text.contains("About 77 bits") && text.contains("very strong"), "got: {text}");
+    }
+
+    #[test]
+    fn a_choice_is_saved_once_it_has_settled() {
+        let mut app = open_app("settings-save", &[]);
+        let file = app.data_dir.join(settings::FILE_NAME);
+        app.apply(Action::ShowSettings);
+        press_on(&mut app, "Light");
+        assert_eq!(app.ctx.theme(), egui::Theme::Light);
+
+        let now = Instant::now();
+        app.keep_settings(now, false);
+        app.settings.generator.length = 21;
+        app.keep_settings(now + Duration::from_millis(400), false);
+        app.keep_settings(now + Duration::from_millis(800), false);
+        assert!(!file.exists(), "it was still changing");
+        app.keep_settings(now + Duration::from_millis(900), false);
+        assert_eq!(Settings::load(&app.data_dir), app.settings);
+
+        app.settings.generator.length = 22;
+        app.keep_settings(now, true);
+        assert_eq!(Settings::load(&app.data_dir).generator.length, 22, "closing doesn't wait");
+    }
+
+    #[test]
+    fn settings_that_cannot_be_saved_hold_until_the_app_ends() {
+        let mut app = open_app("settings-stuck", &["Email"]);
+        // A file where the folder should be.
+        std::fs::write(&app.data_dir, "").unwrap();
+        app.settings.window = [1000, 700];
+        app.keep_settings(Instant::now(), true);
+        assert_eq!(app.settings.window, [1000, 700]);
+        assert_eq!(app.settings, app.saved_settings, "it doesn't keep trying");
+        app.apply(Action::ShowSettings);
+        assert!(screen_text(&mut app).contains("Couldn't save your choices"));
+    }
+
+    #[test]
+    fn only_the_size_of_the_ordinary_full_window_is_kept() {
+        let sized = |width, height| egui::ViewportInfo {
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(-20.0, 5.0),
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(super::size_to_keep(&sized(1100.4, 699.6)), Some([1100, 700]));
+        assert_eq!(super::size_to_keep(&sized(super::FLYOUT_SIZE[0], super::FLYOUT_SIZE[1])), None);
+        assert_eq!(super::size_to_keep(&sized(0.0, 0.0)), None);
+        assert_eq!(super::size_to_keep(&egui::ViewportInfo::default()), None);
+        let maximized = egui::ViewportInfo { maximized: Some(true), ..sized(1920.0, 1000.0) };
+        assert_eq!(super::size_to_keep(&maximized), None);
+    }
+
+    #[test]
+    fn a_suggested_master_password_has_to_be_typed_again() {
+        let mut app = temp_app("suggest");
+        app.settings.generator.words = 4;
+        press_on(&mut app, "Suggest a passphrase");
+        let phrase = app.lock_screen.master.clone();
+        assert!(phrase.matches('-').count() >= 5, "never under six words: {}", *phrase);
+        assert!(app.lock_screen.confirm.is_empty());
+        let text = screen_text(&mut app);
+        assert!(text.contains(phrase.as_str()) && text.contains("nobody can recover it"));
+        assert_eq!(app.settings.generator.words, 4, "not a word about it in the settings");
+
+        app.start_create(&app.ctx.clone());
+        let error = app.lock_screen.error.clone().unwrap();
+        assert!(error.contains("don't match"), "got: {error}");
+
+        press_on(&mut app, "Another");
+        assert_ne!(*app.lock_screen.master, *phrase);
+        // Typing something else in the first box is no suggestion any more.
+        let boxes = frame(&mut app, 0.1, vec![]);
+        let label = boxes.iter().find(|(text, _)| text == "Choose a master password").unwrap().1;
+        for event in click(label.left_bottom() + egui::vec2(40.0, 25.0)) {
+            frame(&mut app, 0.1, vec![event]);
+        }
+        frame(&mut app, 0.1, vec![egui::Event::Text("x".into())]);
+        assert!(app.lock_screen.suggested.is_none());
+
+        press_on(&mut app, "Suggest a passphrase");
+        app.lock_screen.confirm = app.lock_screen.master.clone();
+        app.start_create(&app.ctx.clone());
+        assert!(app.lock_screen.master.is_empty() && app.lock_screen.suggested.is_none());
+        app.lock(None);
+    }
+
+    #[test]
+    fn a_new_master_password_can_be_a_suggested_one() {
+        let mut app = open_app("suggest-change", &["Email"]);
+        app.apply(Action::ShowChangeMaster);
+        press_on(&mut app, "Suggest a passphrase");
+        let form = app.main_screen.change_master.as_mut().unwrap();
+        let phrase = form.new.clone();
+        assert!(form.confirm.is_empty() && phrase.len() > 20);
+        form.current.push_str(MASTER);
+        form.confirm.push_str(&phrase);
+        app.apply(Action::ChangeMaster);
+        wait_for_change(&mut app);
+        assert!(opens_with(&app, &phrase));
+        assert!(!screen_text(&mut app).contains(phrase.as_str()));
     }
 }

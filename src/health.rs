@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha1::{Digest, Sha1};
 use zeroize::Zeroizing;
 
+use crate::generator::{word_at, word_bits};
 use crate::vault::Entry;
 
 pub const OLD_AFTER_SECS: u64 = 365 * 24 * 60 * 60;
@@ -38,10 +39,98 @@ impl Strength {
 }
 
 pub fn password_strength(password: &str) -> Strength {
-    let len = password.chars().count();
-    if len < 8 {
+    if password.chars().count() < 8 {
         return Strength::VeryWeak;
     }
+    match words_in(password) {
+        Words::Listed(bits) => strength_of(bits),
+        Words::Unlisted => character_strength(password).min(Strength::Fair),
+        Words::None => character_strength(password),
+    }
+}
+
+// Four random words are fair, five strong and six very strong.
+fn strength_of(bits: f64) -> Strength {
+    match bits {
+        ..30.0 => Strength::VeryWeak,
+        30.0..50.0 => Strength::Weak,
+        50.0..64.0 => Strength::Fair,
+        64.0..77.0 => Strength::Strong,
+        _ => Strength::VeryStrong,
+    }
+}
+
+enum Words {
+    // Nothing but words from the generator's list, digits and symbols. The figure
+    // is for words picked at random.
+    Listed(f64),
+    // It looks like a phrase, but other words are in it. Random or a well-known
+    // line: there is no way to tell.
+    Unlisted,
+    None,
+}
+
+// Length says little about a password made of words, because an attacker tries whole
+// words, not letters.
+fn words_in(password: &str) -> Words {
+    let text = Zeroizing::new(password.to_ascii_lowercase());
+    let mut rest = text.as_str();
+    let mut words = Vec::new();
+    let mut symbols = Vec::new();
+    let mut digits = 0;
+    let mut unlisted = false;
+    let mut last = None;
+    while let Some(c) = rest.chars().next() {
+        let length = if let Some(length) = word_at(rest) {
+            // A repeated word is no new guess.
+            if !words.contains(&&rest[..length]) {
+                words.push(&rest[..length]);
+            }
+            length
+        } else if c.is_alphabetic() {
+            unlisted = true;
+            rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len())
+        } else {
+            if c.is_ascii_digit() {
+                // The next of 1234 or 1111 is no guess either.
+                let step = last.map(|last| (c as i32 - last as i32).abs());
+                digits += usize::from(!matches!(step, Some(0 | 1)));
+            } else if !symbols.contains(&c) {
+                symbols.push(c);
+            }
+            c.len_utf8()
+        };
+        last = Some(c);
+        rest = &rest[length..];
+    }
+    if unlisted {
+        let one_separator = symbols.len() == 1 || symbols.contains(&' ');
+        let phrase = digits == 0 && one_separator && reads_as_words(password);
+        return if phrase { Words::Unlisted } else { Words::None };
+    }
+    if words.is_empty() {
+        return Words::None;
+    }
+    // The first symbol is what separates the words.
+    let extra = symbols.len().saturating_sub(1) as f64;
+    Words::Listed(words.len() as f64 * word_bits() + digits as f64 * 10f64.log2() + extra * 4.0)
+}
+
+// Lower case, UPPER CASE or Capitalized, and more than one of them. Random letters
+// are rarely all like that.
+fn reads_as_words(password: &str) -> bool {
+    let mut runs = password.split(|c: char| !c.is_alphabetic()).filter(|run| !run.is_empty());
+    runs.clone().count() > 1
+        && runs.all(|run| {
+            let lower = |c: char| !c.is_uppercase();
+            run.chars().skip(1).all(lower) || run.chars().all(char::is_uppercase)
+        })
+}
+
+// A rough guide for everything else: how long it is and how many kinds of character
+// it has.
+fn character_strength(password: &str) -> Strength {
+    let len = password.chars().count();
 
     let mut classes = 0;
     if password.chars().any(|c| c.is_ascii_lowercase()) {
@@ -394,10 +483,10 @@ mod tests {
     fn simple_but_long_enough_is_weak_not_very_weak() {
         // 8 chars, two classes (upper + lower): one length point + one class
         // point = 2 = Weak.
-        assert_eq!(password_strength("Password"), Strength::Weak);
-        assert!(password_strength("Password").is_weak());
-        // All-lower-case "password" has only one class, so it's very weak.
-        assert_eq!(password_strength("password"), Strength::VeryWeak);
+        assert_eq!(password_strength("Pqsswyrd"), Strength::Weak);
+        assert!(password_strength("Pqsswyrd").is_weak());
+        // All lower case has only one class, so it's very weak.
+        assert_eq!(password_strength("pqsswyrd"), Strength::VeryWeak);
     }
 
     #[test]
@@ -414,6 +503,78 @@ mod tests {
         let s = password_strength("Abcdefghijkl");
         assert_eq!(s, Strength::Fair);
         assert!(!s.is_weak());
+    }
+
+    #[test]
+    fn a_passphrase_is_rated_by_its_words() {
+        use Strength::*;
+        let words = ["abacus", "yo-yo", "zoom", "relic", "drop-down", "Ferret", "mossy", "gulp"];
+        for separator in ["-", " ", ".", "_", ""] {
+            for (count, expected) in [(2, VeryWeak), (3, Weak), (4, Fair), (5, Strong)] {
+                let phrase = words[..count].join(separator);
+                assert_eq!(password_strength(&phrase), expected, "{phrase}");
+                assert_eq!(password_strength(&phrase.to_uppercase()), expected, "{phrase}");
+            }
+            for count in 6..=8 {
+                assert_eq!(password_strength(&words[..count].join(separator)), VeryStrong);
+            }
+        }
+        assert_eq!(password_strength("Abacus-Yo-yo7-Zoom-Relic"), Fair);
+    }
+
+    #[test]
+    fn a_poor_passphrase_is_not_called_strong() {
+        for poor in [
+            "Password1234",
+            "Abacus12345!",
+            "zoom zoom zoom zoom zoom zoom",
+            "password-password-1111111111",
+            "battery staple 2024",
+        ] {
+            assert!(password_strength(poor).is_weak(), "{poor}");
+        }
+        // Made up by a person, or a line from somewhere.
+        for unknown in
+            ["i love my dog so much", "Correct Horse Battery Staple", "to be, or not to be"]
+        {
+            assert_eq!(password_strength(unknown), Strength::Fair, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn random_letters_are_not_mistaken_for_words() {
+        for random in ["tadwyx-Hyqcuh-5mirfi", "kQzVbn-wLpTrx-GhJkMd", "Kf7!mQz2@xWr9_pLt4Vb"] {
+            assert_eq!(password_strength(random), Strength::VeryStrong, "{random}");
+        }
+        // Such as an app password. It may be lowered, but never to weak.
+        assert_eq!(password_strength("qzkv wmpt rxbn hjdl"), Strength::Fair);
+    }
+
+    #[test]
+    fn whatever_the_generator_makes_is_rated_by_its_figure() {
+        use crate::generator::*;
+        for words in MIN_WORDS..=MAX_WORDS {
+            for number in [false, true] {
+                let opts = PassphraseOptions { words, number, ..Default::default() };
+                for _ in 0..50 {
+                    let phrase = generate_passphrase(opts);
+                    let Words::Listed(bits) = words_in(&phrase) else {
+                        panic!("{} is from the list", *phrase);
+                    };
+                    // By chance a word can come twice, and that one counts less.
+                    let repeated = (0..=2).any(|n| {
+                        let expected = opts.bits() - f64::from(n) * word_bits();
+                        (expected - 4.0..=expected + 1e-6).contains(&bits)
+                    });
+                    assert!(repeated, "{} got {bits}", *phrase);
+                }
+                let expected = strength_of(opts.bits());
+                assert!(!expected.is_weak());
+            }
+        }
+        for _ in 0..200 {
+            assert!(password_strength(&generate_password(20)) >= Strength::Strong);
+        }
     }
 
     #[test]

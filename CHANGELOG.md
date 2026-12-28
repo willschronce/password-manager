@@ -41,9 +41,24 @@ fixes bump the last.
 - A 2FA code has a ring that empties as its time runs out. The ring and the seconds turn
   amber for the last five.
 - Search, lock, copy and show have small icons next to their words.
+- The strength rating looks at passwords made of words differently, in the login editor and
+  in **Health check**. With words from the generator's list it counts the different words,
+  so a word with a few digits after it is weak now, even if it was called strong before. A
+  phrase with other words in it is rated fair at most. Some logins you already have may show
+  up as weak.
+- `pm-cli generate` also prints the strength in bits, to standard error.
 
 ### Added
 
+- Passphrases. The generator can pick 4 to 10 random words from EFF's large word list, with
+  a dash, dot, underscore or space between them, and optional capitals and a number. It shows
+  how strong its passwords and passphrases are, in bits. `pm-cli generate --words` does the
+  same.
+- **Suggest a passphrase** when you choose a master password. You type it again yourself, so
+  write it down first.
+- **Settings** under **More**, with a light, dark or system theme. pm remembers it, along with
+  the generator's options and the size of the window, in `settings.json` next to the password
+  file. Nothing about your logins is in there.
 - Ctrl+K finds a login: type a few letters and press Enter to open it. Ctrl+U, Ctrl+P and
   Ctrl+T copy its username, password or 2FA code. They also work on the login that is
   open, and on the one picked in the tray window.
@@ -56,6 +71,11 @@ fixes bump the last.
 
 ### Fixed
 
+- On Windows, the tray window no longer covers the clock and the full app stays clear of
+  the taskbar.
+- Clicking the tray icon works when the window was minimized or maximized, and the cursor
+  is in the password box when it opens.
+- The app no longer shows a large window for a moment when it starts.
 - The memory used to work out the key from your master password is wiped afterwards.
 - If something else replaced the password file while `pm-cli connect` ran, the backup of
   the replaced file held no logins. Now it holds all of them.
