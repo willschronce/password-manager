@@ -1094,3 +1094,37 @@ fn help_describes_the_commands_and_options() {
     assert!(help(&["add", "--help"]).contains("only what you give here"));
     assert!(help(&["init", "--help"]).contains("there are backups"));
 }
+
+#[test]
+fn generate_prints_only_the_secret_to_standard_output() {
+    let nowhere = Path::new("not-used");
+    let made = pm(nowhere, &["generate"], "");
+    assert_eq!(text(&made.stdout).trim_end().len(), 20);
+    assert_eq!(text(&made.stderr).trim_end(), "About 123 bits of strength.");
+
+    let made = pm(nowhere, &["generate", "--words"], "");
+    let phrase = text(&made.stdout);
+    assert!(phrase.matches('-').count() >= 5 && phrase.lines().count() == 1, "got: {phrase}");
+    assert_eq!(text(&made.stderr).trim_end(), "About 77 bits of strength.");
+
+    let args = ["generate", "--words", "4", "--separator", "_", "--capitals", "--number"];
+    let made = pm(nowhere, &args, "");
+    let phrase = text(&made.stdout);
+    assert_eq!(phrase.matches('_').count(), 3, "got: {phrase}");
+    assert!(phrase.starts_with(|c: char| c.is_ascii_uppercase()));
+    assert_eq!(phrase.chars().filter(char::is_ascii_digit).count(), 1);
+
+    for wrong in [
+        &["generate", "--words", "3"][..],
+        &["generate", "--words", "11"],
+        &["generate", "--words", "6", "--length", "30"],
+        &["generate", "--words", "6", "--no-digits"],
+        &["generate", "--separator", "dot"],
+        &["generate", "--words", "6", "--separator", "x"],
+        &["generate", "--capitals"],
+    ] {
+        let refused = pm(nowhere, wrong, "");
+        assert_eq!(refused.status.code(), Some(2), "{wrong:?}");
+        assert!(refused.stdout.is_empty());
+    }
+}

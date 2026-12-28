@@ -18,9 +18,10 @@ use password_manager::browser::BrowserConfig;
 use password_manager::clipboard::{CLIPBOARD_CLEAR_AFTER, CopiedSecret};
 use password_manager::printable::printable;
 use password_manager::{
-    Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault, VaultError, backup, browser,
-    connect_hardware_key, default_hardware_method, generate_password, generate_password_with,
-    health, import, location, sync,
+    Entry, HardwareKey, KdfParams, MAX_WORDS, MIN_WORDS, PassphraseOptions, PasswordOptions,
+    Separator, Session, Vault, VaultError, backup, browser, connect_hardware_key,
+    default_hardware_method, generate_passphrase, generate_password, generate_password_with,
+    health, import, location, password_bits, sync,
 };
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -132,7 +133,13 @@ enum Command {
         #[arg(long, help = "Remove the saved two-factor key")]
         remove: bool,
     },
-    #[command(about = "Print a strong random password, without touching your saved ones")]
+    #[command(
+        about = "Print a strong random password or passphrase, without touching your saved ones",
+        long_about = "Print a strong random password or passphrase, without touching your saved \
+                      ones.\n\n\
+                      Its strength in bits goes to standard error, so a script that reads the \
+                      password doesn't get it. The word list is by EFF, used under CC BY 3.0."
+    )]
     Generate {
         #[arg(long, default_value_t = 20, help = "Its length, from 8 to 128")]
         length: usize,
@@ -140,6 +147,28 @@ enum Command {
         no_digits: bool,
         #[arg(long, help = "Leave symbols out")]
         no_symbols: bool,
+        #[arg(
+            long,
+            value_name = "COUNT",
+            num_args = 0..=1,
+            default_missing_value = "6",
+            value_parser = clap::value_parser!(u64).range(MIN_WORDS as u64..=MAX_WORDS as u64),
+            conflicts_with_all = ["length", "no_digits", "no_symbols"],
+            help = "Make a passphrase of 4 to 10 random words, 6 if you give no number"
+        )]
+        words: Option<u64>,
+        #[arg(
+            long,
+            requires = "words",
+            default_value = "dash",
+            value_parser = separator,
+            help = "What goes between the words: dash, space, dot or underscore"
+        )]
+        separator: Separator,
+        #[arg(long, requires = "words", help = "Start each word with a capital")]
+        capitals: bool,
+        #[arg(long, requires = "words", help = "Put a digit after one of the words")]
+        number: bool,
     },
     #[command(about = "Check your saved passwords for weak, reused or old ones")]
     Health {
@@ -196,6 +225,16 @@ enum Command {
     },
 }
 
+fn separator(text: &str) -> Result<Separator, String> {
+    match text {
+        "dash" | "-" => Ok(Separator::Dash),
+        "space" | " " => Ok(Separator::Space),
+        "dot" | "." => Ok(Separator::Dot),
+        "underscore" | "_" => Ok(Separator::Underscore),
+        _ => Err("use dash, space, dot or underscore".into()),
+    }
+}
+
 // Starting point
 
 fn main() -> ExitCode {
@@ -241,9 +280,24 @@ fn main() -> ExitCode {
         Command::Import { csv, yes } => run_import(&file, &mut input, csv, *yes),
         Command::Remove { name } => run_remove(&file, &mut input, name),
         Command::Totp { name, set, remove } => run_totp(&file, &mut input, name, *set, *remove),
-        Command::Generate { length, no_digits, no_symbols } => {
-            let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
-            println!("{}", generate_password_with(*length, opts).as_str());
+        Command::Generate { length, no_digits, no_symbols, words, separator, capitals, number } => {
+            let (made, bits) = match words {
+                Some(words) => {
+                    let opts = PassphraseOptions {
+                        words: *words as usize,
+                        separator: *separator,
+                        capitals: *capitals,
+                        number: *number,
+                    };
+                    (generate_passphrase(opts), opts.bits())
+                }
+                None => {
+                    let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
+                    (generate_password_with(*length, opts), password_bits(*length, opts))
+                }
+            };
+            println!("{}", made.as_str());
+            eprintln!("About {} bits of strength.", bits.floor());
             Ok(())
         }
         Command::Health { check_breaches } => run_health(&file, &mut input, *check_breaches),
