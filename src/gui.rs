@@ -216,6 +216,20 @@ fn main() -> eframe::Result {
             height: 256,
         });
 
+    // It opens as the tray window, so it starts in that place and size. Windows
+    // gives points here, because the window library turns scaling on later.
+    #[cfg(windows)]
+    let viewport = {
+        let viewport = viewport.with_inner_size(FLYOUT_SIZE).with_min_inner_size(FLYOUT_MIN_SIZE);
+        match work_area() {
+            Some(work) => {
+                let window = egui::Vec2::from(FLYOUT_SIZE) + egui::Vec2::from(USUAL_FRAME);
+                viewport.with_position(flyout_position(work, window))
+            }
+            None => viewport,
+        }
+    };
+
     let options = eframe::NativeOptions { viewport, ..Default::default() };
 
     eframe::run_native(
@@ -571,8 +585,15 @@ enum Action {
 
 #[cfg(any(windows, test))]
 const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
+#[cfg(windows)]
+const FLYOUT_MIN_SIZE: [f32; 2] = [300.0, 340.0];
 
-// The part of the main screen that the taskbar leaves free, in pixels.
+// What the title bar and the edges add on Windows 11, until it can be measured.
+#[cfg(windows)]
+const USUAL_FRAME: [f32; 2] = [16.0, 39.0];
+
+// The part of the main screen that the taskbar leaves free, in pixels once there
+// is a window.
 #[cfg(windows)]
 fn work_area() -> Option<egui::Rect> {
     #[link(name = "user32")]
@@ -850,7 +871,7 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         // The startup minimum is for the full app; the flyout is smaller, so
         // lower it first or the resize below is clamped.
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(300.0, 340.0)));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(FLYOUT_MIN_SIZE.into()));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
@@ -867,8 +888,7 @@ impl App {
     fn room_on_screen(ctx: &egui::Context) -> Option<(egui::Rect, egui::Vec2)> {
         let work = work_area()? / ctx.pixels_per_point();
         let rects = ctx.input(|i| i.viewport().outer_rect.zip(i.viewport().inner_rect));
-        let frame =
-            rects.map_or(egui::vec2(16.0, 39.0), |(outer, inner)| outer.size() - inner.size());
+        let frame = rects.map_or(USUAL_FRAME.into(), |(outer, inner)| outer.size() - inner.size());
         Some((work, frame))
     }
 
