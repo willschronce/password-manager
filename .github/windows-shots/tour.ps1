@@ -5,6 +5,8 @@ function Put($text) { if (Test-Path $json) { attrib -R $json }; [IO.File]::Write
 function Full { Press 'Open full app' | Out-Null; Nap 900 }
 function ToTray { [W]::PostMessage($script:h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Nap 1000 }
 function Quit {
+  # The tray window covers the pop-up with the icons, so that is opened again on top.
+  if ([W]::Overflow()) { $m = TaskbarButton '*hidden icons*'; $b = $m.Current.BoundingRectangle; [W]::Click([int]($b.X + $b.Width / 2), [int]($b.Y + $b.Height / 2)); Nap 900 }
   ClickTray -Right | Out-Null
   $m = [W]::Windows() | Where-Object { $_ -like '*#32768*' } | Select-Object -First 1
   if ($m -match '\[(-?\d+),(-?\d+) - (-?\d+),(-?\d+)') { [W]::Click([int]$Matches[1] + 50, [int]$Matches[4] - [int](14 * [W]::Dpi() / 96)) }
@@ -12,31 +14,13 @@ function Quit {
 }
 function DragTo($w, $h) {
   # By its corner, as a person would. The sizes are of the frame that can be seen.
-  $r = [W]::Frame($script:h); [W]::Drag($r.R - 2, $r.B - 2, $r.L + $w, $r.T + $h)
+  $r = [W]::Frame($script:h); [W]::Drag($r.R + 3, $r.B + 3, $r.L + $w, $r.T + $h)
 }
 function OpenSettings { Press 'More' | Out-Null; Press 'Settings' | Out-Null; Nap 500 }
 function System($light) { Theme $light; [W]::Broadcast('ImmersiveColorSet'); Nap 800 }
 
 Step 'the machine' { Say "resolution change: $([W]::Resolution(1920, 1080))"; Nap 2000 }
 System 0
-Step 'suggest a passphrase on the first run' {
-  Launch 'first'; Full; Shot 'suggest-1-before'
-  Press 'Suggest a passphrase' | Out-Null; Nap 600; Shot 'suggest-2-after'
-  Press 'Another' | Out-Null; Nap 500; Shot 'suggest-3-another'
-  $phrase = $null
-  foreach ($e in (Elements ($AE::FromHandle($script:h)))) { if ($e.Current.Name -match '^[a-z]+(-[a-z]+){5,}$') { $phrase = $e.Current.Name } }
-  Say "found the phrase: $([bool]$phrase), clipboard untouched: $((Clip) -eq '')"
-  if ($phrase) {
-    Dump ($AE::FromHandle($script:h)) 'set up'
-    $boxes = @(Elements ($AE::FromHandle($script:h)) | Where-Object { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit' })
-    $b = $boxes[1].Current.BoundingRectangle; [W]::Click([int]($b.X + 60), [int]($b.Y + $b.Height / 2)); Nap 300
-    [W]::Type($phrase); Nap 400; Shot 'suggest-4-typed'
-    [W]::Key($ENTER, $false); Nap 4000; Shot 'suggest-5-set-up'
-  }
-  Report 'after set up'
-}
-Stop-Pm
-Remove-Item $dir -Recurse -Force
 Step 'vault' { New-Item -ItemType Directory -Force $dir | Out-Null; & "$root\target\release\examples\shots_vault.exe" $file }
 
 foreach ($s in @(@(0, 100, 1240, 800, 1000, 700), @(2, 150, 1700, 940, 1300, 850))) {
@@ -59,7 +43,8 @@ foreach ($s in @(@(0, 100, 1240, 800, 1000, 700), @(2, 150, 1700, 940, 1300, 850
     Full; Report 'full after minimized'
     [W]::ShowWindow($script:h, 3) | Out-Null; Nap 1000; [W]::ShowWindow($script:h, 6) | Out-Null; Report 'maximized, then minimized'
     ClickTray | Out-Null; Report 'tray window after both'; Full; Report 'full after both'
-    [W]::ShowWindow($script:h, 3) | Out-Null; Nap 1000; Quit; Say "after quitting maximized: $(Saved)"
+    [W]::ShowWindow($script:h, 3) | Out-Null; Nap 1000; foreach ($i in 1..8) { [W]::ShowWindow($script:h, 9) | Out-Null; Nap 700; [W]::ShowWindow($script:h, 3) | Out-Null; Nap 700 }
+    Say "after maximizing often: $(Saved)"; Quit; Say "after quitting maximized: $(Saved)"
   }
   Stop-Pm
   Step "too large, $n" {
@@ -81,7 +66,7 @@ Step 'theme' {
   System 1
   Launch 'system light'; Unlock; Full; Report 'system light, no choice'
   OpenSettings; Shot 'theme-1-settings-light'
-  Press 'Dark' | Out-Null; Report 'chose dark'; Shot 'theme-2-dark-on-light-windows'
+  Press 'Dark' | Out-Null; Report 'chose dark'; [W]::Broadcast('Policy'); Report 'some other Windows setting changed'; Shot 'theme-2-dark-on-light-windows'
   System 0; Report 'windows went dark'; System 1; Report 'windows went light'
   Press 'Light' | Out-Null; Report 'chose light'; System 0; Report 'light on dark windows'; Shot 'theme-3-light-on-dark-windows'
   Press 'Same as*' | Out-Null; Report 'chose system'; Shot 'theme-4-system-dark'
@@ -117,13 +102,13 @@ foreach ($s in @(@(0, 100), @(2, 150))) {
   $n = $s[1]; [W]::Scale($s[0]) | Out-Null; Nap 2500
   Step "words, $n" {
     Put '{}'; Launch "words $n"; Unlock; Full
-    [W]::Key(0x4E, $true); Nap 600; Press 'Words' | Out-Null; Press 'Generate' | Out-Null; Press 'Show the password' | Out-Null
-    Nap 400; Shot "words-$n-editor"; Report 'words chosen'
-    foreach ($w in 'Capitals', 'Number', 'Dot') { Press $w | Out-Null }; Press 'Generate' | Out-Null; Shot "words-$n-options"
-    DragTo 300 300; Report 'smallest'; Shot "words-$n-smallest"
+    [W]::Key(0x4E, $true); Nap 600; Press 'Random words' | Out-Null; Press 'Generate' | Out-Null; Press 'Show the password' | Out-Null
+    Nap 2000; Shot "words-$n-editor"; Report 'words chosen'
+    foreach ($w in 'Capitals', 'Number', 'Dot') { Press $w | Out-Null }; Press 'Generate' | Out-Null; Nap 1500; Shot "words-$n-options"
+    DragTo 300 300; Report 'smallest'; Nap 1500; Shot "words-$n-smallest"
     Press 'Cancel' | Out-Null; OpenSettings; Shot "words-$n-settings"; [W]::Key($ESC, $false); Nap 400
     Press 'More' | Out-Null; Press 'Change master password' | Out-Null; Nap 400
-    Press 'Suggest a passphrase' | Out-Null; Nap 500; Shot "words-$n-change-master"; [W]::Key($ESC, $false); Nap 400
+    Press 'Suggest a passphrase' | Out-Null; Nap 2500; Shot "words-$n-change-master"; [W]::Key($ESC, $false); Nap 400
     Quit; Launch "words $n again"; Unlock; Full; [W]::Key(0x4E, $true); Nap 600; Shot "words-$n-restarted"
   }
   Stop-Pm
