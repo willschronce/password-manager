@@ -269,6 +269,8 @@ struct App {
     unsaved_settings: Option<(Settings, Instant)>,
     settings_error: Option<String>,
     size_watch: SizeWatch,
+    #[cfg(windows)]
+    title_bar_set: Option<Instant>,
     // Why the last save has no backup. Stays until a save has one.
     backup_warning: Option<String>,
     moved_notice: Option<String>,
@@ -609,6 +611,23 @@ fn work_area() -> Option<egui::Rect> {
         .then(|| egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)))
 }
 
+#[cfg(windows)]
+fn title_bar_is_dark(frame: &eframe::Frame) -> Option<bool> {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(window: isize, attribute: u32, value: *mut i32, size: u32) -> i32;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    let RawWindowHandle::Win32(window) = frame.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let (window, mut dark) = (window.hwnd.get(), 0);
+    let answer =
+        unsafe { DwmGetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut dark, 4) };
+    (answer == 0).then_some(dark != 0)
+}
+
 // Where the tray window goes: beside the clock, above the taskbar. `window`
 // includes the title bar and the edges Windows adds.
 #[cfg(any(windows, test))]
@@ -644,6 +663,8 @@ impl App {
             unsaved_settings: None,
             settings_error: None,
             size_watch: SizeWatch::default(),
+            #[cfg(windows)]
+            title_bar_set: None,
             backup_warning: None,
             moved_notice: None,
             others: Vec::new(),
@@ -852,6 +873,23 @@ impl App {
         // Keep getting woken while hidden so a tray click opens the window
         // without a noticeable delay.
         ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    // The window library gives the title bar the theme of Windows again after any
+    // change in the Windows settings, also when another one was picked here.
+    #[cfg(windows)]
+    fn keep_title_bar(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (theme, dark) = match self.settings.theme {
+            settings::Theme::System => return,
+            settings::Theme::Light => (egui::SystemTheme::Light, false),
+            settings::Theme::Dark => (egui::SystemTheme::Dark, true),
+        };
+        // Not more often, in case Windows doesn't do it.
+        let lately = self.title_bar_set.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        if !lately && title_bar_is_dark(frame).is_some_and(|is_dark| is_dark != dark) {
+            self.title_bar_set = Some(Instant::now());
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
+        }
     }
 
     #[cfg(windows)]
@@ -2645,9 +2683,12 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.handle_tray(ctx);
+        #[cfg(windows)]
+        self.keep_title_bar(ctx, frame);
         #[cfg(windows)]
         let closing_hides = self.tray.is_some();
         #[cfg(not(windows))]
