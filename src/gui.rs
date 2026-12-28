@@ -268,6 +268,7 @@ struct App {
     // Choices that may still be changing, such as while a slider is dragged.
     unsaved_settings: Option<(Settings, Instant)>,
     settings_error: Option<String>,
+    size_watch: SizeWatch,
     // Why the last save has no backup. Stays until a save has one.
     backup_warning: Option<String>,
     moved_notice: Option<String>,
@@ -642,6 +643,7 @@ impl App {
             saved_settings: Settings::default(),
             unsaved_settings: None,
             settings_error: None,
+            size_watch: SizeWatch::default(),
             backup_warning: None,
             moved_notice: None,
             others: Vec::new(),
@@ -901,6 +903,7 @@ impl App {
         let placement =
             Self::room_on_screen(ctx).map(|(work, frame)| full_placement(work, frame, wanted));
         let size = placement.map_or(wanted, |(size, _)| size);
+        self.size_watch.shrunk = (size != wanted).then(|| rounded(size));
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(FULL_MIN_SIZE.into()));
@@ -2660,10 +2663,12 @@ impl eframe::App for App {
         let full = !self.compact;
         #[cfg(not(windows))]
         let full = true;
-        if full && let Some(size) = ctx.input(|i| size_to_keep(i.viewport())) {
+        let (now, closing) = (Instant::now(), ctx.input(|i| i.viewport().close_requested()));
+        let size = ctx.input(|i| size_to_keep(i.viewport())).filter(|_| full);
+        if let Some(size) = self.size_watch.chosen(size, now, closing) {
             self.settings.window = size;
         }
-        self.keep_settings(Instant::now(), ctx.input(|i| i.viewport().close_requested()));
+        self.keep_settings(now, closing);
 
         self.check_background_work();
         self.check_change_work();
@@ -2716,10 +2721,43 @@ fn size_to_keep(window: &egui::ViewportInfo) -> Option<[u32; 2]> {
     if [window.maximized, window.minimized, window.fullscreen].contains(&Some(true)) {
         return None;
     }
-    let size = window.inner_rect?.size();
-    let size = [size.x.round() as u32, size.y.round() as u32];
+    let size = rounded(window.inner_rect?.size());
     let [width, height] = settings::SMALLEST_WINDOW;
     (size[0] >= width && size[1] >= height).then_some(size)
+}
+
+fn rounded(size: egui::Vec2) -> [u32; 2] {
+    [size.x.round() as u32, size.y.round() as u32]
+}
+
+// Tells a size somebody gave the window from the others it has.
+#[derive(Default)]
+struct SizeWatch {
+    // The size it opened with, if the remembered one didn't fit on this screen. The
+    // remembered one is kept for a larger screen, until the window is resized.
+    shrunk: Option<[u32; 2]>,
+    seen: Option<([u32; 2], Instant)>,
+}
+
+impl SizeWatch {
+    fn chosen(&mut self, size: Option<[u32; 2]>, now: Instant, closing: bool) -> Option<[u32; 2]> {
+        // While a window is being maximized it can have the new size and not say yet
+        // that it is maximized.
+        const SETTLED: Duration = Duration::from_millis(300);
+        // A pixel can be lost to rounding when Windows scales.
+        let same = |a: [u32; 2], b: [u32; 2]| (0..2).all(|side| a[side].abs_diff(b[side]) <= 1);
+        let size = size.filter(|size| !self.shrunk.is_some_and(|shrunk| same(shrunk, *size)));
+        let since = match (size, self.seen) {
+            (Some(size), Some((seen, since))) if seen == size => since,
+            _ => now,
+        };
+        self.seen = size.map(|size| (size, since));
+        let chosen = size.filter(|_| closing || now.saturating_duration_since(since) >= SETTLED);
+        if chosen.is_some() {
+            self.shrunk = None;
+        }
+        chosen
+    }
 }
 
 fn set_theme(ctx: &egui::Context, theme: settings::Theme) {
@@ -6783,6 +6821,32 @@ mod tests {
         assert_eq!(super::size_to_keep(&egui::ViewportInfo::default()), None);
         let maximized = egui::ViewportInfo { maximized: Some(true), ..sized(1920.0, 1000.0) };
         assert_eq!(super::size_to_keep(&maximized), None);
+    }
+
+    #[test]
+    fn a_size_seen_while_the_window_is_being_maximized_is_not_kept() {
+        let mut watch = super::SizeWatch::default();
+        let now = Instant::now();
+        let after = |millis| now + Duration::from_millis(millis);
+        assert_eq!(watch.chosen(Some([1920, 1000]), now, false), None);
+        assert_eq!(watch.chosen(None, after(200), false), None);
+        assert_eq!(watch.chosen(None, after(900), true), None);
+
+        assert_eq!(watch.chosen(Some([1000, 700]), after(1000), false), None);
+        assert_eq!(watch.chosen(Some([1100, 700]), after(1200), false), None);
+        assert_eq!(watch.chosen(Some([1100, 700]), after(1500), false), Some([1100, 700]));
+        assert_eq!(watch.chosen(Some([1200, 700]), after(1600), true), Some([1200, 700]));
+    }
+
+    #[test]
+    fn a_size_that_did_not_fit_is_kept_until_the_window_is_resized() {
+        let mut watch = super::SizeWatch { shrunk: Some([1265, 633]), ..Default::default() };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(watch.chosen(Some([1264, 633]), now, false), None);
+        assert_eq!(watch.chosen(Some([1264, 633]), later, true), None);
+        assert_eq!(watch.chosen(Some([1000, 633]), later, true), Some([1000, 633]));
+        assert_eq!(watch.chosen(Some([1265, 633]), later, true), Some([1265, 633]));
     }
 
     #[test]
