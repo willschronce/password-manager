@@ -43,6 +43,10 @@ fn status_line(stream: TcpStream) -> String {
     line
 }
 
+fn held(store: &HttpStore) -> Option<(Vec<u8>, u64)> {
+    store.get().unwrap().map(|copy| (copy.blob, copy.version))
+}
+
 #[test]
 fn http_client_and_server_speak_the_same_protocol() {
     let (url, _dir) = start_server(None);
@@ -53,14 +57,14 @@ fn http_client_and_server_speak_the_same_protocol() {
 
     // First upload: base 0 -> version 1.
     assert_eq!(store.put(0, b"encrypted-one").unwrap(), 1);
-    assert_eq!(store.get().unwrap(), Some((b"encrypted-one".to_vec(), 1)));
+    assert_eq!(held(&store), Some((b"encrypted-one".to_vec(), 1)));
 
     // A stale upload (base 0 again) is refused with the server's version.
     assert!(matches!(store.put(0, b"stale"), Err(SyncError::Conflict { server_version: 1 })));
 
     // A fresh upload based on version 1 goes through as version 2.
     assert_eq!(store.put(1, b"encrypted-two").unwrap(), 2);
-    assert_eq!(store.get().unwrap(), Some((b"encrypted-two".to_vec(), 2)));
+    assert_eq!(held(&store), Some((b"encrypted-two".to_vec(), 2)));
 }
 
 #[test]
@@ -184,7 +188,7 @@ fn a_cut_off_upload_is_not_stored() {
     let answer = status_line(stream);
 
     assert!(!answer.contains(" 200 "), "got: {answer}");
-    assert_eq!(store.get().unwrap(), Some((b"whole".to_vec(), 1)));
+    assert_eq!(held(&store), Some((b"whole".to_vec(), 1)));
 }
 
 #[test]

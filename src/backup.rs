@@ -37,6 +37,13 @@ pub fn label(made: SystemTime) -> String {
     DateTime::<Local>::from(made).format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+pub fn made_between(oldest: &Backup, newest: &Backup) -> String {
+    match oldest.path == newest.path {
+        true => label(newest.made),
+        false => format!("from {} to {}", label(oldest.made), label(newest.made)),
+    }
+}
+
 pub fn labels(backups: &[Backup], vault: Option<&Vault>) -> Vec<String> {
     let several_files = backups.iter().any(|b| b.vault_id != backups[0].vault_id);
     backups
@@ -135,6 +142,16 @@ pub fn listing(vault: &Path, dir: &Path, open: Option<&Vault>) -> Listing {
 pub fn opened_by(old: &Vault, vault: &Path, dir: &Path) -> Vec<Backup> {
     let mut backups = read_all(vault, dir);
     backups.retain(|b| fs::read(&b.path).is_ok_and(|file| old.opens(&file)));
+    backups
+}
+
+// The rest of this location's backups that a new password leaves behind: they
+// open with neither key. They are from a password before the old one, or from
+// another file that was here, so they are asked about on their own.
+pub fn opened_by_neither(old: &Vault, new: &Vault, vault: &Path, dir: &Path) -> Vec<Backup> {
+    let mut backups = read_all(vault, dir);
+    let neither = |file: Vec<u8>| !old.opens(&file) && !new.opens(&file);
+    backups.retain(|b| !b.elsewhere && fs::read(&b.path).is_ok_and(neither));
     backups
 }
 

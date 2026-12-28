@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::vault::Vault;
@@ -6,9 +7,33 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub struct Session {
     vault: Option<Vault>,
-    idle_timeout: Duration,
-    last_used: Instant,
-    last_used_wall: SystemTime,
+    idle: IdleTimer,
+}
+
+// The time a session has left. A copy counts the same time, so the browser
+// connector can tell that it's over before the app gets around to locking.
+#[derive(Clone)]
+pub struct IdleTimer {
+    timeout: Duration,
+    last_used: Arc<Mutex<(Instant, SystemTime)>>,
+}
+
+impl IdleTimer {
+    pub fn new(timeout: Duration) -> IdleTimer {
+        let now = (Instant::now(), SystemTime::now());
+        IdleTimer { timeout, last_used: Arc::new(Mutex::new(now)) }
+    }
+
+    fn restart(&self) {
+        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner) =
+            (Instant::now(), SystemTime::now());
+    }
+
+    pub fn time_left(&self) -> Duration {
+        let (ticked, by_wall) = *self.last_used.lock().unwrap_or_else(PoisonError::into_inner);
+        let idle = idle_for(ticked.elapsed(), by_wall, SystemTime::now());
+        self.timeout.saturating_sub(idle)
+    }
 }
 
 // How far the computer's clock may step back before it counts as expired. Time
@@ -27,17 +52,11 @@ fn idle_for(ticked: Duration, last_used: SystemTime, now: SystemTime) -> Duratio
 
 impl Session {
     pub fn new(vault: Vault, idle_timeout: Duration) -> Session {
-        Session {
-            vault: Some(vault),
-            idle_timeout,
-            last_used: Instant::now(),
-            last_used_wall: SystemTime::now(),
-        }
+        Session { vault: Some(vault), idle: IdleTimer::new(idle_timeout) }
     }
 
-    fn mark_used(&mut self) {
-        self.last_used = Instant::now();
-        self.last_used_wall = SystemTime::now();
+    pub fn idle_timer(&self) -> IdleTimer {
+        self.idle.clone()
     }
 
     pub fn vault(&mut self) -> Option<&mut Vault> {
@@ -45,7 +64,7 @@ impl Session {
             self.lock();
         }
         if self.vault.is_some() {
-            self.mark_used();
+            self.idle.restart();
         }
         self.vault.as_mut()
     }
@@ -57,7 +76,7 @@ impl Session {
 
     pub fn touch(&mut self) {
         if !self.check_idle() {
-            self.mark_used();
+            self.idle.restart();
         }
     }
 
@@ -69,8 +88,7 @@ impl Session {
     }
 
     pub fn idle_time_left(&self) -> Duration {
-        let idle = idle_for(self.last_used.elapsed(), self.last_used_wall, SystemTime::now());
-        self.idle_timeout.saturating_sub(idle)
+        self.idle.time_left()
     }
 
     pub fn lock(&mut self) {
@@ -102,15 +120,19 @@ mod tests {
         Session::new(vault, 5 * MINUTE)
     }
 
+    fn asleep(session: &Session, time: Duration) {
+        session.idle.last_used.lock().unwrap().1 -= time;
+    }
+
     #[test]
     fn waking_after_the_timeout_locks() {
         // Asleep for six minutes: the wall clock moved, `Instant` did not.
         let mut left_alone = session();
-        left_alone.last_used_wall -= 6 * MINUTE;
+        asleep(&left_alone, 6 * MINUTE);
         assert!(left_alone.check_idle());
 
         let mut used = session();
-        used.last_used_wall -= 6 * MINUTE;
+        asleep(&used, 6 * MINUTE);
         used.touch();
         assert!(used.vault().is_none(), "activity after waking must not revive it");
     }
@@ -118,7 +140,7 @@ mod tests {
     #[test]
     fn waking_before_the_timeout_counts_the_time_asleep() {
         let mut session = session();
-        session.last_used_wall -= 3 * MINUTE;
+        asleep(&session, 3 * MINUTE);
         assert!(session.idle_time_left() <= 2 * MINUTE);
         assert!(!session.check_idle());
     }
@@ -126,7 +148,7 @@ mod tests {
     #[test]
     fn a_clock_moved_back_locks() {
         let mut session = session();
-        session.last_used_wall += MINUTE;
+        session.idle.last_used.lock().unwrap().1 += MINUTE;
         assert!(session.peek().is_none());
     }
 

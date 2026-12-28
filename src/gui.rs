@@ -10,29 +10,35 @@ use std::sync::mpsc::{self, TryRecvError};
 #[cfg(any(windows, target_os = "macos"))]
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use include_dir::{Dir, include_dir};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use password_manager::backup::{Backup, Listing};
 use password_manager::clipboard::{Clearing, CopiedSecret};
 use password_manager::import::{self, ImportError, ImportPlan, Outcome, ParsedCsv};
 use password_manager::printable::printable;
+use password_manager::settings::{self, Kind, Settings};
 use password_manager::sync::{self, Force, HttpStore, SyncError, SyncOutcome, SyncState};
 use password_manager::{
     DEFAULT_IDLE_TIMEOUT, Entry, HARDWARE_KEY_SUPPORTED, HardwareKey, HardwareMethod, KdfParams,
-    PasswordOptions, Session, Updated, Vault, VaultError, backup, browser, clipboard,
-    connect_hardware_key, default_hardware_method, generate_password_with, health, location, totp,
+    MAX_WORDS, MIN_WORDS, PassphraseOptions, Separator, Session, Updated, Vault, VaultError,
+    backup, browser, clipboard, connect_hardware_key, default_hardware_method, generate_passphrase,
+    generate_password_with, health, location, totp,
 };
+
+mod theme;
+
+use theme::Icon;
 
 const MIN_MASTER_LENGTH: usize = 12;
 
 const HIDDEN: &str = "••••••••••••";
 
 // The top bar and the browser extension pop-up just fit in this.
-const FULL_MIN_SIZE: [f32; 2] = [760.0, 520.0];
+const FULL_MIN_SIZE: [f32; 2] = points(settings::SMALLEST_WINDOW);
 
 const LAST_TRY: Duration = Duration::from_secs(3);
 
@@ -198,16 +204,31 @@ fn main() -> eframe::Result {
     // An optional file name after the program name picks the vault file.
     let startup = location::startup(std::env::args_os().nth(1).map(PathBuf::from));
     let vault_path = startup.vault.display().to_string();
+    let settings = Settings::load(&location::data_dir());
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Password Manager")
-        .with_inner_size([860.0, 560.0])
+        .with_inner_size(points(settings.window))
         .with_min_inner_size(FULL_MIN_SIZE)
         .with_icon(egui::IconData {
             rgba: password_manager::logo::rgba(256),
             width: 256,
             height: 256,
         });
+
+    // It opens as the tray window, so it starts in that place and size. Windows
+    // gives points here, because the window library turns scaling on later.
+    #[cfg(windows)]
+    let viewport = {
+        let viewport = viewport.with_inner_size(FLYOUT_SIZE).with_min_inner_size(FLYOUT_MIN_SIZE);
+        match work_area() {
+            Some(work) => {
+                let window = egui::Vec2::from(FLYOUT_SIZE) + egui::Vec2::from(USUAL_FRAME);
+                viewport.with_position(flyout_position(work, window))
+            }
+            None => viewport,
+        }
+    };
 
     let options = eframe::NativeOptions { viewport, ..Default::default() };
 
@@ -219,6 +240,7 @@ fn main() -> eframe::Result {
             let mut app = App::new(creation.egui_ctx.clone(), vault_path);
             app.moved_notice = startup.message;
             app.others = startup.others;
+            app.use_settings(settings);
             // The tray icon has to be made on the window's own thread.
             #[cfg(windows)]
             {
@@ -229,6 +251,10 @@ fn main() -> eframe::Result {
     )
 }
 
+const fn points(size: [u32; 2]) -> [f32; 2] {
+    [size[0] as f32, size[1] as f32]
+}
+
 // The app's state: everything the window needs to remember between redraws.
 
 struct App {
@@ -236,6 +262,15 @@ struct App {
     vault_path: String,
     backup_dir: PathBuf,
     data_dir: PathBuf,
+    settings: Settings,
+    // What the settings file holds, or would if it could be written.
+    saved_settings: Settings,
+    // Choices that may still be changing, such as while a slider is dragged.
+    unsaved_settings: Option<(Settings, Instant)>,
+    settings_error: Option<String>,
+    size_watch: SizeWatch,
+    #[cfg(windows)]
+    title_bar_set: Option<Instant>,
     // Why the last save has no backup. Stays until a save has one.
     backup_warning: Option<String>,
     moved_notice: Option<String>,
@@ -249,6 +284,7 @@ struct App {
     main_screen: MainScreen,
     working: Option<Working>,
     copied: Option<CopiedSecret>,
+    last_copy: Option<LastCopy>,
     clearing: Option<Clearing>,
     // Never written to disk. It outlives a lock, because a sync that downloads
     // the vault locks it.
@@ -264,6 +300,46 @@ struct App {
     compact: bool,
 }
 
+// What a button copied. Only which button it was, never the text.
+#[derive(Clone, PartialEq, Debug)]
+enum Copied {
+    Username(String),
+    Password(String),
+    Code(String),
+    Token,
+}
+
+struct LastCopy {
+    what: Copied,
+    at: Instant,
+}
+
+// The button that says Copied now, and when the clipboard clears. A username stays
+// on the clipboard, so its button has no seconds.
+struct Feedback {
+    what: Copied,
+    seconds: Option<u64>,
+}
+
+const COPIED_SHOWN: Duration = Duration::from_secs(2);
+
+// `left` is what the clipboard timer has left. For a secret nothing else decides how
+// long its button says Copied.
+fn feedback(last: Option<&LastCopy>, left: Option<Duration>, now: Instant) -> Option<Feedback> {
+    let last = last?;
+    let seconds = left.map(whole_seconds);
+    let shown = match last.what {
+        Copied::Username(_) => now.saturating_duration_since(last.at) < COPIED_SHOWN,
+        _ => seconds.is_some(),
+    };
+    shown.then(|| Feedback { what: last.what.clone(), seconds })
+}
+
+// Counts down to 1, not to 0.
+fn whole_seconds(left: Duration) -> u64 {
+    left.as_nanos().div_ceil(1_000_000_000) as u64
+}
+
 // Kept as long as the lock screen is about the same file.
 struct LockedBackups {
     path: String,
@@ -275,6 +351,8 @@ struct LockedBackups {
 struct LockScreen {
     master: Zeroizing<String>,
     confirm: Zeroizing<String>,
+    // The options of a suggested passphrase, while it is what the first box holds.
+    suggested: Option<PassphraseOptions>,
     use_hardware_key: bool,
     error: Option<String>,
     notice: Option<String>,
@@ -284,6 +362,7 @@ struct LockScreen {
 #[derive(Default)]
 struct MainScreen {
     search: String,
+    finder: Option<Finder>,
     selected: Option<String>,
     show_password: bool,
     editor: Option<Editor>,
@@ -293,6 +372,7 @@ struct MainScreen {
     change_master: Option<ChangeMaster>,
     health: Option<HealthView>,
     connector_panel: bool,
+    settings_panel: bool,
     extension_saved: Option<(ExtensionFlavor, PathBuf)>,
     // Counting the logins decrypts every backup, so this is made once, when the
     // pop-up opens.
@@ -300,6 +380,18 @@ struct MainScreen {
     sync_panel: bool,
     sync: SyncView,
     import: Option<ImportView>,
+    // Which row of the tray window the arrow keys are on.
+    #[cfg(any(windows, test))]
+    highlight: Option<usize>,
+    // Scroll the list to the selected login, after the arrows moved it.
+    reveal: bool,
+}
+
+// The quick finder that Ctrl+K opens.
+#[derive(Default)]
+struct Finder {
+    search: String,
+    picked: usize,
 }
 
 // The password file is gone, or is one this window's key can't open. Nothing can
@@ -314,6 +406,7 @@ struct ChangeMaster {
     current: Zeroizing<String>,
     new: Zeroizing<String>,
     confirm: Zeroizing<String>,
+    suggested: Option<PassphraseOptions>,
     has_focus: bool,
     error: Option<String>,
     step: ChangeStep,
@@ -331,6 +424,8 @@ enum ChangeStep {
 #[derive(Default)]
 struct OldCopies {
     backups: Vec<Backup>,
+    // Backups of this location that neither password opens.
+    neither: Vec<Backup>,
     elsewhere: usize,
     // Whether the saved file opened again.
     checked: bool,
@@ -366,7 +461,7 @@ enum SyncStatus {
     Done(String),
     Question {
         text: String,
-        can_keep_server: bool,
+        keep_server: Option<Force>,
     },
     Failed(String),
 }
@@ -374,7 +469,7 @@ enum SyncStatus {
 #[derive(Debug)]
 enum SyncReply {
     Done { line: String, relock: bool },
-    Question { text: String, can_keep_server: bool },
+    Question { text: String, keep_server: Option<Force> },
     Failed(String),
 }
 
@@ -402,9 +497,7 @@ struct Editor {
     original: Option<Entry>,
     entry: Entry,
     show_password: bool,
-    generate_length: usize,
-    gen_digits: bool,
-    gen_symbols: bool,
+    show_totp: bool,
     error: Option<String>,
     // What a save that failed tried to write. It gets one more try before the
     // idle lock.
@@ -447,6 +540,8 @@ impl Working {
 
 enum Action {
     Lock,
+    ShowFinder,
+    HideFinder,
     Select(String),
     NewLogin,
     Edit(String),
@@ -464,12 +559,15 @@ enum Action {
     HideChangeMaster,
     ChangeMaster,
     DeleteOldBackups,
+    DeleteOtherBackups,
     ShowRestorePanel,
     HideRestorePanel,
     Restore(PathBuf),
     ShowHealth,
     HideHealth,
     CheckBreaches,
+    ShowSettings,
+    HideSettings,
     ShowConnectorPanel,
     HideConnectorPanel,
     StartConnector,
@@ -485,30 +583,88 @@ enum Action {
     HideSyncPanel,
     SyncNow,
     SyncKeepMine,
-    SyncKeepServer,
+    SyncKeepServer(Force),
+}
+
+#[cfg(any(windows, test))]
+const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
+#[cfg(windows)]
+const FLYOUT_MIN_SIZE: [f32; 2] = [300.0, 340.0];
+
+// What the title bar and the edges add on Windows 11, until it can be measured.
+#[cfg(windows)]
+const USUAL_FRAME: [f32; 2] = [16.0, 39.0];
+
+// The part of the main screen that the taskbar leaves free, in pixels once there
+// is a window.
+#[cfg(windows)]
+fn work_area() -> Option<egui::Rect> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, value: *mut i32, flags: u32) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x30;
+    let mut sides = [0; 4];
+    let answered = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, sides.as_mut_ptr(), 0) };
+    let [left, top, right, bottom] = sides.map(|side| side as f32);
+    (answered != 0)
+        .then(|| egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)))
 }
 
 #[cfg(windows)]
-const FLYOUT_SIZE: [f32; 2] = [360.0, 470.0];
-#[cfg(windows)]
-const FULL_SIZE: [f32; 2] = [860.0, 560.0];
+fn title_bar_is_dark(frame: &eframe::Frame) -> Option<bool> {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(window: isize, attribute: u32, value: *mut i32, size: u32) -> i32;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    let RawWindowHandle::Win32(window) = frame.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let (window, mut dark) = (window.hwnd.get(), 0);
+    let answer =
+        unsafe { DwmGetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut dark, 4) };
+    (answer == 0).then_some(dark != 0)
+}
 
-#[cfg(windows)]
-fn flyout_position(monitor: egui::Vec2, window: egui::Vec2) -> egui::Pos2 {
-    const EDGE: f32 = 12.0; // gap from the screen edge
-    const TASKBAR: f32 = 48.0; // room for a typical Windows taskbar
-    let x = (monitor.x - window.x - EDGE).max(EDGE);
-    let y = (monitor.y - window.y - TASKBAR - EDGE).max(EDGE);
-    egui::pos2(x, y)
+// Where the tray window goes: beside the clock, above the taskbar. `window`
+// includes the title bar and the edges Windows adds.
+#[cfg(any(windows, test))]
+fn flyout_position(work: egui::Rect, window: egui::Vec2) -> egui::Pos2 {
+    // Those edges are invisible and about 7 wide, so this looks like 12.
+    const EDGE: f32 = 5.0;
+    (work.max - window - egui::Vec2::splat(EDGE)).max(work.min)
+}
+
+// The size and the place of the full app: in the middle, and shorter if the
+// screen has no room for all of it. `frame` is the title bar and the edges.
+#[cfg(any(windows, test))]
+fn full_placement(
+    work: egui::Rect,
+    frame: egui::Vec2,
+    wanted: egui::Vec2,
+) -> (egui::Vec2, egui::Pos2) {
+    let room = (work.size() - frame).max(FULL_MIN_SIZE.into());
+    let size = wanted.min(room);
+    (size, (work.center() - (size + frame) / 2.0).max(work.min))
 }
 
 impl App {
     fn new(ctx: egui::Context, vault_path: String) -> App {
+        theme::install(&ctx);
         App {
             ctx,
             vault_path,
             backup_dir: backup::default_dir(),
             data_dir: location::data_dir(),
+            settings: Settings::default(),
+            saved_settings: Settings::default(),
+            unsaved_settings: None,
+            settings_error: None,
+            size_watch: SizeWatch::default(),
+            #[cfg(windows)]
+            title_bar_set: None,
             backup_warning: None,
             moved_notice: None,
             others: Vec::new(),
@@ -520,6 +676,7 @@ impl App {
             main_screen: MainScreen::default(),
             working: None,
             copied: None,
+            last_copy: None,
             clearing: None,
             sync_token: Zeroizing::new(std::env::var("PM_SYNC_TOKEN").unwrap_or_default()),
             connector: None,
@@ -532,6 +689,33 @@ impl App {
             #[cfg(windows)]
             compact: true,
         }
+    }
+
+    fn use_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+        self.saved_settings = settings;
+        set_theme(&self.ctx, settings.theme);
+    }
+
+    // Saves a changed choice once it has settled. A file that can't be written is
+    // tried again at the next change, and until then the choice holds for this run.
+    fn keep_settings(&mut self, now: Instant, closing: bool) {
+        const SETTLED: Duration = Duration::from_millis(500);
+        if self.settings == self.saved_settings {
+            self.unsaved_settings = None;
+            return;
+        }
+        let since = match self.unsaved_settings {
+            Some((settings, since)) if settings == self.settings => since,
+            _ => now,
+        };
+        self.unsaved_settings = Some((self.settings, since));
+        if !closing && now.saturating_duration_since(since) < SETTLED {
+            return;
+        }
+        self.unsaved_settings = None;
+        self.saved_settings = self.settings;
+        self.settings_error = self.settings.save(&self.data_dir).err().map(|e| e.to_string());
     }
 
     fn locked_backups(&mut self) -> Rc<Listing> {
@@ -691,10 +875,28 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
+    // The window library gives the title bar the theme of Windows again after any
+    // change in the Windows settings, also when another one was picked here.
+    #[cfg(windows)]
+    fn keep_title_bar(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (theme, dark) = match self.settings.theme {
+            settings::Theme::System => return,
+            settings::Theme::Light => (egui::SystemTheme::Light, false),
+            settings::Theme::Dark => (egui::SystemTheme::Dark, true),
+        };
+        // Not more often, in case Windows doesn't do it.
+        let lately = self.title_bar_set.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        if !lately && title_bar_is_dark(frame).is_some_and(|is_dark| is_dark != dark) {
+            self.title_bar_set = Some(Instant::now());
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
+        }
+    }
+
     #[cfg(windows)]
     fn show_window(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.enter_compact(ctx);
     }
 
@@ -702,18 +904,32 @@ impl App {
     fn enter_compact(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
         self.compact = true;
+        // The box in the full app may have had the keyboard, and this is another one.
+        self.lock_screen.focus_password = true;
         let size = egui::Vec2::from(FLYOUT_SIZE);
+        // First, because Windows brings back the old size after a maximized one.
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         // The startup minimum is for the full app; the flyout is smaller, so
         // lower it first or the resize below is clamped.
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(300.0, 340.0)));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(FLYOUT_MIN_SIZE.into()));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
         ));
-        if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(flyout_position(monitor, size)));
+        if let Some((work, frame)) = Self::room_on_screen(ctx) {
+            let position = flyout_position(work, size + frame);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
         }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    // The free part of the screen, and what the window's own frame adds to it.
+    #[cfg(windows)]
+    fn room_on_screen(ctx: &egui::Context) -> Option<(egui::Rect, egui::Vec2)> {
+        let work = work_area()? / ctx.pixels_per_point();
+        let rects = ctx.input(|i| i.viewport().outer_rect.zip(i.viewport().inner_rect));
+        let frame = rects.map_or(USUAL_FRAME.into(), |(outer, inner)| outer.size() - inner.size());
+        Some((work, frame))
     }
 
     #[cfg(windows)]
@@ -721,14 +937,17 @@ impl App {
         use egui::ViewportCommand;
         self.compact = false;
         self.lock_screen.focus_password = true;
-        let size = egui::Vec2::from(FULL_SIZE);
+        let wanted = egui::Vec2::from(points(self.settings.window));
+        let placement =
+            Self::room_on_screen(ctx).map(|(work, frame)| full_placement(work, frame, wanted));
+        let size = placement.map_or(wanted, |(size, _)| size);
+        self.size_watch.shrunk = (size != wanted).then(|| rounded(size));
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(FULL_MIN_SIZE.into()));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-        if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
-            let x = ((monitor.x - size.x) / 2.0).max(0.0);
-            let y = ((monitor.y - size.y) / 2.0).max(0.0);
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+        if let Some((_, position)) = placement {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
         }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
@@ -786,6 +1005,7 @@ impl App {
 
         let master = std::mem::take(&mut screen.master);
         screen.confirm = Zeroizing::default();
+        screen.suggested = None;
         let use_key = screen.use_hardware_key;
         let message = if use_key {
             "Setting up your password file. If your security key is blinking, touch it."
@@ -884,8 +1104,8 @@ impl App {
                     self.lock(Some(format!("{line} Unlock again to see the latest.")));
                 }
             }
-            SyncReply::Question { text, can_keep_server } => {
-                self.show_sync_result(SyncStatus::Question { text, can_keep_server });
+            SyncReply::Question { text, keep_server } => {
+                self.show_sync_result(SyncStatus::Question { text, keep_server });
             }
             SyncReply::Failed(err) => self.show_sync_result(SyncStatus::Failed(err)),
         }
@@ -952,12 +1172,15 @@ impl App {
         let mut create_clicked = false;
         let mut open_other = None;
 
-        ui.add_space(48.0);
+        ui.add_space(((ui.available_height() - 500.0) / 3.0).clamp(theme::L, 72.0));
         ui.vertical_centered(|ui| {
-            ui.heading(egui::RichText::new("Password Manager").size(28.0).strong());
-            ui.label("Your passwords, in one encrypted file on your own computer.");
+            theme::logo(ui, 56.0);
+            ui.add_space(theme::XS);
+            ui.label(theme::title("Password Manager"));
+            let line = "Your passwords, in one encrypted file on your own computer.";
+            ui.label(theme::small(ui, line));
         });
-        ui.add_space(28.0);
+        ui.add_space(theme::XL);
 
         // A fixed-width column in the middle of the window.
         let width = 340.0_f32.min(ui.available_width());
@@ -967,32 +1190,25 @@ impl App {
                 ui.set_width(width);
                 let screen = &mut self.lock_screen;
 
-                ui.label("Password file");
-                let path_box = ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(&mut self.vault_path).desired_width(width),
-                );
-                if path_box.changed() {
-                    self.start_new = false;
-                    self.show_restore = false;
-                }
+                // At the top, so it is seen before a password is typed.
                 if let Some(moved) = &self.moved_notice {
-                    ui.label(moved);
+                    theme::banner(ui, theme::Tone::Info, moved.as_str());
                 }
                 for other in &self.others {
-                    ui.add_space(4.0);
                     // With just one, the notice above has its path.
                     if self.moved_notice.is_none() || self.others.len() > 1 {
-                        ui.weak(format!("Also on this computer: {}", other.display()));
+                        theme::hint(ui, format!("Also on this computer: {}", other.display()));
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Open this one")).clicked() {
+                    if ui.add_enabled(!busy, theme::pill("Open this one")).clicked() {
                         open_other = Some(other.clone());
                     }
                 }
-                ui.add_space(10.0);
+                if self.moved_notice.is_some() || !self.others.is_empty() {
+                    ui.add_space(theme::S);
+                }
 
                 if exists {
-                    ui.label("Master password");
+                    ui.label(theme::strong("Master password"));
                     let response = secret_box(ui, !busy, &mut screen.master, true, width, "");
                     if !busy && screen.focus_password {
                         response.request_focus();
@@ -1001,45 +1217,49 @@ impl App {
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         unlock_clicked = true;
                     }
-                    ui.add_space(10.0);
-                    unlock_clicked |= big_button(ui, !busy, "Unlock");
-                    if !backups.backups.is_empty() {
-                        ui.add_space(6.0);
-                        ui.toggle_value(&mut self.show_restore, "Restore from backup");
-                        if self.show_restore {
-                            restore_clicked = backup_list(ui, &backups, !busy);
-                        }
-                    }
+                    ui.add_space(theme::XS);
+                    unlock_clicked |= theme::primary_wide(ui, !busy, "Unlock").clicked();
                 } else if !backups.backups.is_empty() && !self.start_new {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
+                    theme::banner(
+                        ui,
+                        theme::Tone::Warn,
                         "Your password file is missing from this location, but there are backups \
                          of it. Restore one instead of starting over.",
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(theme::S);
                     restore_clicked = backup_list(ui, &backups, !busy);
-                    ui.add_space(12.0);
-                    if ui.button("Start a new, empty password file instead").clicked() {
+                    ui.add_space(theme::M);
+                    if theme::button(ui, "Start a new, empty password file instead").clicked() {
                         self.start_new = true;
                     }
                 } else {
-                    ui.label("There's no password file here yet, so you'll set up a new one.");
-                    ui.add_space(6.0);
-                    ui.label("Choose a master password");
+                    ui.label(theme::section("Set up a new password file"));
+                    ui.label(theme::strong("Choose a master password"));
                     let response = secret_box(ui, !busy, &mut screen.master, true, width, "");
                     if !busy && screen.focus_password {
                         response.request_focus();
                         screen.focus_password = false;
                     }
-                    ui.label("Type it again");
+                    let LockScreen { master, confirm, suggested, .. } = screen;
+                    if response.changed() {
+                        *suggested = None;
+                    }
+                    let options = self.settings.generator.passphrase();
+                    suggest_ui(ui, !busy, options, suggested, master, confirm);
+                    ui.label(theme::strong("Type it again"));
                     let response = secret_box(ui, !busy, &mut screen.confirm, true, width, "");
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         create_clicked = true;
                     }
-                    ui.weak(format!(
-                        "At least {MIN_MASTER_LENGTH} characters. A few random words work well. \
-                         There's no way to recover it if you forget it."
-                    ));
+                    if screen.suggested.is_none() {
+                        theme::hint(
+                            ui,
+                            format!(
+                                "At least {MIN_MASTER_LENGTH} characters. A few random words work \
+                                 well. There's no way to recover it if you forget it."
+                            ),
+                        );
+                    }
                     if HARDWARE_KEY_SUPPORTED {
                         ui.add_enabled(
                             !busy,
@@ -1050,27 +1270,57 @@ impl App {
                         );
                     } else {
                         screen.use_hardware_key = false;
-                        ui.weak(
-                            "This build can't use a security key. The README says how to \
-                             build one that can.",
+                        theme::hint(
+                            ui,
+                            "This build can't use a security key. The README says how to build \
+                             one that can.",
                         );
                     }
-                    ui.add_space(10.0);
-                    create_clicked |= big_button(ui, !busy, "Set up my passwords");
+                    ui.add_space(theme::XS);
+                    create_clicked |=
+                        theme::primary_wide(ui, !busy, "Set up my passwords").clicked();
                 }
 
-                ui.add_space(12.0);
                 if let Some(working) = &self.working {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(working.message);
+                        ui.add(egui::Label::new(working.message).wrap());
                     });
                 }
                 if let Some(error) = &screen.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    theme::banner(ui, theme::Tone::Error, error);
                 }
                 if let Some(notice) = &screen.notice {
-                    ui.label(notice);
+                    theme::banner(ui, theme::Tone::Info, notice);
+                }
+                if exists && !backups.backups.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        let open = self.show_restore;
+                        let button = theme::pill("Restore from backup").bare().selected(open);
+                        if ui.add(button).clicked() {
+                            self.show_restore = !open;
+                        }
+                    });
+                    if self.show_restore {
+                        restore_clicked = backup_list(ui, &backups, !busy);
+                    }
+                }
+
+                // Under the rest, because most people never change it.
+                ui.add_space(theme::M);
+                theme::divider(ui);
+                ui.add_space(theme::XS);
+                ui.label(theme::small(ui, "Password file"));
+                let path_box = ui.add_enabled(
+                    !busy,
+                    theme::input(egui::TextEdit::singleline(&mut self.vault_path))
+                        .font(egui::FontId::proportional(theme::SMALL))
+                        .desired_width(width),
+                );
+                theme::outline(ui, &path_box);
+                if path_box.changed() {
+                    self.start_new = false;
+                    self.show_restore = false;
                 }
             });
         });
@@ -1091,12 +1341,13 @@ impl App {
 
     // The compact flyout (Windows only)
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     fn compact_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<Action> = Vec::new();
         let mut open_full = false;
         let mut unlock = false;
+        let feedback = self.feedback();
         let has_backups = self.session.is_none() && !self.locked_backups().backups.is_empty();
 
         egui::CentralPanel::default_margins().show(ui, |ui| {
@@ -1115,85 +1366,116 @@ impl App {
 
             // Header: the name, with Lock and Open full app on the right.
             ui.horizontal(|ui| {
-                ui.heading("pm");
+                theme::logo(ui, 22.0);
+                ui.label(theme::section("pm"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Open full app").clicked() {
+                    if ui.add(theme::pill("Open full app").bare().small()).clicked() {
                         open_full = true;
                     }
-                    if session.is_some() && ui.small_button("Lock").clicked() {
+                    let lock = theme::pill("Lock").bare().small().icon(Icon::Lock);
+                    if session.is_some() && ui.add(lock).clicked() {
                         actions.push(Action::Lock);
                     }
                 });
             });
-            ui.separator();
-            ui.add_space(4.0);
+            theme::divider(ui);
+            ui.add_space(theme::XS);
 
             if let Some(session) = session.as_mut() {
                 // Unlocked: search and a list of logins with copy buttons.
                 let Some(vault) = session.peek() else { return };
 
                 // Before the list, which takes all the room that is left.
-                let line = match (copied, &screen.message) {
-                    (Some(copied), _) => {
-                        let left = copied.time_left().as_secs() + 1;
-                        Some((format!("Copied. Clipboard clears in {left} s."), false))
-                    }
-                    (None, message) => message.clone(),
-                };
+                let left = copied.as_ref().map(|copied| whole_seconds(copied.time_left()));
+                let line = flyout_line(left, &screen.message);
                 if let Some((message, is_error)) = line {
                     egui::Panel::bottom("flyout_status").show(ui, |ui| {
                         show_message(ui, &message, is_error);
                     });
                 }
 
-                ui.add(
-                    egui::TextEdit::singleline(&mut screen.search)
+                // Up and Down pick a login while the search box has the keyboard.
+                let search_id = egui::Id::unique("flyout_search");
+                let typing = ui.memory(|m| m.has_focus(search_id));
+                let step = if typing { arrow_step(ui) } else { None };
+                let copy_keys = CopyKeys::take(ui);
+                let find = fresh_shortcut(ui, FIND_KEY);
+
+                let search = ui.add(
+                    theme::search_input(egui::TextEdit::singleline(&mut screen.search))
+                        .id(search_id)
                         .hint_text("Search")
                         .desired_width(f32::INFINITY),
                 );
-                ui.add_space(6.0);
+                theme::outline(ui, &search);
+                theme::search_icon(ui, &search);
+                if search.changed() {
+                    screen.highlight = None;
+                }
+                if find {
+                    search.request_focus();
+                }
+                ui.add_space(theme::XS);
 
-                let mut logins: Vec<&Entry> =
-                    vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
-                logins.sort_by_key(|e| e.name.to_lowercase());
+                let logins = sorted_matches(vault, &screen.search);
+                // Nothing is picked until something is typed or an arrow is
+                // pressed, so a stray Enter copies nothing.
+                let last = logins.len().saturating_sub(1);
+                let mut highlight = screen
+                    .highlight
+                    .or((!screen.search.is_empty()).then_some(0))
+                    .map(|at| at.min(last));
+                if let Some(step) = step {
+                    highlight = Some(moved(highlight, step, logins.len()));
+                    screen.highlight = highlight;
+                }
+                if search.lost_focus()
+                    && fresh_enter(ui)
+                    && let Some(entry) = highlight.and_then(|at| logins.get(at))
+                {
+                    actions.push(Action::CopyPassword(entry.name.clone()));
+                }
+                if let Some(entry) = highlight.and_then(|at| logins.get(at)) {
+                    copy_keys.copy(entry, &mut actions);
+                }
+                // After the check above, which needs to see the box let go.
+                if ui.memory(|m| m.focused().is_none()) {
+                    search.request_focus();
+                }
 
                 if logins.is_empty() {
-                    ui.weak("No matching logins.");
+                    let text = match vault.entries().is_empty() {
+                        true => "No logins yet. Open the full app to add one.",
+                        false => "No logins match your search.",
+                    };
+                    theme::hint(ui, text);
                 } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for entry in logins {
-                            ui.label(egui::RichText::new(printable(&entry.name)).strong());
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Username").clicked() {
-                                    actions.push(Action::CopyUsername(entry.name.clone()));
-                                }
-                                if ui.small_button("Password").clicked() {
-                                    actions.push(Action::CopyPassword(entry.name.clone()));
-                                }
-                                if !entry.totp_secret.is_empty()
-                                    && ui.small_button("2FA code").clicked()
-                                {
-                                    actions.push(Action::CopyTotp(entry.name.clone()));
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.separator();
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (at, entry) in logins.into_iter().enumerate() {
+                            let picked = highlight == Some(at);
+                            let row =
+                                flyout_row(ui, entry, picked, feedback.as_ref(), &mut actions);
+                            if picked && step.is_some() {
+                                row.scroll_to_me(None);
+                            }
                         }
                     });
                 }
             } else {
                 if let Some(moved) = moved_notice {
-                    ui.weak(moved.as_str());
+                    theme::hint(ui, moved.as_str());
                     if !others.is_empty() {
-                        ui.weak("Open the full app to use the other one.");
+                        theme::hint(ui, "Open the full app to use the other one.");
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(theme::S);
                 }
                 // Locked: a quick unlock if a file is already here, otherwise a
                 // pointer to the full app to set one up.
                 let exists = std::path::Path::new(vault_path.trim()).is_file();
                 if exists {
-                    ui.label("Master password");
+                    ui.add_space(theme::XL);
+                    ui.label(theme::strong("Master password"));
                     let response =
                         secret_box(ui, !busy, &mut lock_screen.master, true, f32::INFINITY, "");
                     if !busy && lock_screen.focus_password {
@@ -1203,8 +1485,8 @@ impl App {
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         unlock = true;
                     }
-                    ui.add_space(8.0);
-                    unlock |= big_button(ui, !busy, "Unlock");
+                    ui.add_space(theme::XS);
+                    unlock |= theme::primary_wide(ui, !busy, "Unlock").clicked();
                     if let Some(message) = working {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -1212,22 +1494,21 @@ impl App {
                         });
                     }
                     if let Some(error) = &lock_screen.error {
-                        ui.add_space(4.0);
-                        ui.colored_label(ui.visuals().error_fg_color, error);
+                        theme::banner(ui, theme::Tone::Error, error);
                     }
                     if let Some(notice) = &lock_screen.notice {
-                        ui.add_space(4.0);
-                        ui.weak(notice.as_str());
+                        theme::banner(ui, theme::Tone::Info, notice);
                     }
                 } else if has_backups {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
+                    theme::banner(
+                        ui,
+                        theme::Tone::Warn,
                         "Your password file is missing, but there are backups of it.",
                     );
-                    ui.weak("Open the full app to restore one.");
+                    theme::hint(ui, "Open the full app to restore one.");
                 } else {
-                    ui.label("No password file here yet.");
-                    ui.weak("Open the full app to set one up.");
+                    ui.label(theme::section("No password file here yet"));
+                    theme::hint(ui, "Open the full app to set one up.");
                 }
             }
         });
@@ -1238,20 +1519,32 @@ impl App {
         if unlock {
             self.start_unlock(&ctx);
         }
+        #[cfg(windows)]
         if open_full {
             self.enter_full(&ctx);
         }
+        #[cfg(not(windows))]
+        let _ = open_full;
     }
 
     // The main screen (unlocked)
 
     fn main_screen_ui(&mut self, ui: &mut egui::Ui) {
         let mut actions = Vec::new();
+        let feedback = self.feedback();
 
         // Split `self` into its parts, so we can use the vault and the screen
         // state at the same time.
         let App {
-            session, main_screen: screen, copied, connector, backup_warning, sync_token, ..
+            session,
+            main_screen: screen,
+            copied,
+            connector,
+            backup_warning,
+            sync_token,
+            settings,
+            settings_error,
+            ..
         } = self;
         let Some(session) = session.as_mut() else {
             return;
@@ -1259,321 +1552,395 @@ impl App {
         let time_left = session.idle_time_left();
         let Some(vault) = session.peek() else { return };
 
-        // Top bar: title, search box and buttons.
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.add_space(6.0);
+        let p = theme::palette(ui);
+        let bar = |fill| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(12, 8));
+
+        // Keyboard shortcuts, unless a pop-up is in front.
+        let asking = screen.confirm_delete.is_some()
+            || screen.import.is_some()
+            || screen.connector_panel
+            || screen.settings_panel
+            || screen.change_master.is_some()
+            || screen.replaced.is_some()
+            || screen.restore_panel.is_some()
+            || screen.sync_panel;
+        // Saving or syncing can end in a question while the finder is open.
+        if asking {
+            screen.finder = None;
+        }
+        let popup = asking || screen.finder.is_some() || egui::Popup::is_any_open(ui.ctx());
+        let pressed =
+            |key| !popup && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
+        let find = pressed(egui::Key::F);
+        if !popup && fresh_shortcut(ui, FIND_KEY) {
+            actions.push(Action::ShowFinder);
+        }
+        if !popup
+            && screen.editor.is_none()
+            && screen.health.is_none()
+            && let Some(entry) = screen.selected.as_deref().and_then(|name| vault.find(name))
+        {
+            CopyKeys::take(ui).copy(entry, &mut actions);
+        }
+        if pressed(egui::Key::N) {
+            actions.push(Action::NewLogin);
+        }
+        if screen.editor.is_some() && pressed(egui::Key::S) {
+            actions.push(Action::SaveEditor);
+        }
+
+        // Up and Down move through the list, but not while the keyboard is in
+        // some other box.
+        let search_id = egui::Id::unique("search");
+        let focused = ui.memory(|m| m.focused());
+        let on_row = vault.entries().iter().any(|e| focused == Some(row_id(e)));
+        let listening = !popup
+            && screen.editor.is_none()
+            && screen.health.is_none()
+            && (focused.is_none() || focused == Some(search_id) || on_row);
+        if listening && let Some(step) = arrow_step(ui) {
+            let logins = sorted_matches(vault, &screen.search);
+            let at = logins.iter().position(|e| is_selected(screen.selected.as_deref(), e));
+            if !logins.is_empty() {
+                let entry = logins[moved(at, step, logins.len())];
+                actions.push(Action::Select(entry.name.clone()));
+                screen.reveal = true;
+                if on_row {
+                    ui.memory_mut(|m| m.request_focus(row_id(entry)));
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
+        // Top bar: search and the things that concern the whole file.
+        egui::Panel::top("top_bar").frame(bar(p.sidebar)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Password Manager");
-                ui.add_space(16.0);
+                theme::logo(ui, 24.0);
+                ui.add_space(theme::XS);
                 let room = ui.available_width() - 500.0; // without the buttons
-                ui.add(
-                    egui::TextEdit::singleline(&mut screen.search)
-                        .hint_text("Search")
-                        .desired_width(room.clamp(60.0, 170.0)),
-                );
+                let search = ui
+                    .add(
+                        theme::search_input(egui::TextEdit::singleline(&mut screen.search))
+                            .id(search_id)
+                            .hint_text("Search")
+                            .desired_width(room.clamp(80.0, 280.0)),
+                    )
+                    .on_hover_text("Ctrl+F");
+                theme::outline(ui, &search);
+                theme::search_icon(ui, &search);
+                if find {
+                    search.request_focus();
+                }
+                // Enter opens the first match, unless one of them is open already.
+                if search.lost_focus() && fresh_enter(ui) {
+                    let logins = sorted_matches(vault, &screen.search);
+                    let open = logins.iter().any(|e| is_selected(screen.selected.as_deref(), e));
+                    if let Some(entry) = logins.first().filter(|_| !open) {
+                        actions.push(Action::Select(entry.name.clone()));
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Lock").clicked() {
+                    if ui.add(theme::pill("Lock").bare().icon(Icon::Lock)).clicked() {
                         actions.push(Action::Lock);
                     }
-                    if ui.button("+ New login").clicked() {
+                    // Green only while the page below has no green button itself.
+                    let quiet_page = !vault.entries().is_empty()
+                        && screen.editor.is_none()
+                        && screen.health.is_none();
+                    let new_login = theme::pill("New login").icon(Icon::Add);
+                    let new_login = if quiet_page { new_login.primary() } else { new_login };
+                    if ui.add(new_login).on_hover_text("Ctrl+N").clicked() {
                         actions.push(Action::NewLogin);
+                    }
+                    ui.add_space(theme::S);
+                    more_menu(ui, connector.is_some(), &mut actions);
+                    if ui
+                        .add(theme::pill("Sync").bare())
+                        .on_hover_text("Sync your vault with a server you run")
+                        .clicked()
+                    {
+                        actions.push(Action::ShowSyncPanel);
                     }
                     // Toggle the health dashboard on and off.
                     let in_health = screen.health.is_some();
-                    if ui.selectable_label(in_health, "Health check").clicked() {
+                    let health = theme::pill("Health check").bare().selected(in_health);
+                    if ui.add(health).clicked() {
                         actions.push(if in_health {
                             Action::HideHealth
                         } else {
                             Action::ShowHealth
                         });
                     }
-                    let connector_on = connector.is_some();
-                    if ui
-                        .selectable_label(connector_on, "Browser extension")
-                        .on_hover_text("Let the browser extension fill your logins")
-                        .clicked()
-                    {
-                        actions.push(Action::ShowConnectorPanel);
-                    }
-                    if ui
-                        .button("Sync")
-                        .on_hover_text("Sync your vault with a server you run")
-                        .clicked()
-                    {
-                        actions.push(Action::ShowSyncPanel);
-                    }
-                    if ui
-                        .button("Import")
-                        .on_hover_text(
-                            "Bring in logins from a Chrome, Edge, Firefox or Bitwarden CSV file",
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::Import);
-                    }
                 });
             });
-            ui.add_space(6.0);
         });
 
-        // Bottom bar: idle timer, clipboard timer and messages.
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Locks after {} idle", clock(time_left)));
-                if let Some(copied) = copied.as_ref() {
-                    ui.separator();
-                    ui.label(format!("Clipboard clears in {} s", copied.time_left().as_secs() + 1));
-                }
-                if let Some((message, is_error)) = &screen.message {
-                    ui.separator();
-                    show_message(ui, message, *is_error);
-                }
-            });
+        // Bottom bar: messages on the left, timers on the right.
+        egui::Panel::bottom("status_bar").frame(bar(p.sidebar)).show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 18.0;
             if let Some(why) = backup_warning {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("Your last change was saved, but {why}"),
-                );
+                ui.colored_label(p.warn, format!("Your last change was saved, but {why}"));
             }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let idle = format!("Locks after {} idle", clock(time_left));
+                    ui.label(theme::small(ui, idle));
+                    if let Some(copied) = copied.as_ref() {
+                        let left = whole_seconds(copied.time_left());
+                        let line = format!("Clipboard clears in {left} s");
+                        ui.add_space(theme::M);
+                        ui.label(theme::small(ui, line));
+                    }
+                    if connector.is_some() {
+                        ui.add_space(theme::M);
+                        ui.label(theme::small(ui, "Browser extension on"));
+                    }
+                    let wrapped =
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+                    ui.with_layout(wrapped, |ui| {
+                        if let Some((message, is_error)) = &screen.message {
+                            show_message(ui, message, *is_error);
+                        }
+                    });
+                });
+            });
         });
 
         // Left: the list of logins, filtered by the search box.
-        egui::Panel::left("login_list").resizable(true).default_size(240.0).show(ui, |ui| {
-            egui::Panel::bottom("file_buttons").show_separator_line(false).show(ui, |ui| {
-                if ui.button("Restore from backup").clicked() {
-                    actions.push(Action::ShowRestorePanel);
-                }
-                if ui.button("Change master password").clicked() {
-                    actions.push(Action::ShowChangeMaster);
-                }
-                ui.add_space(4.0);
-            });
-            ui.add_space(6.0);
-            let mut logins: Vec<&Entry> =
-                vault.entries().iter().filter(|e| matches_search(e, &screen.search)).collect();
-            logins.sort_by_key(|e| e.name.to_lowercase());
+        egui::Panel::left("login_list")
+            .resizable(true)
+            .default_size(256.0)
+            .frame(bar(p.sidebar))
+            .show(ui, |ui| {
+                let logins = sorted_matches(vault, &screen.search);
 
-            if vault.entries().is_empty() {
-                ui.label("No logins yet. Click \"+ New login\" to add your first one.");
-            } else if logins.is_empty() {
-                ui.label("Nothing matches your search.");
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for entry in logins {
-                    let selected = screen
-                        .selected
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&entry.name));
-                    let mut text = printable(&entry.name);
-                    if !entry.username.is_empty() {
-                        text = format!("{text}\n{}", printable(&entry.username));
-                    }
-                    let row = egui::Button::selectable(selected, text)
-                        .min_size(egui::vec2(ui.available_width(), 0.0));
-                    if ui.add(row).clicked() {
-                        actions.push(Action::Select(entry.name.clone()));
+                if vault.entries().is_empty() {
+                    theme::hint(ui, "Your logins will be listed here.");
+                } else if logins.is_empty() {
+                    theme::hint(ui, "No logins match your search.");
+                    if theme::button(ui, "Clear search").clicked() {
+                        screen.search.clear();
                     }
                 }
+                let reveal = std::mem::take(&mut screen.reveal);
+                // Letter headings only help once the list is long.
+                let grouped = logins.len() >= GROUP_FROM;
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let mut group = None;
+                    for entry in logins {
+                        let letter = initial(&entry.name);
+                        if grouped && group != Some(letter) {
+                            group = Some(letter);
+                            group_heading(ui, letter);
+                        }
+                        let selected = is_selected(screen.selected.as_deref(), entry);
+                        let row = login_row(ui, entry, selected);
+                        if selected && reveal {
+                            row.scroll_to_me(None);
+                        }
+                        if row.clicked() {
+                            actions.push(Action::Select(entry.name.clone()));
+                        }
+                    }
+                });
             });
-        });
 
         // Right: the health dashboard, the editor, the selected login, or a hint.
-        egui::CentralPanel::default_margins().show(ui, |ui| {
+        let page = egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(24, 16));
+        egui::CentralPanel::default_margins().frame(page).show(ui, |ui| {
             if let Some(hv) = screen.health.as_ref() {
                 health_ui(ui, hv, &mut actions);
             } else if let Some(editor) = screen.editor.as_mut() {
-                scrolled(ui, |ui| editor_ui(ui, editor, &mut actions));
+                scrolled(ui, |ui| editor_ui(ui, editor, &mut settings.generator, &mut actions));
             } else if let Some(entry) = screen.selected.as_deref().and_then(|name| vault.find(name))
             {
-                scrolled(ui, |ui| details_ui(ui, entry, &mut screen.show_password, &mut actions));
-            } else {
-                ui.add_space(40.0);
-                ui.vertical_centered(|ui| match vault.entries().len() {
-                    0 => ui.label("No passwords saved yet."),
-                    1 => ui.label("1 login saved. Pick it on the left to see it."),
-                    n => ui.label(format!("{n} logins saved. Pick one on the left to see it.")),
+                scrolled(ui, |ui| {
+                    let show = &mut screen.show_password;
+                    details_ui(ui, entry, show, feedback.as_ref(), &mut actions)
                 });
+            } else {
+                empty_ui(ui, vault.entries().len(), &mut actions);
             }
         });
 
+        if let Some(finder) = screen.finder.as_mut() {
+            finder_ui(ui, finder, vault, feedback.as_ref(), &mut actions);
+            // It may be further down the list than what is on screen.
+            screen.reveal |= actions.iter().any(|action| matches!(action, Action::Select(_)));
+        }
+
         // "Delete this login?" pop-up.
         if let Some(name) = screen.confirm_delete.clone() {
-            let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ui.ctx(), |ui| {
-                ui.set_width(300.0);
-                ui.heading("Delete this login?");
+            let closed = dialog(ui.ctx(), "confirm_delete", 340.0, "Delete this login?", |ui| {
                 ui.label(format!(
                     "\"{}\" will be removed from your passwords for good.",
                     printable(&name)
                 ));
-                ui.add_space(8.0);
+                ui.add_space(theme::S);
                 ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
+                    if theme::destructive(ui, "Delete").clicked() {
                         actions.push(Action::Delete(name.clone()));
                     }
-                    if ui.button("Cancel").clicked() {
+                    if theme::button(ui, "Cancel").clicked() {
                         screen.confirm_delete = None;
                     }
                 });
             });
-            if modal.should_close() {
+            if closed {
                 screen.confirm_delete = None;
             }
         }
 
         // The import pop-up.
         if let Some(view) = &screen.import {
-            let modal = egui::Modal::new(egui::Id::unique("import")).show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
-                ui.heading("Import logins");
-                ui.add_space(6.0);
+            let closed = dialog(ui.ctx(), "import", 440.0, "Import logins", |ui| {
                 import_ui(ui, view, &mut actions);
             });
-            if modal.should_close() {
+            if closed {
                 actions.push(Action::CloseImport);
             }
         }
 
         // The browser-extension pop-up.
         if screen.connector_panel {
-            let modal =
-                egui::Modal::new(egui::Id::unique("connector_panel")).show(ui.ctx(), |ui| {
-                    ui.set_width(420.0);
-                    ui.heading("Browser extension");
-                    ui.add_space(4.0);
-                    ui.label(
-                        "Let the extension fill your saved logins. Your vault stays on this \
-                         computer and fills only on a click.",
-                    );
-                    ui.add_space(12.0);
+            let closed = dialog(ui.ctx(), "connector_panel", 580.0, "Browser extension", |ui| {
+                ui.label(
+                    "Let the extension fill your saved logins. Your vault stays on this computer \
+                     and fills only on a click.",
+                );
+                ui.add_space(theme::S);
 
-                    // Step 1: write the extension files out (they're baked into
-                    // the app, so there's nothing extra to download).
-                    ui.strong("1. Save the extension files, then load the folder in your browser.");
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save for Chrome or Edge").clicked() {
-                            actions.push(Action::SaveExtension(ExtensionFlavor::Chromium));
-                        }
-                        if ui.button("Save for Firefox").clicked() {
-                            actions.push(Action::SaveExtension(ExtensionFlavor::Firefox));
-                        }
-                    });
-                    if let Some((flavor, folder)) = &screen.extension_saved {
-                        ui.add_space(4.0);
-                        ui.label(format!("Saved to {}", folder.display()));
-                        if ui.button("Copy folder path").clicked() {
-                            actions.push(Action::CopyExtensionPath);
-                        }
-                        ui.label(flavor.how_to_load());
+                // Step 1: write the extension files out (they're baked into
+                // the app, so there's nothing extra to download).
+                ui.label(theme::strong(
+                    "1. Save the extension files, then load the folder in your browser.",
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if theme::button(ui, "Save for Chrome or Edge").clicked() {
+                        actions.push(Action::SaveExtension(ExtensionFlavor::Chromium));
                     }
-                    ui.add_space(12.0);
-
-                    // Step 2: run the connector and hand over the token.
-                    ui.strong(
-                        "2. Turn the connector on and paste the token into the extension's \
-                         settings.",
-                    );
-                    ui.add_space(4.0);
-                    match connector.as_ref() {
-                        None => {
-                            if ui.button("Turn on").clicked() {
-                                actions.push(Action::StartConnector);
-                            }
-                        }
-                        Some(server) => {
-                            ui.label("On.");
-                            ui.add_space(4.0);
-                            // Not selectable, so it is copied with the button,
-                            // which clears the clipboard afterwards.
-                            let token = egui::RichText::new(server.token()).monospace();
-                            ui.add(egui::Label::new(token).selectable(false).wrap());
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Copy token").clicked() {
-                                    actions.push(Action::CopyConnectorToken);
-                                }
-                                if ui
-                                    .button("Reset token")
-                                    .on_hover_text("Makes a new one. The old one stops working.")
-                                    .clicked()
-                                {
-                                    actions.push(Action::ResetConnectorToken);
-                                }
-                                if ui.button("Turn off").clicked() {
-                                    actions.push(Action::StopConnector);
-                                }
-                            });
-                        }
+                    if theme::button(ui, "Save for Firefox").clicked() {
+                        actions.push(Action::SaveExtension(ExtensionFlavor::Firefox));
                     }
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "After you update pm, save the files again, reload the extension in \
-                             your browser and paste the token once more. If you loaded it from a \
-                             folder next to pm.exe before, remove that one first. The README on \
-                             the project page has every step.",
-                        )
-                        .weak(),
-                    );
-                    ui.add_space(10.0);
-                    if ui.button("Close").clicked() {
-                        actions.push(Action::HideConnectorPanel);
+                    if screen.extension_saved.is_some()
+                        && theme::button(ui, "Copy folder path").clicked()
+                    {
+                        actions.push(Action::CopyExtensionPath);
                     }
                 });
-            if modal.should_close() {
+                if let Some((flavor, folder)) = &screen.extension_saved {
+                    theme::hint(ui, format!("Saved to {}", folder.display()));
+                    theme::hint(ui, flavor.how_to_load());
+                }
+
+                // Step 2: run the connector and hand over the token.
+                ui.label(theme::strong(
+                    "2. Turn the connector on and paste the token into the extension's settings.",
+                ));
+                match connector.as_ref() {
+                    None => {
+                        if theme::primary(ui, true, "Turn on").clicked() {
+                            actions.push(Action::StartConnector);
+                        }
+                    }
+                    Some(server) => {
+                        ui.colored_label(theme::palette(ui).success, "On.");
+                        // Not selectable, so it is copied with the button,
+                        // which clears the clipboard afterwards.
+                        let token = egui::RichText::new(server.token())
+                            .font(egui::FontId::monospace(theme::SMALL));
+                        ui.add(egui::Label::new(token).selectable(false).wrap());
+                        ui.horizontal(|ui| {
+                            let copied = feedback.as_ref().filter(|f| f.what == Copied::Token);
+                            let copy = copy_pill("Copy token", copied);
+                            let copy = if copied.is_none() { copy.primary() } else { copy };
+                            if ui.add(copy.min_width(TOKEN_WIDTH)).clicked() {
+                                actions.push(Action::CopyConnectorToken);
+                            }
+                            if ui
+                                .add(theme::pill("Reset token"))
+                                .on_hover_text("Makes a new one. The old one stops working.")
+                                .clicked()
+                            {
+                                actions.push(Action::ResetConnectorToken);
+                            }
+                            if theme::button(ui, "Turn off").clicked() {
+                                actions.push(Action::StopConnector);
+                            }
+                        });
+                    }
+                }
+                theme::divider(ui);
+                theme::hint(
+                    ui,
+                    "After you update pm, save the files again, reload the extension in your \
+                     browser and paste the token once more. If you loaded it from a folder next \
+                     to pm.exe before, remove that one first. The README on the project page has \
+                     every step.",
+                );
+                if theme::button(ui, "Close").clicked() {
+                    actions.push(Action::HideConnectorPanel);
+                }
+            });
+            if closed {
                 screen.connector_panel = false;
+            }
+        }
+
+        // The settings pop-up.
+        if screen.settings_panel {
+            let closed = dialog(ui.ctx(), "settings", 440.0, "Settings", |ui| {
+                settings_ui(ui, settings, settings_error.as_deref(), &mut actions);
+            });
+            if closed {
+                screen.settings_panel = false;
             }
         }
 
         // The master password pop-up.
         if let Some(change) = &mut screen.change_master {
-            let modal = egui::Modal::new(egui::Id::unique("change_master")).show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
-                ui.heading("Change master password");
-                ui.add_space(6.0);
-                change_master_ui(ui, change, &mut actions);
+            let title = "Change master password";
+            let closed = dialog(ui.ctx(), "change_master", 400.0, title, |ui| {
+                let options = settings.generator.passphrase();
+                change_master_ui(ui, change, options, &mut actions);
             });
-            if modal.should_close() {
+            if closed {
                 actions.push(Action::HideChangeMaster);
             }
         }
 
         // The "can't save to this file" pop-up.
         if let Some(replaced) = &screen.replaced {
-            let modal = egui::Modal::new(egui::Id::unique("replaced")).show(ui.ctx(), |ui| {
-                ui.set_width(400.0);
-                ui.heading("The password file was replaced");
-                ui.add_space(4.0);
+            let title = "The password file was replaced";
+            let closed = dialog(ui.ctx(), "replaced", 420.0, title, |ui| {
                 ui.label(
                     "It was removed, or replaced by another program, or its master password was \
                      changed. This window can't save to it, so nothing was saved.",
                 );
-                ui.add_space(6.0);
                 ui.label(
                     "Copy anything you need, or save your version as a separate file. It opens \
                      with the master password you last used in this window.",
                 );
                 if let Some((message, is_error)) = &replaced.result {
-                    ui.add_space(6.0);
-                    show_message(ui, message, *is_error);
+                    let tone = if *is_error { theme::Tone::Error } else { theme::Tone::Success };
+                    theme::banner(ui, tone, printable(message));
                 }
-                ui.add_space(10.0);
+                ui.add_space(theme::S);
                 ui.horizontal(|ui| {
                     let saved = matches!(replaced.result, Some((_, false)));
-                    if !saved && ui.button("Save as separate file").clicked() {
+                    if !saved && theme::primary(ui, true, "Save as separate file").clicked() {
                         actions.push(Action::SaveSeparately);
                     }
-                    if ui.button("Go back").clicked() {
+                    if theme::button(ui, "Go back").clicked() {
                         actions.push(Action::GoBack);
                     }
-                    if ui.button("Lock").clicked() {
+                    if theme::button(ui, "Lock").clicked() {
                         actions.push(Action::Lock);
                     }
                 });
             });
-            if modal.should_close() {
+            if closed {
                 screen.replaced = None;
             }
         }
@@ -1581,67 +1948,69 @@ impl App {
         // The restore pop-up.
         if let Some(backups) = &screen.restore_panel {
             let syncing = matches!(screen.sync.status, SyncStatus::Running(_));
-            let modal = egui::Modal::new(egui::Id::unique("restore_panel")).show(ui.ctx(), |ui| {
-                ui.set_width(360.0);
-                ui.heading("Restore from backup");
-                ui.add_space(4.0);
+            let closed = dialog(ui.ctx(), "restore_panel", 440.0, "Restore from backup", |ui| {
                 ui.label(
-                    "A copy is saved before every change. Your current password file is backed \
-                     up before a restore, and the app locks afterwards.",
+                    "A copy is saved before every change. Your current password file is backed up \
+                     before a restore, and the app locks afterwards.",
                 );
                 if screen.editor.as_ref().is_some_and(Editor::has_changes) {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
+                    theme::banner(
+                        ui,
+                        theme::Tone::Error,
                         "What you typed in the open login isn't saved. Restoring discards it.",
                     );
                 }
-                ui.add_space(8.0);
+                ui.add_space(theme::XS);
                 if backups.backups.is_empty() {
-                    ui.label("No backups yet.");
+                    theme::hint(ui, "No backups yet. The first one is made at your next change.");
                 } else if let Some(chosen) = backup_list(ui, backups, !syncing) {
                     actions.push(Action::Restore(chosen));
                 }
                 if syncing {
-                    ui.weak("Wait for the sync to finish.");
+                    theme::hint(ui, "Wait for the sync to finish.");
                 }
-                ui.add_space(10.0);
-                if ui.button("Close").clicked() {
+                ui.add_space(theme::S);
+                if theme::button(ui, "Close").clicked() {
                     actions.push(Action::HideRestorePanel);
                 }
             });
-            if modal.should_close() {
+            if closed {
                 screen.restore_panel = None;
             }
         }
 
         // The sync pop-up.
         if screen.sync_panel {
-            let modal = egui::Modal::new(egui::Id::unique("sync_panel")).show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
-                ui.heading("Sync");
-                ui.add_space(4.0);
-                ui.label(
-                    "Sync your vault with a server you run yourself (pm-server). The file stays \
-                     encrypted, and this never needs your master password.",
-                );
-                ui.add_space(12.0);
+            let closed = dialog(ui.ctx(), "sync_panel", 440.0, "Sync", |ui| {
+                // Once there is a question, that is what this window is about.
+                let asking = matches!(screen.sync.status, SyncStatus::Question { .. });
+                if !asking {
+                    ui.label(
+                        "Sync your vault with a server you run yourself (pm-server). The file \
+                         stays encrypted, and this never needs your master password.",
+                    );
+                    ui.add_space(theme::S);
+                }
 
-                ui.strong("Server address");
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut screen.sync.server)
+                let width = ui.available_width();
+                ui.label(theme::strong("Server address"));
+                let address = ui.add(
+                    theme::input(egui::TextEdit::singleline(&mut screen.sync.server))
                         .hint_text("http://127.0.0.1:8080")
-                        .desired_width(320.0),
+                        .desired_width(width),
                 );
-                ui.add_space(8.0);
-                ui.strong("Access token");
-                ui.add_space(4.0);
-                secret_box(ui, true, sync_token, true, 320.0, "Only if your server needs one");
-                ui.weak(
-                    "It isn't saved, so enter it again after you restart pm. If PM_SYNC_TOKEN is \
-                     set on this computer, it's filled in from there.",
-                );
-                ui.add_space(10.0);
+                theme::outline(ui, &address);
+                ui.label(theme::strong("Access token"));
+                let hint = "Only if your server needs one";
+                secret_box(ui, true, sync_token, true, width, hint);
+                if !asking {
+                    theme::hint(
+                        ui,
+                        "It isn't saved, so enter it again after you restart pm. If PM_SYNC_TOKEN \
+                         is set on this computer, it's filled in from there.",
+                    );
+                }
+                ui.add_space(theme::XS);
 
                 let running = matches!(screen.sync.status, SyncStatus::Running(_));
                 match &screen.sync.status {
@@ -1652,48 +2021,49 @@ impl App {
                             ui.label("Syncing...");
                         });
                     }
-                    SyncStatus::Done(line) => {
-                        ui.label(line);
-                    }
-                    SyncStatus::Failed(err) => {
-                        ui.colored_label(ui.visuals().error_fg_color, err);
-                    }
-                    SyncStatus::Question { text, can_keep_server } => {
-                        ui.colored_label(ui.visuals().warn_fg_color, text);
-                        ui.add_space(6.0);
-                        if *can_keep_server {
-                            ui.horizontal(|ui| {
-                                if ui.button("Keep mine").clicked() {
-                                    actions.push(Action::SyncKeepMine);
-                                }
-                                if ui.button("Keep the server's").clicked() {
-                                    actions.push(Action::SyncKeepServer);
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.weak("The copy you don't keep is backed up first.");
-                        } else if ui.button("Upload mine").clicked() {
-                            actions.push(Action::SyncKeepMine);
-                        }
+                    SyncStatus::Done(line) => theme::banner(ui, theme::Tone::Success, line),
+                    SyncStatus::Failed(err) => theme::banner(ui, theme::Tone::Error, err),
+                    SyncStatus::Question { text, keep_server } => {
+                        theme::notice(ui, theme::Tone::Warn, text, |ui| {
+                            ui.add_space(theme::XS);
+                            if let Some(how) = keep_server {
+                                ui.horizontal(|ui| {
+                                    if theme::button(ui, "Keep mine").clicked() {
+                                        actions.push(Action::SyncKeepMine);
+                                    }
+                                    if theme::button(ui, "Keep the server's").clicked() {
+                                        actions.push(Action::SyncKeepServer(*how));
+                                    }
+                                });
+                                theme::hint(ui, "The copy you don't keep is backed up first.");
+                            } else if theme::button(ui, "Upload mine").clicked() {
+                                actions.push(Action::SyncKeepMine);
+                            }
+                        });
                     }
                 }
-                ui.add_space(10.0);
+                ui.add_space(theme::S);
                 // A download locks the vault, which closes the editor.
                 let typing = screen.editor.as_ref().is_some_and(Editor::has_changes);
                 if typing {
-                    ui.weak("Save or cancel the open login first.");
+                    theme::hint(ui, "Save or cancel the open login first.");
                 }
                 ui.horizontal(|ui| {
                     let ready = !running && !typing;
-                    if ui.add_enabled(ready, egui::Button::new("Sync now")).clicked() {
+                    // Neither answer above is the recommended one, so none is green.
+                    let sync = match asking {
+                        true => ui.add_enabled(ready, theme::pill("Sync now")),
+                        false => theme::primary(ui, ready, "Sync now"),
+                    };
+                    if sync.clicked() {
                         actions.push(Action::SyncNow);
                     }
-                    if ui.button("Close").clicked() {
+                    if theme::button(ui, "Close").clicked() {
                         actions.push(Action::HideSyncPanel);
                     }
                 });
             });
-            if modal.should_close() {
+            if closed {
                 screen.sync_panel = false;
             }
         }
@@ -1831,6 +2201,7 @@ impl App {
         let current = std::mem::take(&mut form.current);
         let new = std::mem::take(&mut form.new);
         form.confirm = Zeroizing::default();
+        form.suggested = None;
         let method = vault.hardware_method_used();
         let message = match method {
             Some(_) => "Changing it. Touch your security key each time it blinks.",
@@ -1886,8 +2257,13 @@ impl App {
             false => Vec::new(),
         };
         let (elsewhere, backups): (Vec<_>, Vec<_>) = found.into_iter().partition(|b| b.elsewhere);
+        let neither = match checked {
+            true => backup::opened_by_neither(&old, vault, &path, &self.backup_dir),
+            false => Vec::new(),
+        };
         form.step = ChangeStep::Changed(OldCopies {
             backups,
+            neither,
             elsewhere: elsewhere.len(),
             checked,
             synced: SyncState::sidecar_path(&path).exists(),
@@ -1948,18 +2324,38 @@ impl App {
         self.main_screen.replaced = Some(Replaced { result: Some(result) });
     }
 
-    fn copy(&mut self, secret: &str, clear_after: Duration, done: String) {
-        self.clear_clipboard();
+    fn copy(&mut self, secret: &str, clear_after: Duration, done: String, what: Option<Copied>) {
         self.main_screen.message = Some(match CopiedSecret::copy(secret, clear_after) {
             Ok(copied) => {
+                self.forget_copied();
                 self.copied = Some(copied);
+                self.last_copy = what.map(|what| LastCopy { what, at: Instant::now() });
                 (done, false)
             }
-            Err(e) => (format!("Couldn't copy: {e}"), true),
+            Err(e) => {
+                self.clear_clipboard();
+                (format!("Couldn't copy: {e}"), true)
+            }
         });
     }
 
+    // Something else was just copied over it. Clearing it before that instead would
+    // lose the new copy on Linux: X11 reports the clearing late, and arboard then
+    // drops whatever it holds.
+    fn forget_copied(&mut self) {
+        self.last_copy = None;
+        if let Some(copied) = self.copied.take() {
+            copied.replaced();
+        }
+    }
+
+    fn feedback(&self) -> Option<Feedback> {
+        let left = self.copied.as_ref().map(CopiedSecret::time_left);
+        feedback(self.last_copy.as_ref(), left, Instant::now())
+    }
+
     fn clear_clipboard(&mut self) {
+        self.last_copy = None;
         if let Some(copied) = self.copied.take() {
             self.clearing = Some(copied.clear_in_background());
         }
@@ -2024,7 +2420,13 @@ impl App {
         ) {
             self.forget_typed_text();
         }
-        let Some(vault) = self.session.as_mut().and_then(|s| s.peek()) else {
+        // Whatever this changes is drawn right away, also after a key press.
+        self.ctx.request_repaint();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let timer = session.idle_timer();
+        let Some(vault) = session.peek() else {
             return;
         };
         let screen = &mut self.main_screen;
@@ -2037,17 +2439,23 @@ impl App {
             | Action::SaveEditor
             | Action::SaveSeparately
             | Action::ChangeMaster => {}
+            Action::ShowFinder => screen.finder = Some(Finder::default()),
+            Action::HideFinder => screen.finder = None,
             Action::GoBack => screen.replaced = None,
             Action::ShowChangeMaster => screen.change_master = Some(ChangeMaster::default()),
             Action::HideChangeMaster => screen.change_master = None,
-            Action::DeleteOldBackups => {
+            Action::DeleteOldBackups | Action::DeleteOtherBackups => {
                 if let Some(ChangeMaster { step: ChangeStep::Changed(old), .. }) =
                     &mut screen.change_master
                 {
-                    let deleted = backup::delete(&old.backups);
+                    let chosen = match action {
+                        Action::DeleteOldBackups => &mut old.backups,
+                        _ => &mut old.neither,
+                    };
+                    let deleted = backup::delete(chosen);
                     old.result = Some(match deleted {
                         Ok(()) => {
-                            let gone = std::mem::take(&mut old.backups);
+                            let gone = std::mem::take(chosen);
                             (format!("Deleted {}.", count(gone.len(), "backup")), false)
                         }
                         Err(e) => (format!("Couldn't delete every backup: {e}"), true),
@@ -2080,21 +2488,28 @@ impl App {
                 if let Some(entry) = vault.find(&name) {
                     let password = Zeroizing::new(entry.password.clone());
                     let done = format!("Copied the password for {name}.");
-                    self.copy(&password, clipboard::CLIPBOARD_CLEAR_AFTER, done);
+                    let what = Some(Copied::Password(entry.name.clone()));
+                    self.copy(&password, clipboard::CLIPBOARD_CLEAR_AFTER, done, what);
                 }
             }
             Action::CopyTyped(secret) => {
-                self.copy(&secret, clipboard::CLIPBOARD_CLEAR_AFTER, "Copied.".into());
+                self.copy(&secret, clipboard::CLIPBOARD_CLEAR_AFTER, "Copied.".into(), None);
             }
             Action::CopyUsername(name) => {
                 if let Some(entry) = vault.find(&name) {
                     let username = entry.username.clone();
-                    // The timer for a password copied before this is over.
-                    self.clear_clipboard();
+                    let what = Copied::Username(entry.name.clone());
                     let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(username));
                     self.main_screen.message = Some(match copied {
-                        Ok(()) => ("Copied the username.".into(), false),
-                        Err(e) => (format!("Couldn't copy: {e}"), true),
+                        Ok(()) => {
+                            self.forget_copied();
+                            self.last_copy = Some(LastCopy { what, at: Instant::now() });
+                            ("Copied the username.".into(), false)
+                        }
+                        Err(e) => {
+                            self.clear_clipboard();
+                            (format!("Couldn't copy: {e}"), true)
+                        }
                     });
                 }
             }
@@ -2109,6 +2524,7 @@ impl App {
                             &code,
                             clipboard::CODE_CLEAR_AFTER,
                             "Copied the 2FA code.".into(),
+                            Some(Copied::Code(name)),
                         );
                     }
                     Err(e) => {
@@ -2126,6 +2542,8 @@ impl App {
                 screen.health = Some(HealthView { report, breach: BreachStatus::Idle });
             }
             Action::HideHealth => screen.health = None,
+            Action::ShowSettings => screen.settings_panel = true,
+            Action::HideSettings => screen.settings_panel = false,
             Action::ShowConnectorPanel => screen.connector_panel = true,
             Action::HideConnectorPanel => screen.connector_panel = false,
             Action::StartConnector => match browser::BrowserConfig::load_or_create(&path) {
@@ -2135,10 +2553,12 @@ impl App {
                         browser::DEFAULT_ADDR,
                         cfg.token(vault),
                         records,
+                        timer,
                     ) {
                         Ok(server) => {
                             self.connector = Some(server);
-                            screen.message = Some(("Browser extension is on.".into(), false));
+                            // The bottom line says it's on for as long as it is.
+                            screen.message = None;
                         }
                         Err(e) => {
                             screen.message = Some((
@@ -2162,7 +2582,7 @@ impl App {
                 if let Some(server) = self.connector.as_ref() {
                     let token = Zeroizing::new(server.token().to_string());
                     let done = "Token copied. Paste it into the extension's settings.".into();
-                    self.copy(&token, clipboard::TOKEN_CLEAR_AFTER, done);
+                    self.copy(&token, clipboard::TOKEN_CLEAR_AFTER, done, Some(Copied::Token));
                 }
             }
             Action::ResetConnectorToken => {
@@ -2243,10 +2663,14 @@ impl App {
                 screen.sync_panel = true;
             }
             Action::HideSyncPanel => screen.sync_panel = false,
-            Action::SyncNow => start_sync_worker(screen, &path, &self.sync_token, Force::Auto),
-            Action::SyncKeepMine => start_sync_worker(screen, &path, &self.sync_token, Force::Push),
-            Action::SyncKeepServer => {
-                start_sync_worker(screen, &path, &self.sync_token, Force::Pull)
+            Action::SyncNow => {
+                start_sync_worker(screen, &path, &self.sync_token, Force::Auto, vault)
+            }
+            Action::SyncKeepMine => {
+                start_sync_worker(screen, &path, &self.sync_token, Force::Push, vault)
+            }
+            Action::SyncKeepServer(how) => {
+                start_sync_worker(screen, &path, &self.sync_token, how, vault)
             }
             Action::CheckBreaches => {
                 if let Some(hv) = screen.health.as_mut() {
@@ -2259,9 +2683,12 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.handle_tray(ctx);
+        #[cfg(windows)]
+        self.keep_title_bar(ctx, frame);
         #[cfg(windows)]
         let closing_hides = self.tray.is_some();
         #[cfg(not(windows))]
@@ -2272,6 +2699,17 @@ impl eframe::App for App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+
+        #[cfg(windows)]
+        let full = !self.compact;
+        #[cfg(not(windows))]
+        let full = true;
+        let (now, closing) = (Instant::now(), ctx.input(|i| i.viewport().close_requested()));
+        let size = ctx.input(|i| size_to_keep(i.viewport())).filter(|_| full);
+        if let Some(size) = self.size_watch.chosen(size, now, closing) {
+            self.settings.window = size;
+        }
+        self.keep_settings(now, closing);
 
         self.check_background_work();
         self.check_change_work();
@@ -2319,7 +2757,94 @@ impl eframe::App for App {
     }
 }
 
+// The window's size, unless it is maximized or not the full window at the moment.
+fn size_to_keep(window: &egui::ViewportInfo) -> Option<[u32; 2]> {
+    if [window.maximized, window.minimized, window.fullscreen].contains(&Some(true)) {
+        return None;
+    }
+    let size = rounded(window.inner_rect?.size());
+    let [width, height] = settings::SMALLEST_WINDOW;
+    (size[0] >= width && size[1] >= height).then_some(size)
+}
+
+fn rounded(size: egui::Vec2) -> [u32; 2] {
+    [size.x.round() as u32, size.y.round() as u32]
+}
+
+// Tells a size somebody gave the window from the others it has.
+#[derive(Default)]
+struct SizeWatch {
+    // The size it opened with, if the remembered one didn't fit on this screen. The
+    // remembered one is kept for a larger screen, until the window is resized.
+    shrunk: Option<[u32; 2]>,
+    seen: Option<([u32; 2], Instant)>,
+}
+
+impl SizeWatch {
+    fn chosen(&mut self, size: Option<[u32; 2]>, now: Instant, closing: bool) -> Option<[u32; 2]> {
+        // While a window is being maximized it can have the new size and not say yet
+        // that it is maximized.
+        const SETTLED: Duration = Duration::from_millis(300);
+        // A pixel can be lost to rounding when Windows scales.
+        let same = |a: [u32; 2], b: [u32; 2]| (0..2).all(|side| a[side].abs_diff(b[side]) <= 1);
+        let size = size.filter(|size| !self.shrunk.is_some_and(|shrunk| same(shrunk, *size)));
+        let since = match (size, self.seen) {
+            (Some(size), Some((seen, since))) if seen == size => since,
+            _ => now,
+        };
+        self.seen = size.map(|size| (size, since));
+        let chosen = size.filter(|_| closing || now.saturating_duration_since(since) >= SETTLED);
+        if chosen.is_some() {
+            self.shrunk = None;
+        }
+        chosen
+    }
+}
+
+fn set_theme(ctx: &egui::Context, theme: settings::Theme) {
+    ctx.set_theme(match theme {
+        settings::Theme::System => egui::ThemePreference::System,
+        settings::Theme::Light => egui::ThemePreference::Light,
+        settings::Theme::Dark => egui::ThemePreference::Dark,
+    });
+}
+
 // Pieces of the main screen
+
+// The things done once in a while. The arrow keys work in it, and Escape goes
+// back to the button.
+fn more_menu(ui: &mut egui::Ui, connector_on: bool, actions: &mut Vec<Action>) {
+    let roomy = |style: &mut egui::Style| {
+        egui::containers::menu::menu_style(style);
+        style.spacing.button_padding = egui::vec2(theme::M, 5.0);
+        style.spacing.item_spacing.y = 2.0;
+    };
+    let response = ui.add(theme::pill("More").bare().icon_after(Icon::More));
+    let menu = egui::Popup::menu(&response).gap(theme::XS).style(roomy).show(|ui| {
+        ui.set_width(210.0);
+        if ui.add(theme::row_button("Find a login").shortcut_text("Ctrl+K")).clicked() {
+            actions.push(Action::ShowFinder);
+            ui.close();
+        }
+        theme::divider(ui);
+        let mut item = |ui: &mut egui::Ui, label: &str, on: bool, action: Action| {
+            if ui.add(theme::row_button(label).selected(on)).clicked() {
+                actions.push(action);
+                ui.close();
+            }
+        };
+        item(ui, "Import logins", false, Action::Import);
+        item(ui, "Browser extension", connector_on, Action::ShowConnectorPanel);
+        theme::divider(ui);
+        item(ui, "Restore from backup", false, Action::ShowRestorePanel);
+        item(ui, "Change master password", false, Action::ShowChangeMaster);
+        theme::divider(ui);
+        item(ui, "Settings", false, Action::ShowSettings);
+    });
+    if menu.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        response.request_focus();
+    }
+}
 
 impl Editor {
     fn new(original: Option<Entry>) -> Editor {
@@ -2327,9 +2852,7 @@ impl Editor {
             entry: original.clone().unwrap_or_else(|| Entry::new("", "", "")),
             original,
             show_password: false,
-            generate_length: 20,
-            gen_digits: true,
-            gen_symbols: true,
+            show_totp: false,
             error: None,
             failed: None,
             focus_name: true,
@@ -2346,233 +2869,1049 @@ impl Editor {
         entry.name = entry.name.trim().to_string();
         entry.totp_secret = entry.totp_secret.trim().to_string();
         match entry.name.is_empty() {
-            true => Err("Please give this login a name.".into()),
+            true => Err("Give this login a name.".into()),
             false => Ok(entry),
         }
     }
 }
 
-fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>) {
-    ui.heading(if editor.original.is_some() { "Edit login" } else { "New login" });
-    ui.add_space(8.0);
+// The width of the labels beside the fields, and the widest a page gets.
+const LABEL_WIDTH: f32 = 96.0;
+const PAGE_WIDTH: f32 = 600.0;
 
-    let width = (ui.available_width() - 110.0).clamp(160.0, 420.0);
-    egui::Grid::new("editor").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-        ui.label("Name");
+// A heading with buttons at the far end of it.
+fn page_header(
+    ui: &mut egui::Ui,
+    title: impl FnOnce(&mut egui::Ui),
+    buttons: impl FnOnce(&mut egui::Ui),
+) {
+    let width = ui.available_width().min(PAGE_WIDTH);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 36.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            buttons(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), title);
+        },
+    );
+    ui.add_space(theme::S);
+}
+
+fn row_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(LABEL_WIDTH);
+            let muted = theme::palette(ui).muted;
+            ui.label(egui::RichText::new(text).color(muted));
+        },
+    );
+}
+
+// Room for the longest countdown, so nothing moves when it starts.
+const COPY_WIDTH: f32 = 126.0;
+const TOKEN_WIDTH: f32 = 130.0;
+
+// Says Copied and the seconds until the clipboard clears, once it was pressed.
+fn copy_pill(label: &str, copied: Option<&Feedback>) -> theme::Pill {
+    match copied {
+        None => theme::pill(label).icon(Icon::Copy),
+        Some(Feedback { seconds: None, .. }) => theme::pill("Copied").done(),
+        Some(Feedback { seconds: Some(left), .. }) => {
+            theme::pill(format!("Copied {left} s")).done()
+        }
+    }
+}
+
+// Level with the first line of a tall field, not the middle of it.
+fn top_label(ui: &mut egui::Ui, text: &str) {
+    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| row_label(ui, text));
+}
+
+fn editor_ui(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    generator: &mut settings::Generator,
+    actions: &mut Vec<Action>,
+) {
+    let heading = if editor.original.is_some() { "Edit login" } else { "New login" };
+    page_header(
+        ui,
+        |ui| {
+            ui.label(theme::title(heading));
+        },
+        |ui| {
+            if theme::button(ui, "Cancel").clicked() {
+                actions.push(Action::CancelEditor);
+            }
+            if theme::primary(ui, true, "Save").on_hover_text("Ctrl+S").clicked() {
+                actions.push(Action::SaveEditor);
+            }
+        },
+    );
+    if let Some(error) = &editor.error {
+        ui.scope(|ui| {
+            ui.set_max_width(PAGE_WIDTH);
+            theme::banner(ui, theme::Tone::Error, error);
+        });
+    }
+
+    let width = (ui.available_width().min(PAGE_WIDTH) - LABEL_WIDTH - theme::M).max(160.0);
+    egui::Grid::new("editor").num_columns(2).spacing([theme::M, theme::S]).show(ui, |ui| {
+        row_label(ui, "Name");
         let name_box = ui.add(
-            egui::TextEdit::singleline(&mut editor.entry.name)
+            theme::input(egui::TextEdit::singleline(&mut editor.entry.name))
                 .hint_text("e.g. Email")
                 .desired_width(width),
         );
+        theme::outline(ui, &name_box);
         if editor.focus_name {
             name_box.request_focus();
             editor.focus_name = false;
         }
         ui.end_row();
 
-        ui.label("Username");
-        ui.add(egui::TextEdit::singleline(&mut editor.entry.username).desired_width(width));
+        row_label(ui, "Username");
+        let username = ui.add(
+            theme::input(egui::TextEdit::singleline(&mut editor.entry.username))
+                .desired_width(width),
+        );
+        theme::outline(ui, &username);
         ui.end_row();
 
-        ui.label("Password");
-        ui.horizontal(|ui| {
-            let hidden = !editor.show_password;
-            let password = &mut editor.entry.password;
-            let password_box = secret_box(ui, true, password, hidden, width - 70.0, "");
-            take_copied(&password_box, actions);
-            ui.toggle_value(&mut editor.show_password, "Show");
-        });
-        ui.end_row();
-
-        ui.label("");
-        ui.horizontal(|ui| {
-            if ui.button("Generate").clicked() {
-                let opts =
-                    PasswordOptions { digits: editor.gen_digits, symbols: editor.gen_symbols };
-                let new_password = generate_password_with(editor.generate_length, opts);
-                editor.entry.password.clear();
-                editor.entry.password.push_str(&new_password);
-            }
-            ui.add(egui::Slider::new(&mut editor.generate_length, 8..=64).text("characters"));
-        });
-        ui.end_row();
-
-        ui.label("");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut editor.gen_digits, "digits");
-            ui.checkbox(&mut editor.gen_symbols, "symbols");
-            // Show how strong the current password looks, so the effect of the
-            // options (and of typing their own) is visible straight away.
+        top_label(ui, "Password");
+        // One cell, so that it stays together and apart from the next field.
+        ui.vertical(|ui| {
+            let Editor { entry, show_password, .. } = editor;
+            secret_field(ui, &mut entry.password, show_password, width, "", "password", actions);
+            // How strong it looks, and the generator under that, so the effect
+            // of the options (and of typing their own) is visible.
             if !editor.entry.password.is_empty() {
-                let strength = health::password_strength(&editor.entry.password);
-                ui.separator();
-                ui.colored_label(strength_color(ui, strength), strength.label());
+                strength_meter(ui, health::password_strength(&editor.entry.password));
             }
+            ui.horizontal(|ui| {
+                if theme::button(ui, "Generate").clicked() {
+                    let new = match generator.kind {
+                        Kind::Password => {
+                            generate_password_with(generator.length, generator.password())
+                        }
+                        Kind::Words => generate_passphrase(generator.passphrase()),
+                    };
+                    // Wiped first, because growing leaves the old one behind.
+                    editor.entry.password.zeroize();
+                    editor.entry.password.push_str(&new);
+                }
+                kind_choice(ui, generator, width);
+            });
+            generator_options(ui, generator, width);
+            ui.add_space(theme::XS);
         });
         ui.end_row();
 
-        ui.label("Website");
-        ui.add(
-            egui::TextEdit::singleline(&mut editor.entry.url)
-                .hint_text("optional")
+        row_label(ui, "Website");
+        let url = ui.add(
+            theme::input(egui::TextEdit::singleline(&mut editor.entry.url))
+                .hint_text("Optional")
                 .desired_width(width),
         );
+        theme::outline(ui, &url);
         ui.end_row();
 
-        ui.label("Notes");
-        ui.add(
-            egui::TextEdit::multiline(&mut editor.entry.notes)
-                .hint_text("optional")
-                .desired_rows(3)
+        top_label(ui, "Notes");
+        let notes = ui.add(
+            theme::input(egui::TextEdit::multiline(&mut editor.entry.notes))
+                .hint_text("Optional")
+                .desired_rows(2)
                 .desired_width(width),
         );
+        theme::outline(ui, &notes);
         ui.end_row();
 
-        ui.label("2FA secret");
-        let hint = "optional - paste the key or otpauth:// link";
-        let key_box = secret_box(ui, true, &mut editor.entry.totp_secret, false, width, hint);
-        take_copied(&key_box, actions);
+        row_label(ui, "2FA secret");
+        let hint = "Optional. Paste the key or otpauth:// link";
+        let Editor { entry, show_totp, .. } = editor;
+        secret_field(ui, &mut entry.totp_secret, show_totp, width, hint, "2FA secret", actions);
         ui.end_row();
-    });
 
-    // If they typed a 2FA secret, check it reads as valid and say so, so a bad
-    // paste is caught here rather than when they later ask for a code.
-    let totp = editor.entry.totp_secret.trim();
-    if !totp.is_empty() {
-        match totp::decode_secret(totp) {
-            Ok(_) => {
-                ui.colored_label(ui.visuals().weak_text_color(), "2FA secret looks valid.");
-            }
-            Err(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("2FA secret: {e}"));
-            }
-        }
-    }
-
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        let save = egui::Button::new(egui::RichText::new("Save").strong())
-            .fill(ui.visuals().selection.bg_fill);
-        if ui.add(save).clicked() {
-            actions.push(Action::SaveEditor);
-        }
-        if ui.button("Cancel").clicked() {
-            actions.push(Action::CancelEditor);
+        // If they typed a 2FA secret, check it reads as valid and say so, so a
+        // bad paste is caught here rather than when they later ask for a code.
+        let totp = editor.entry.totp_secret.trim();
+        if !totp.is_empty() {
+            ui.label("");
+            let p = theme::palette(ui);
+            let (text, color) = match totp::decode_secret(totp) {
+                Ok(_) => ("2FA secret looks valid.".to_string(), p.success),
+                Err(e) => (format!("2FA secret: {e}"), p.danger),
+            };
+            let text = egui::RichText::new(text).size(theme::SMALL).color(color);
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                ui.add(egui::Label::new(text).wrap());
+            });
+            ui.end_row();
         }
     });
-    if let Some(error) = &editor.error {
-        ui.colored_label(ui.visuals().error_fg_color, error);
+}
+
+// Room for the generator's options on one line. A small window gets two, so nothing
+// is pushed off the side.
+const ONE_LINE: f32 = 430.0;
+
+fn kind_choice(ui: &mut egui::Ui, generator: &mut settings::Generator, width: f32) {
+    let kinds =
+        [(Kind::Password, "Password", "Random characters"), (Kind::Words, "Words", "Random words")];
+    theme::choice(ui, "kind", &mut generator.kind, &kinds);
+    if width >= ONE_LINE {
+        bits_label(ui, generator.bits());
     }
+}
+
+fn generator_options(ui: &mut egui::Ui, generator: &mut settings::Generator, width: f32) {
+    let one_line = width >= ONE_LINE;
+    let words = generator.kind == Kind::Words;
+    let boxes = |ui: &mut egui::Ui, generator: &mut settings::Generator| {
+        if words {
+            ui.checkbox(&mut generator.capitals, "Capitals");
+            ui.checkbox(&mut generator.number, "Number");
+        } else {
+            ui.checkbox(&mut generator.digits, "Digits");
+            ui.checkbox(&mut generator.symbols, "Symbols");
+        }
+    };
+    let row = |ui: &mut egui::Ui, content: &mut dyn FnMut(&mut egui::Ui)| {
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 28.0;
+            ui.horizontal(content);
+        });
+    };
+    row(ui, &mut |ui| {
+        if words {
+            words_slider(ui, &mut generator.words);
+        } else {
+            let lengths = 8..=settings::LONGEST_PASSWORD;
+            short_slider(ui, egui::Slider::new(&mut generator.length, lengths).text("chars"));
+        }
+        if one_line {
+            ui.add_space(theme::XS);
+            boxes(ui, generator);
+        }
+    });
+    if !one_line {
+        row(ui, &mut |ui| boxes(ui, generator));
+    }
+    if words {
+        ui.horizontal(|ui| {
+            let separators = [
+                (Separator::Dash, "-", "Dash"),
+                (Separator::Dot, ".", "Dot"),
+                (Separator::Underscore, "_", "Underscore"),
+                (Separator::Space, "space", "Space"),
+            ];
+            theme::choice(ui, "separator", &mut generator.separator, &separators);
+            ui.label(theme::small(ui, "between words"));
+        });
+    }
+    if !one_line {
+        bits_label(ui, generator.bits());
+    }
+}
+
+fn short_slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) {
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = 90.0;
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.add(slider);
+    });
+}
+
+fn words_slider(ui: &mut egui::Ui, words: &mut usize) {
+    short_slider(ui, egui::Slider::new(words, MIN_WORDS..=MAX_WORDS).text("words"));
+}
+
+// Rounded down, so that it never promises more than there is.
+fn bits_label(ui: &mut egui::Ui, bits: f64) {
+    ui.label(theme::small(ui, format!("About {} bits", bits.floor()))).on_hover_text(
+        "How hard it is to guess what these options make, even for someone who knows the options. \
+         Every bit doubles the number of guesses.",
+    );
+}
+
+fn settings_ui(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    error: Option<&str>,
+    actions: &mut Vec<Action>,
+) {
+    ui.label(theme::strong("Theme"));
+    let themes = [
+        (settings::Theme::System, "System", "Same as the system"),
+        (settings::Theme::Light, "Light", "Light"),
+        (settings::Theme::Dark, "Dark", "Dark"),
+    ];
+    if theme::choice(ui, "theme", &mut settings.theme, &themes) {
+        set_theme(ui.ctx(), settings.theme);
+    }
+    ui.add_space(theme::S);
+
+    ui.label(theme::strong("Password generator"));
+    let width = ui.available_width();
+    ui.horizontal(|ui| kind_choice(ui, &mut settings.generator, width));
+    generator_options(ui, &mut settings.generator, width);
+    ui.add_space(theme::S);
+
+    theme::divider(ui);
+    theme::hint(
+        ui,
+        "pm also remembers the size of this window. These choices are in settings.json, apart \
+         from your passwords, and nothing in it is secret.",
+    );
+    theme::hint(ui, "The word list is by EFF, used under CC BY 3.0.");
+    if let Some(error) = error {
+        let text = format!(
+            "Couldn't save your choices, so they last until you quit pm: {}",
+            sentence(error)
+        );
+        theme::banner(ui, theme::Tone::Warn, text);
+    }
+    ui.add_space(theme::XS);
+    if theme::button(ui, "Close").clicked() {
+        actions.push(Action::HideSettings);
+    }
+}
+
+// Offers a passphrase for a new master password. It goes in the first box only: typing
+// it again is what shows that it was written down right. The number of words is not
+// saved, because the settings file shouldn't say anything about a master password.
+fn suggest_ui(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    options: PassphraseOptions,
+    suggested: &mut Option<PassphraseOptions>,
+    master: &mut Zeroizing<String>,
+    confirm: &mut Zeroizing<String>,
+) {
+    let mut again = false;
+    if let Some(options) = suggested {
+        let p = theme::palette(ui);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Not selectable, because egui would leave a copy on the clipboard.
+                let phrase = egui::RichText::new(master.as_str()).monospace().size(15.0);
+                ui.add(egui::Label::new(phrase).selectable(false).wrap());
+                strength_meter(ui, health::password_strength(master));
+                bits_label(ui, options.bits());
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        let before = options.words;
+                        words_slider(ui, &mut options.words);
+                        again = options.words != before;
+                        again |= theme::button(ui, "Another").clicked();
+                    });
+                });
+            });
+        theme::banner(
+            ui,
+            theme::Tone::Warn,
+            "Write it down and keep it somewhere safe. If you lose it, nobody can recover it or \
+             your passwords.",
+        );
+    } else if ui.add_enabled(enabled, theme::pill("Suggest a passphrase")).clicked() {
+        *suggested = Some(PassphraseOptions { words: options.words.max(6), ..options });
+        again = true;
+    }
+    if again && let Some(options) = *suggested {
+        *master = generate_passphrase(options);
+        *confirm = Zeroizing::default();
+    }
+}
+
+// Letters, digits and symbols each get a color, so a password that has to be
+// typed somewhere by hand can be read off without mistaking one for another.
+fn revealed(ui: &egui::Ui, password: &str) -> egui::text::LayoutJob {
+    let p = theme::palette(ui);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.break_anywhere = true;
+    let font = egui::FontId::monospace(15.0);
+    let mut buffer = [0; 4];
+    for c in password.chars() {
+        let color = match c {
+            c if c.is_numeric() => p.digit,
+            c if c.is_alphabetic() => p.text,
+            _ => p.warn,
+        };
+        let format = egui::TextFormat::simple(font.clone(), color);
+        job.append(c.encode_utf8(&mut buffer), 0.0, format);
+    }
+    job
 }
 
 fn details_ui(
     ui: &mut egui::Ui,
     entry: &Entry,
     show_password: &mut bool,
+    feedback: Option<&Feedback>,
     actions: &mut Vec<Action>,
 ) {
     let showing = *show_password;
-    ui.heading(printable(&entry.name));
-    ui.add_space(8.0);
+    page_header(
+        ui,
+        |ui| {
+            let (tile, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+            theme::monogram(ui, tile, &printable(&entry.name), true);
+            ui.add_space(theme::XS);
+            ui.add(egui::Label::new(theme::title(printable(&entry.name))).truncate());
+        },
+        |ui| {
+            if ui.add(theme::pill("Delete").bare().danger()).clicked() {
+                actions.push(Action::AskDelete(entry.name.clone()));
+            }
+            if theme::button(ui, "Edit").clicked() {
+                actions.push(Action::Edit(entry.name.clone()));
+            }
+        },
+    );
 
     // The same width for every value, or a long one would push the buttons out
     // of the window, and Show would move them.
-    let width = (ui.available_width() - 250.0).clamp(160.0, 300.0);
-    let value = |ui: &mut egui::Ui, label: egui::Label| {
-        ui.horizontal(|ui| {
-            ui.set_width(width);
-            ui.add(label.wrap());
+    let page = ui.available_width().min(PAGE_WIDTH);
+    let rest = page - LABEL_WIDTH - theme::S;
+    let width = (rest - SHOW_WIDTH - COPY_WIDTH - 2.0 * theme::S).max(120.0);
+    let row = |ui: &mut egui::Ui,
+               name: &str,
+               width: f32,
+               value: &mut dyn FnMut(&mut egui::Ui),
+               buttons: &mut dyn FnMut(&mut egui::Ui)| {
+        ui.scope(|ui| {
+            ui.set_max_width(page);
+            theme::divider(ui);
+            ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
+                row_label(ui, name);
+                ui.horizontal(|ui| {
+                    ui.set_width(width);
+                    value(ui);
+                });
+                buttons(ui);
+            });
         });
     };
-    egui::Grid::new("details").num_columns(3).spacing([12.0, 10.0]).show(ui, |ui| {
-        ui.label("Username");
-        let username = printable(&entry.username);
-        value(ui, egui::Label::new(if username.is_empty() { "-".into() } else { username }));
-        if !entry.username.is_empty() && ui.button("Copy").clicked() {
-            actions.push(Action::CopyUsername(entry.name.clone()));
-        }
-        ui.end_row();
+    let copy = |ui: &mut egui::Ui, what: Copied, keys: &str| {
+        let pill = copy_pill("Copy", feedback.filter(|f| f.what == what));
+        ui.add(pill.min_width(COPY_WIDTH)).on_hover_text(keys).clicked()
+    };
+    // Every Copy sits at the right edge, so a row with no Show button is wider.
+    let wide = width + SHOW_WIDTH + theme::S;
 
-        ui.label("Password");
-        let text = if showing { entry.password.as_str() } else { HIDDEN };
-        // Selecting it and pressing Ctrl+C would leave it on the clipboard.
-        value(ui, egui::Label::new(egui::RichText::new(text).monospace()).selectable(false));
-        ui.horizontal(|ui| {
-            if ui.button("Copy").clicked() {
+    let username = printable(&entry.username);
+    row(
+        ui,
+        "Username",
+        wide,
+        &mut |ui| {
+            if username.is_empty() {
+                let muted = theme::palette(ui).muted;
+                ui.label(egui::RichText::new("None").color(muted));
+            } else {
+                ui.add(egui::Label::new(username.as_str()).wrap());
+            }
+        },
+        &mut |ui| {
+            let what = Copied::Username(entry.name.clone());
+            if !entry.username.is_empty() && copy(ui, what, "Ctrl+U") {
+                actions.push(Action::CopyUsername(entry.name.clone()));
+            }
+        },
+    );
+
+    row(
+        ui,
+        "Password",
+        width,
+        &mut |ui| {
+            // Selecting it and pressing Ctrl+C would leave it on the clipboard.
+            let text: egui::WidgetText = if showing {
+                revealed(ui, &entry.password).into()
+            } else {
+                egui::RichText::new(HIDDEN).monospace().into()
+            };
+            ui.add(egui::Label::new(text).wrap().selectable(false));
+        },
+        &mut |ui| {
+            if ui.add(show_pill(showing)).clicked() {
+                *show_password = !showing;
+            }
+            if copy(ui, Copied::Password(entry.name.clone()), "Ctrl+P") {
                 actions.push(Action::CopyPassword(entry.name.clone()));
             }
-            ui.toggle_value(show_password, if showing { "Hide" } else { "Show" });
-        });
-        ui.end_row();
+        },
+    );
 
-        if !entry.url.is_empty() {
-            ui.label("Website");
-            value(ui, egui::Label::new(printable(&entry.url)));
-            ui.end_row();
-        }
-        if !entry.notes.is_empty() {
-            ui.label("Notes");
-            let lines: Vec<String> = entry.notes.lines().map(printable).collect();
-            value(ui, egui::Label::new(lines.join("\n")));
-            ui.end_row();
-        }
-        if !entry.totp_secret.is_empty() {
-            ui.label("2FA code");
-            match totp::decode_secret(&entry.totp_secret) {
-                Ok(secret) => {
-                    let (code, seconds) = totp::current_code(&secret);
-                    ui.horizontal(|ui| {
-                        ui.set_min_width(width);
+    if !entry.totp_secret.is_empty() {
+        match totp::decode_secret(&entry.totp_secret) {
+            Ok(secret) => {
+                let (code, seconds) = totp::current_code(&secret);
+                row(
+                    ui,
+                    "2FA code",
+                    wide,
+                    &mut |ui| {
                         // A space in the middle (123 456) makes it easier to read.
                         let (first, last) = code.split_at(code.len() / 2);
                         let spaced = egui::RichText::new(format!("{first} {last}")).monospace();
-                        ui.add(egui::Label::new(spaced.size(18.0)).selectable(false));
-                        ui.label(format!("({seconds}s)"));
-                    });
-                    if ui.button("Copy").clicked() {
-                        actions.push(Action::CopyTotp(entry.name.clone()));
-                    }
-                }
-                Err(e) => {
-                    ui.colored_label(ui.visuals().error_fg_color, sentence(&e.to_string()));
-                    ui.label("");
-                }
+                        ui.add(egui::Label::new(spaced.size(20.0)).selectable(false));
+                        ui.add_space(theme::XS);
+                        theme::countdown(ui, seconds, secret.period());
+                    },
+                    &mut |ui| {
+                        if copy(ui, Copied::Code(entry.name.clone()), "Ctrl+T") {
+                            actions.push(Action::CopyTotp(entry.name.clone()));
+                        }
+                    },
+                );
             }
-            ui.end_row();
+            Err(e) => {
+                let why = sentence(&e.to_string());
+                row(
+                    ui,
+                    "2FA code",
+                    wide,
+                    &mut |ui| {
+                        let color = theme::palette(ui).danger;
+                        let text = egui::RichText::new(&why).color(color);
+                        ui.add(egui::Label::new(text).wrap());
+                    },
+                    &mut |_| {},
+                );
+            }
         }
+    }
 
-        if let Some(age) = human_age(entry.updated_at) {
-            // Not "changed", because an import only knows when it saved it.
-            ui.label("Password saved");
-            ui.label(age);
-            ui.end_row();
-        }
+    if !entry.url.is_empty() {
+        let url = printable(&entry.url);
+        row(
+            ui,
+            "Website",
+            rest,
+            &mut |ui| {
+                ui.add(egui::Label::new(url.as_str()).wrap());
+            },
+            &mut |_| {},
+        );
+    }
+    if !entry.notes.is_empty() {
+        let lines: Vec<String> = entry.notes.lines().map(printable).collect();
+        let notes = lines.join("\n");
+        row(
+            ui,
+            "Notes",
+            rest,
+            &mut |ui| {
+                ui.add(egui::Label::new(notes.as_str()).wrap());
+            },
+            &mut |_| {},
+        );
+    }
+    ui.scope(|ui| {
+        ui.set_max_width(page);
+        theme::divider(ui);
     });
-
-    ui.add_space(14.0);
-    ui.horizontal(|ui| {
-        if ui.button("Edit").clicked() {
-            actions.push(Action::Edit(entry.name.clone()));
-        }
-        if ui.button("Delete").clicked() {
-            actions.push(Action::AskDelete(entry.name.clone()));
-        }
-    });
+    if let Some(age) = human_age(entry.updated_at) {
+        // Not "changed", because an import only knows when it saved it.
+        ui.label(theme::small(ui, format!("Password saved {age}")));
+    }
 }
 
 // Small helpers
 
-fn scrolled(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, content);
+// Nothing picked, or nothing to pick.
+fn empty_ui(ui: &mut egui::Ui, saved: usize, actions: &mut Vec<Action>) {
+    ui.add_space((ui.available_height() / 4.0).max(theme::XL));
+    ui.vertical_centered(|ui| {
+        theme::logo(ui, 48.0);
+        ui.add_space(theme::S);
+        if saved == 0 {
+            ui.label(theme::title("No logins yet"));
+            ui.label("Add one yourself, or bring them over from a browser or another manager.");
+            ui.add_space(theme::S);
+            if theme::primary(ui, true, "Add your first login").clicked() {
+                actions.push(Action::NewLogin);
+            }
+            if theme::button(ui, "Import from a file").clicked() {
+                actions.push(Action::Import);
+            }
+        } else {
+            ui.label(theme::section("Pick a login to see it"));
+            let count = count(saved, "login");
+            ui.label(theme::small(ui, format!("{count} saved. Ctrl+K finds one.")));
+        }
+    });
 }
 
-fn big_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
-    let fill = ui.visuals().selection.bg_fill;
-    let button = egui::Button::new(egui::RichText::new(text).strong().size(15.0))
-        .fill(fill)
-        .min_size(egui::vec2(0.0, 34.0));
-    // "Justified" stretches the button across the column, text in the middle.
-    ui.vertical_centered_justified(|ui| ui.add_enabled(enabled, button).clicked()).inner
+// How many logins it takes before the sidebar gets letter headings.
+const GROUP_FROM: usize = 10;
+
+// The letter a login is filed under. Names that start with no letter share '#'.
+fn initial(name: &str) -> char {
+    let first = printable(name).chars().find(|c| c.is_alphanumeric());
+    match first {
+        Some(c) if c.is_alphabetic() => c.to_uppercase().next().unwrap_or(c),
+        _ => '#',
+    }
+}
+
+fn sorted_matches<'a>(vault: &'a Vault, search: &str) -> Vec<&'a Entry> {
+    let mut logins: Vec<&Entry> =
+        vault.entries().iter().filter(|e| matches_search(e, search)).collect();
+    logins.sort_by_cached_key(|e| (initial(&e.name), e.name.to_lowercase()));
+    logins
+}
+
+// The same matches as the list, with the names that start with the search first.
+fn found<'a>(vault: &'a Vault, search: &str) -> Vec<&'a Entry> {
+    let typed = search.trim().to_lowercase();
+    let mut logins = sorted_matches(vault, search);
+    logins.sort_by_key(|entry| {
+        let name = entry.name.to_lowercase();
+        let word = name.split_whitespace().any(|word| word.starts_with(&typed));
+        (!name.starts_with(&typed), !word)
+    });
+    logins
+}
+
+fn is_selected(selected: Option<&str>, entry: &Entry) -> bool {
+    selected.is_some_and(|s| s.eq_ignore_ascii_case(&entry.name))
+}
+
+// -1 for Up, 1 for Down. The key is taken, so no box acts on it too.
+fn arrow_step(ui: &egui::Ui) -> Option<isize> {
+    ui.input_mut(|i| {
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            Some(1)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            Some(-1)
+        } else {
+            None
+        }
+    })
+}
+
+// Where an arrow goes from here. It stops at both ends.
+fn moved(at: Option<usize>, step: isize, len: usize) -> usize {
+    let last = len.saturating_sub(1);
+    match at {
+        Some(at) => at.saturating_add_signed(step).min(last),
+        None if step > 0 => 0,
+        None => last,
+    }
+}
+
+const FIND_KEY: egui::Key = egui::Key::K;
+
+// Ctrl and a key, pressed now. The key is taken either way, so that no text box acts
+// on it. AltGr counts as Ctrl and Alt, and types a letter on some keyboards.
+fn fresh_shortcut(ui: &egui::Ui, wanted: egui::Key) -> bool {
+    let mut fresh = false;
+    ui.input_mut(|i| {
+        i.events.retain(|event| match event {
+            egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
+                if *key == wanted && modifiers.command && !modifiers.alt && !modifiers.shift =>
+            {
+                fresh |= !repeat;
+                false
+            }
+            _ => true,
+        });
+    });
+    fresh
+}
+
+// Ctrl+U, Ctrl+P and Ctrl+T. Taken before a search box is drawn, because Ctrl+U
+// empties a text box, and used after it, when it is clear which login is meant.
+struct CopyKeys {
+    username: bool,
+    password: bool,
+    code: bool,
+}
+
+impl CopyKeys {
+    fn take(ui: &egui::Ui) -> CopyKeys {
+        CopyKeys {
+            username: fresh_shortcut(ui, egui::Key::U),
+            password: fresh_shortcut(ui, egui::Key::P),
+            code: fresh_shortcut(ui, egui::Key::T),
+        }
+    }
+
+    // The same as pressing the copy buttons of this login.
+    fn copy(self, entry: &Entry, actions: &mut Vec<Action>) {
+        let name = || entry.name.clone();
+        if self.username && !entry.username.is_empty() {
+            actions.push(Action::CopyUsername(name()));
+        }
+        if self.password {
+            actions.push(Action::CopyPassword(name()));
+        }
+        if self.code && !entry.totp_secret.is_empty() {
+            actions.push(Action::CopyTotp(name()));
+        }
+    }
+}
+
+// Enter pressed now, not one still being held from the box before.
+fn fresh_enter(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }
+            )
+        })
+    })
+}
+
+fn one_line(
+    ui: &egui::Ui,
+    text: String,
+    size: f32,
+    font: egui::FontFamily,
+    color: egui::Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text,
+        egui::TextFormat::simple(egui::FontId::new(size, font), color),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
+// The tile, name and username of a login, inside `rect`. True when it all fits.
+fn paint_login(ui: &egui::Ui, rect: egui::Rect, entry: &Entry, tile: f32, selected: bool) -> bool {
+    let p = theme::palette(ui);
+    let name = printable(&entry.name);
+    let square = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + theme::S + tile / 2.0, rect.center().y),
+        egui::vec2(tile, tile),
+    );
+    theme::monogram(ui, square, &name, selected);
+
+    let left = square.right() + theme::S;
+    let width = (rect.right() - left - theme::XS).max(10.0);
+    let color = if selected { p.selected_text } else { p.text };
+    let under = if selected { p.selected_text } else { p.muted };
+    let title = one_line(ui, name, theme::BODY, theme::semibold(), color, width);
+    let mut fits = !title.elided;
+    if entry.username.is_empty() {
+        let top = rect.center().y - title.size().y / 2.0;
+        ui.painter().galley(egui::pos2(left, top), title, color);
+    } else {
+        let user = printable(&entry.username);
+        let user = one_line(ui, user, theme::SMALL, egui::FontFamily::Proportional, under, width);
+        fits &= !user.elided;
+        let top = rect.center().y - (title.size().y + user.size().y) / 2.0;
+        let second = top + title.size().y;
+        ui.painter().galley(egui::pos2(left, top), title, color);
+        ui.painter().galley(egui::pos2(left, second), user, under);
+    }
+    fits
+}
+
+// What was cut short in a row, in full.
+fn full_name(entry: &Entry) -> String {
+    let lines = [&entry.name, &entry.username].map(|text| printable(text));
+    lines.join("\n").trim_end().to_string()
+}
+
+fn row_id(entry: &Entry) -> egui::Id {
+    egui::Id::unique(("login_row", entry.name.as_str()))
+}
+
+fn group_heading(ui: &mut egui::Ui, letter: char) {
+    let size = egui::vec2(ui.available_width(), 22.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left() + theme::S, rect.bottom() - 3.0),
+        egui::Align2::LEFT_BOTTOM,
+        letter,
+        egui::FontId::new(theme::SMALL, theme::semibold()),
+        theme::palette(ui).muted,
+    );
+}
+
+// A login in the sidebar.
+fn login_row(ui: &mut egui::Ui, entry: &Entry, selected: bool) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 44.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let id = row_id(entry);
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let name = printable(&entry.name);
+    response.widget_info(|| {
+        let kind = egui::Role::Button;
+        egui::WidgetInfo::selected(kind, true, selected, &name)
+    });
+    if response.has_focus() {
+        // The arrows move the selection, not egui's focus.
+        let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let p = theme::palette(ui);
+    let fill = if selected { Some(p.selected) } else { response.hovered().then_some(p.control) };
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, 8.0, fill);
+    }
+    if response.has_focus() {
+        let stroke = egui::Stroke::new(2.0, p.focus);
+        ui.painter().rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Inside);
+    }
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    match paint_login(ui, rect, entry, 28.0, selected) {
+        true => response,
+        false => response.on_hover_text(full_name(entry)),
+    }
+}
+
+// The bottom line of the tray window. An error is newer than the copy that is still
+// counting down, because a copy that works replaces it.
+#[cfg(any(windows, test))]
+fn flyout_line(left: Option<u64>, message: &Option<(String, bool)>) -> Option<(String, bool)> {
+    match (left, message) {
+        (_, Some((_, true))) => message.clone(),
+        (Some(left), _) => Some((format!("Copied. Clipboard clears in {left} s."), false)),
+        (None, _) => message.clone(),
+    }
+}
+
+#[cfg(any(windows, test))]
+const FLYOUT_BUTTON: f32 = 40.0;
+
+// One login in the tray window: who it is, and its copy buttons on the same line.
+#[cfg(any(windows, test))]
+fn flyout_row(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    picked: bool,
+    feedback: Option<&Feedback>,
+    actions: &mut Vec<Action>,
+) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 40.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = theme::palette(ui);
+    if picked {
+        ui.painter().rect_filled(rect, 8.0, p.selected);
+    } else if ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect, 8.0, p.control);
+    }
+
+    let buttons = egui::UiBuilder::new()
+        .max_rect(rect.shrink2(egui::vec2(theme::XS, 0.0)))
+        .layout(egui::Layout::right_to_left(egui::Align::Center));
+    let mut row = ui.new_child(buttons);
+    row.spacing_mut().item_spacing.x = theme::XS;
+    let button = |ui: &mut egui::Ui, text: &str, hint: &str, what: Copied| {
+        // Only a check and the seconds fit. The line at the bottom has the words.
+        let pill = match feedback.filter(|shown| shown.what == what) {
+            Some(shown) => {
+                let left = shown.seconds.map(|s| s.to_string()).unwrap_or_default();
+                theme::pill(left).done()
+            }
+            None => theme::pill(text),
+        };
+        let copied = feedback.is_some_and(|shown| shown.what == what);
+        let button = ui.add(pill.small().min_width(FLYOUT_BUTTON)).on_hover_text(hint);
+        if copied {
+            // A screen reader would only get the number.
+            let name = "Copied";
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        }
+        button.clicked()
+    };
+    // From the right edge inwards, with the one every login has at the edge. Only
+    // a gap in the middle is kept open. One at the end goes to the name.
+    let has_code = !entry.totp_secret.is_empty();
+    let name = || entry.name.clone();
+    if button(&mut row, "Pass", "Copy the password (Ctrl+P)", Copied::Password(name())) {
+        actions.push(Action::CopyPassword(entry.name.clone()));
+    }
+    if entry.username.is_empty() {
+        if has_code {
+            row.add_space(FLYOUT_BUTTON + theme::XS);
+        }
+    } else if button(&mut row, "User", "Copy the username (Ctrl+U)", Copied::Username(name())) {
+        actions.push(Action::CopyUsername(entry.name.clone()));
+    }
+    if has_code && button(&mut row, "2FA", "Copy the 2FA code (Ctrl+T)", Copied::Code(name())) {
+        actions.push(Action::CopyTotp(entry.name.clone()));
+    }
+
+    let mut who = rect;
+    who.max.x = row.min_rect().left();
+    if !paint_login(ui, who, entry, 26.0, picked) {
+        ui.interact(who, response.id.with("who"), egui::Sense::hover())
+            .on_hover_text(full_name(entry));
+    }
+    response
+}
+
+const FINDER_WIDTH: f32 = 460.0;
+const FINDER_ROW: f32 = 44.0;
+
+// Type, then Enter to open the login or Ctrl and a letter to copy from it. It only
+// asks for the same actions as the buttons do.
+fn finder_ui(
+    ui: &egui::Ui,
+    finder: &mut Finder,
+    vault: &Vault,
+    feedback: Option<&Feedback>,
+    actions: &mut Vec<Action>,
+) {
+    let area = egui::Modal::default_area(egui::Id::unique("finder"))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 64.0));
+    let frame = egui::Frame::popup(&ui.ctx().global_style()).inner_margin(theme::M);
+    let modal = egui::Modal::new(egui::Id::unique("finder")).area(area).frame(frame);
+    let shown = modal.show(ui.ctx(), |ui| {
+        ui.set_width(FINDER_WIDTH);
+        if fresh_shortcut(ui, FIND_KEY) {
+            actions.push(Action::HideFinder);
+        }
+        let step = arrow_step(ui);
+        let copy_keys = CopyKeys::take(ui);
+
+        let search = ui.add(
+            theme::search_input(egui::TextEdit::singleline(&mut finder.search))
+                .id(egui::Id::unique("finder_search"))
+                .hint_text("Find a login")
+                .desired_width(f32::INFINITY),
+        );
+        theme::outline(ui, &search);
+        theme::search_icon(ui, &search);
+        if search.changed() {
+            finder.picked = 0;
+        }
+        let logins = found(vault, &finder.search);
+        if let Some(step) = step {
+            finder.picked = moved(Some(finder.picked), step, logins.len());
+        }
+        finder.picked = finder.picked.min(logins.len().saturating_sub(1));
+        let entry = logins.get(finder.picked).copied();
+        if let Some(entry) = entry {
+            copy_keys.copy(entry, actions);
+        }
+        if search.lost_focus()
+            && fresh_enter(ui)
+            && let Some(entry) = entry
+        {
+            actions.push(Action::HideFinder);
+            actions.push(Action::Select(entry.name.clone()));
+        }
+        // After the check above, which needs to see the box let go.
+        if ui.memory(|m| m.focused().is_none()) {
+            search.request_focus();
+        }
+
+        let room = (ui.ctx().content_rect().height() - 260.0).clamp(FINDER_ROW, 6.0 * FINDER_ROW);
+        if logins.is_empty() {
+            theme::hint(ui, "No logins match your search.");
+        }
+        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (at, entry) in logins.iter().enumerate() {
+                let row = finder_row(ui, entry, at == finder.picked);
+                if at == finder.picked && step.is_some() {
+                    row.scroll_to_me(None);
+                }
+                if row.clicked() {
+                    actions.push(Action::HideFinder);
+                    actions.push(Action::Select(entry.name.clone()));
+                }
+            }
+        });
+
+        let Some(entry) = entry else { return };
+        theme::divider(ui);
+        ui.horizontal(|ui| {
+            let mut copy = |label: &str, keys: &str, there: bool, what: Copied, action: Action| {
+                let pill = copy_pill(label, feedback.filter(|f| f.what == what));
+                let pill = ui.add_enabled(there, pill.min_width(FINDER_PILL));
+                if pill.on_hover_text(keys).clicked() {
+                    actions.push(action);
+                }
+            };
+            let name = || entry.name.clone();
+            let user = !entry.username.is_empty();
+            let code = !entry.totp_secret.is_empty();
+            let what = Copied::Username(name());
+            copy("Username", "Ctrl+U", user, what, Action::CopyUsername(name()));
+            let what = Copied::Password(name());
+            copy("Password", "Ctrl+P", true, what, Action::CopyPassword(name()));
+            let what = Copied::Code(name());
+            copy("2FA code", "Ctrl+T", code, what, Action::CopyTotp(name()));
+        });
+        ui.spacing_mut().interact_size.y = 16.0;
+        ui.horizontal(|ui| {
+            for keys in ["Ctrl+U", "Ctrl+P", "Ctrl+T"] {
+                ui.allocate_ui(egui::vec2(FINDER_PILL, 16.0), |ui| {
+                    ui.vertical_centered(|ui| ui.label(theme::small(ui, keys)));
+                });
+            }
+        });
+    });
+    if shown.should_close() {
+        actions.push(Action::HideFinder);
+    }
+}
+
+// Three in a row, across the finder.
+const FINDER_PILL: f32 = (FINDER_WIDTH - 2.0 * theme::S) / 3.0;
+
+fn finder_row(ui: &mut egui::Ui, entry: &Entry, picked: bool) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), FINDER_ROW);
+    // The keyboard stays in the search box, so Tab does not stop at every row.
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::CLICK);
+    let name = printable(&entry.name);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, picked, &name));
+    let p = theme::palette(ui);
+    let fill = if picked { Some(p.selected) } else { response.hovered().then_some(p.control) };
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, 8.0, fill);
+    }
+    paint_login(ui, rect, entry, 28.0, picked);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+// A pop-up in front of the window. It scrolls if the window is too small for
+// it. True when Escape or a click outside asks to close it.
+fn dialog(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    title: &str,
+    content: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20));
+    let height = (ctx.content_rect().height() - 90.0).max(200.0);
+    let modal = egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.label(theme::section(title).size(18.0));
+        ui.add_space(theme::XS);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height)
+            .show(ui, content);
+    });
+    modal.should_close()
+}
+
+fn scrolled(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, content);
 }
 
 // A text box for a password or key. egui remembers what a box held before, so
@@ -2588,7 +3927,7 @@ fn secret_box(
 ) -> egui::Response {
     let output = ui
         .add_enabled_ui(enabled, |ui| {
-            egui::TextEdit::singleline(text)
+            theme::input(egui::TextEdit::singleline(text))
                 .password(hidden)
                 .hint_text(hint)
                 .desired_width(width)
@@ -2597,23 +3936,58 @@ fn secret_box(
         .inner;
     let mut state = output.state;
     state.clear_undoer();
+    theme::outline(ui, &output.response.response);
     output.response.response
 }
 
-// Ctrl+C in a box that shows its secret. egui would leave it on the clipboard
-// for good, and in the clipboard history.
-fn take_copied(shown: &egui::Response, actions: &mut Vec<Action>) {
-    if !shown.has_focus() {
-        return;
-    }
-    shown.ctx.output_mut(|output| {
-        output.commands.retain_mut(|command| match command {
+// What a box that shows its secret asked to copy, from `before` on. egui would leave
+// it on the clipboard for good, and in the clipboard history. On Linux it also puts
+// selected text where a middle click pastes it, and nothing clears that.
+fn take_copied(ui: &egui::Ui, before: usize, actions: &mut Vec<Action>) {
+    let asked = ui.output_mut(|output| output.commands.split_off(before));
+    let mut others = Vec::new();
+    for command in asked {
+        match command {
             egui::OutputCommand::CopyText(text) => {
-                actions.push(Action::CopyTyped(Zeroizing::new(std::mem::take(text))));
-                false
+                actions.push(Action::CopyTyped(Zeroizing::new(text)));
             }
-            _ => true,
-        });
+            egui::OutputCommand::TextSelectionSettled(text) => drop(Zeroizing::new(text)),
+            other => others.push(other),
+        }
+    }
+    ui.output_mut(|output| output.commands.extend(others));
+}
+
+// As wide with either word, so nothing moves when it is pressed.
+const SHOW_WIDTH: f32 = 86.0;
+
+fn show_pill(showing: bool) -> theme::Pill {
+    let (label, icon) = if showing { ("Hide", Icon::Hide) } else { ("Show", Icon::Show) };
+    theme::pill(label).icon(icon).min_width(SHOW_WIDTH)
+}
+
+// A secret in the editor, hidden until its Show button is pressed.
+fn secret_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    showing: &mut bool,
+    width: f32,
+    hint: &str,
+    what: &str,
+    actions: &mut Vec<Action>,
+) {
+    ui.horizontal(|ui| {
+        let before = ui.output(|output| output.commands.len());
+        secret_box(ui, true, text, !*showing, width - SHOW_WIDTH - theme::S, hint);
+        take_copied(ui, before, actions);
+        let label = if *showing { "Hide" } else { "Show" };
+        let button = ui.add(show_pill(*showing));
+        // There are two of these, so a screen reader says which one it is.
+        let name = format!("{label} the {what}");
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        if button.clicked() {
+            *showing = !*showing;
+        }
     });
 }
 
@@ -2621,16 +3995,27 @@ fn backup_list(ui: &mut egui::Ui, list: &Listing, enabled: bool) -> Option<PathB
     let mut chosen = None;
     let backups = &list.backups;
     if backups.iter().any(|b| b.vault_id != backups[0].vault_id) {
-        ui.weak("More than one password file has lived here. Each backup shows which one it is.");
+        theme::hint(
+            ui,
+            "More than one password file has lived here. Each backup shows which one it is.",
+        );
     }
-    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+    let rows = egui::ScrollArea::vertical().max_height(188.0).min_scrolled_height(188.0);
+    rows.show(ui, |ui| {
         for (b, label) in backups.iter().zip(&list.labels) {
             ui.horizontal(|ui| {
-                ui.monospace(label);
-                if ui.add_enabled(enabled, egui::Button::new("Restore")).clicked() {
-                    chosen = Some(b.path.clone());
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(enabled, theme::pill("Restore")).clicked() {
+                        chosen = Some(b.path.clone());
+                    }
+                    let left = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.with_layout(left, |ui| {
+                        let text = egui::RichText::new(label).size(theme::SMALL);
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+                });
             });
+            theme::divider(ui);
         }
     });
     chosen
@@ -2716,19 +4101,18 @@ fn import_ui(ui: &mut egui::Ui, view: &ImportView, actions: &mut Vec<Action>) {
         ImportView::Preview { file, plan, details, error } => {
             ui.label(format!("{file}: a {} export.", plan.format.label()));
             import_details(ui, details);
-            ui.add_space(6.0);
-            ui.strong(plan.question());
+            ui.add_space(theme::XS);
+            ui.label(theme::strong(plan.question()));
             if let Some(error) = error {
-                ui.add_space(6.0);
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                theme::banner(ui, theme::Tone::Error, error);
             }
-            ui.add_space(10.0);
+            ui.add_space(theme::S);
             ui.horizontal(|ui| {
                 let yes = if error.is_some() { "Try again" } else { "Import" };
-                if ui.button(yes).clicked() {
+                if theme::primary(ui, true, yes).clicked() {
                     actions.push(Action::ConfirmImport);
                 }
-                if ui.button("Cancel").clicked() {
+                if theme::button(ui, "Cancel").clicked() {
                     actions.push(Action::CloseImport);
                 }
             });
@@ -2746,13 +4130,13 @@ fn import_ui(ui: &mut egui::Ui, view: &ImportView, actions: &mut Vec<Action>) {
             if outcome.may_delete_file() {
                 ui.label(rest);
             } else {
-                ui.colored_label(ui.visuals().warn_fg_color, rest);
+                theme::banner(ui, theme::Tone::Warn, rest);
             }
         }
     }
     ui.add_space(10.0);
     let close = if matches!(view, ImportView::Picking(_)) { "Cancel" } else { "Close" };
-    if ui.button(close).clicked() {
+    if theme::button(ui, close).clicked() {
         actions.push(Action::CloseImport);
     }
 }
@@ -2799,7 +4183,12 @@ fn with_new_master(
     Ok(vault)
 }
 
-fn change_master_ui(ui: &mut egui::Ui, change: &mut ChangeMaster, actions: &mut Vec<Action>) {
+fn change_master_ui(
+    ui: &mut egui::Ui,
+    change: &mut ChangeMaster,
+    options: PassphraseOptions,
+    actions: &mut Vec<Action>,
+) {
     if let ChangeStep::Changed(old) = &change.step {
         old_copies_ui(ui, old, actions);
         return;
@@ -2807,38 +4196,46 @@ fn change_master_ui(ui: &mut egui::Ui, change: &mut ChangeMaster, actions: &mut 
     let busy = matches!(change.step, ChangeStep::Running(_));
     let mut submit = false;
     let width = ui.available_width();
-    ui.label("Current master password");
+    ui.label(theme::strong("Current master password"));
     let first = secret_box(ui, !busy, &mut change.current, true, width, "");
     if !busy && !change.has_focus {
         first.request_focus();
         change.has_focus = true;
     }
-    ui.add_space(6.0);
-    ui.label("New master password");
-    secret_box(ui, !busy, &mut change.new, true, width, "");
-    ui.label("Type the new one again");
+    ui.add_space(theme::XS);
+    ui.label(theme::strong("New master password"));
+    if secret_box(ui, !busy, &mut change.new, true, width, "").changed() {
+        change.suggested = None;
+    }
+    let ChangeMaster { new, confirm, suggested, .. } = change;
+    suggest_ui(ui, !busy, options, suggested, new, confirm);
+    ui.label(theme::strong("Type the new one again"));
     let last = secret_box(ui, !busy, &mut change.confirm, true, width, "");
     if last.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         submit = true;
     }
-    ui.weak(format!(
-        "At least {MIN_MASTER_LENGTH} characters. There's no way to recover it if you forget it."
-    ));
+    if change.suggested.is_none() {
+        theme::hint(
+            ui,
+            format!(
+                "At least {MIN_MASTER_LENGTH} characters. There's no way to recover it if you \
+                 forget it."
+            ),
+        );
+    }
     if let Some(error) = &change.error {
-        ui.add_space(6.0);
-        ui.colored_label(ui.visuals().error_fg_color, error);
+        theme::banner(ui, theme::Tone::Error, error);
     }
     if let ChangeStep::Running(working) = &change.step {
-        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(working.message);
+            ui.add(egui::Label::new(working.message).wrap());
         });
     }
-    ui.add_space(10.0);
+    ui.add_space(theme::S);
     ui.horizontal(|ui| {
-        submit |= ui.add_enabled(!busy, egui::Button::new("Change it")).clicked();
-        if ui.button("Cancel").clicked() {
+        submit |= theme::primary(ui, !busy, "Change it").clicked();
+        if theme::button(ui, "Cancel").clicked() {
             actions.push(Action::HideChangeMaster);
         }
     });
@@ -2849,53 +4246,73 @@ fn change_master_ui(ui: &mut egui::Ui, change: &mut ChangeMaster, actions: &mut 
 
 fn old_copies_ui(ui: &mut egui::Ui, old: &OldCopies, actions: &mut Vec<Action>) {
     if old.checked {
-        ui.label("Your master password was changed.");
+        theme::banner(ui, theme::Tone::Success, "Your master password was changed.");
     } else {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
+        theme::notice(
+            ui,
+            theme::Tone::Warn,
             "Your master password was changed, but the file couldn't be read back to check it. \
              Keep your backups until you have unlocked it with the new one.",
+            |_| {},
         );
     }
+    // Up here, or it would read as being about the button above it.
+    if let Some((message, is_error)) = &old.result {
+        show_message(ui, message, *is_error);
+    }
     if let (Some(newest), Some(oldest)) = (old.backups.first(), old.backups.last()) {
-        ui.add_space(8.0);
-        let made = match old.backups.len() {
-            1 => backup::label(newest.made),
-            _ => format!("from {} to {}", backup::label(oldest.made), backup::label(newest.made)),
-        };
+        ui.add_space(theme::S);
+        let made = backup::made_between(oldest, newest);
         ui.label(format!(
             "The old one still opens {} of this file, made {made}. If someone may know the old \
              one, delete what it opens. Without that you can't go back to how the file was before \
              now.",
             count(old.backups.len(), "backup"),
         ));
-        ui.add_space(4.0);
-        if ui.button(format!("Delete {}", count(old.backups.len(), "backup"))).clicked() {
+        let label = format!("Delete {}", count(old.backups.len(), "backup"));
+        if ui.add(theme::pill(&label).danger()).clicked() {
             actions.push(Action::DeleteOldBackups);
         }
     }
-    if let Some((message, is_error)) = &old.result {
-        ui.add_space(6.0);
-        show_message(ui, message, *is_error);
+    if let (Some(newest), Some(oldest)) = (old.neither.first(), old.neither.last()) {
+        ui.add_space(theme::S);
+        let backups = count(old.neither.len(), "backup");
+        ui.label(format!(
+            "{backups} here, made {}, can't be opened with the old or the new one. They may be from \
+             an earlier master password, or from another file that was here. If someone may know \
+             that password, delete them. Keep them if you still need them.",
+            backup::made_between(oldest, newest),
+        ));
+        // The same words as the button above would read as the same backups.
+        let label = format!("Delete {backups} neither one opens");
+        if ui.add(theme::pill(label).danger()).clicked() {
+            actions.push(Action::DeleteOtherBackups);
+        }
     }
     if old.elsewhere > 0 {
-        ui.add_space(8.0);
+        ui.add_space(theme::S);
         ui.label(format!(
-            "It also opens {} from another location. They may belong to a copy of this file that \
+            "The old one also opens {} from another location. They may belong to a copy of this file that \
              you still use, so they are kept.",
             count(old.elsewhere, "backup"),
         ));
     }
-    ui.add_space(8.0);
-    ui.weak("Any other copy of the file, such as a .conflict file, opens with the old one.");
+    ui.add_space(theme::S);
+    theme::hint(
+        ui,
+        "Any other copy of the file, such as a .conflict file, opens with the old one.",
+    );
     if old.synced {
-        ui.weak("So does the one on your sync server, until you sync.");
+        theme::hint(ui, "So does the one on your sync server, until you sync.");
     }
     if old.connected {
-        ui.weak("The browser extension needs a new token. Copy it under Browser extension.");
+        theme::hint(
+            ui,
+            "The browser extension needs a new token. Copy it under More, Browser extension.",
+        );
     }
-    ui.add_space(10.0);
-    if ui.button("Close").clicked() {
+    ui.add_space(theme::S);
+    if theme::button(ui, "Close").clicked() {
         actions.push(Action::HideChangeMaster);
     }
 }
@@ -2959,18 +4376,26 @@ fn start_sync_worker(
     path: &std::path::Path,
     token: &Zeroizing<String>,
     force: Force,
+    vault: &Vault,
 ) {
     let path = path.to_path_buf();
+    let opens = vault.key_check();
     let url = screen.sync.server.clone();
     let token = token.clone();
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let _ = sender.send(run_sync_once(&path, &url, &token, force));
+        let _ = sender.send(run_sync_once(&path, &url, &token, force, &opens));
     });
     screen.sync.status = SyncStatus::Running(receiver);
 }
 
-fn run_sync_once(path: &std::path::Path, url: &str, token: &str, force: Force) -> SyncReply {
+fn run_sync_once(
+    path: &std::path::Path,
+    url: &str,
+    token: &str,
+    force: Force,
+    opens: &dyn Fn(&[u8]) -> bool,
+) -> SyncReply {
     let mut state = match SyncState::load(path) {
         Ok(state) => state.unwrap_or_default(),
         Err(e) => return SyncReply::Failed(friendly_sync_error(&e)),
@@ -2987,7 +4412,7 @@ fn run_sync_once(path: &std::path::Path, url: &str, token: &str, force: Force) -
 
     let store = HttpStore::new(&state.url, sync::client_token(token));
 
-    let outcome = match sync::sync(&store, path, &mut state, force) {
+    let outcome = match sync::sync_checked(&store, path, &mut state, force, opens) {
         Ok(outcome) => outcome,
         // Another device uploaded at the same moment.
         Err(SyncError::Conflict { server_version }) => SyncOutcome::Conflict { server_version },
@@ -3002,7 +4427,7 @@ fn run_sync_once(path: &std::path::Path, url: &str, token: &str, force: Force) -
 
 fn sync_reply_for(outcome: SyncOutcome) -> SyncReply {
     if let Some(text) = outcome.question() {
-        return SyncReply::Question { text, can_keep_server: outcome.can_keep_server() };
+        return SyncReply::Question { text, keep_server: outcome.keep_server() };
     }
     let (line, relock, kept) = match outcome {
         SyncOutcome::Pushed { backed_up, .. } => {
@@ -3041,13 +4466,37 @@ fn friendly_sync_error(error: &SyncError) -> String {
     }
 }
 
-fn strength_color(ui: &egui::Ui, strength: health::Strength) -> egui::Color32 {
+fn strength_tone(strength: health::Strength) -> theme::Tone {
     use health::Strength::*;
     match strength {
-        VeryWeak | Weak => ui.visuals().error_fg_color,
-        Fair => ui.visuals().warn_fg_color,
-        Strong | VeryStrong => egui::Color32::from_rgb(40, 160, 70),
+        VeryWeak | Weak => theme::Tone::Error,
+        Fair => theme::Tone::Warn,
+        Strong | VeryStrong => theme::Tone::Success,
     }
+}
+
+// Four bars and the word for them.
+fn strength_meter(ui: &mut egui::Ui, strength: health::Strength) {
+    use health::Strength::*;
+    let p = theme::palette(ui);
+    let (bars, color) = match strength {
+        VeryWeak | Weak => (1, p.danger),
+        Fair => (2, p.warn),
+        Strong => (3, p.success),
+        VeryStrong => (4, p.success),
+    };
+    let row = egui::vec2(ui.available_width(), 16.0);
+    ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().interact_size.y = 16.0;
+        ui.spacing_mut().item_spacing.x = theme::XS;
+        for bar in 0..4 {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 4.0), egui::Sense::hover());
+            let fill = if bar < bars { color } else { p.border };
+            ui.painter().rect_filled(rect, 2.0, fill);
+        }
+        ui.add_space(theme::XS);
+        ui.label(egui::RichText::new(strength.label()).size(theme::SMALL).color(color));
+    });
 }
 
 fn human_age(updated_at: u64) -> Option<String> {
@@ -3080,25 +4529,28 @@ fn human_age(updated_at: u64) -> Option<String> {
 }
 
 fn breach_result_line(checked: usize, breached: usize) -> String {
-    if breached > 0 {
-        format!("{breached} of your passwords appear in known breaches. See the list below.")
-    } else {
-        format!("No breached passwords found (checked {checked}).")
+    match breached {
+        0 => format!("No breached passwords found (checked {checked})."),
+        1 => "1 of your passwords appears in known breaches. See the list below.".into(),
+        n => format!("{n} of your passwords appear in known breaches. See the list below."),
     }
 }
 
 fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
-    ui.heading("Password health");
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui.button("Re-scan").clicked() {
-            actions.push(Action::ShowHealth);
-        }
-        if ui.button("Back").clicked() {
-            actions.push(Action::HideHealth);
-        }
-    });
-    ui.add_space(10.0);
+    page_header(
+        ui,
+        |ui| {
+            ui.label(theme::title("Password health"));
+        },
+        |ui| {
+            if theme::button(ui, "Back").clicked() {
+                actions.push(Action::HideHealth);
+            }
+            if theme::button(ui, "Rescan").clicked() {
+                actions.push(Action::ShowHealth);
+            }
+        },
+    );
 
     let summary = health::summarize(&hv.report);
     if hv.report.is_empty() {
@@ -3107,7 +4559,7 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     }
 
     // Headline counts.
-    ui.label(format!("{} checked.", count(summary.total, "login")));
+    ui.label(theme::section(format!("{} checked.", count(summary.total, "login"))));
     let mut parts = Vec::new();
     if summary.weak > 0 {
         parts.push(format!("{} weak", summary.weak));
@@ -3127,62 +4579,68 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
     if !parts.is_empty() {
         ui.label(parts.join(", "));
     } else if all_clear {
-        ui.colored_label(egui::Color32::from_rgb(40, 160, 70), "Everything looks good.");
+        ui.colored_label(theme::palette(ui).success, "Everything looks good.");
     } else if !matches!(hv.breach, BreachStatus::Running(_)) {
         ui.label("No other problems found, but the breach check below isn't complete.");
     }
 
-    ui.add_space(12.0);
+    ui.add_space(theme::S);
 
     // The opt-in breach check.
-    ui.group(|ui| {
-        ui.label(egui::RichText::new("Data-breach check").strong());
-        ui.label(
-            "Looks each password up in the Have I Been Pwned database. Only the \
-             first 5 characters of a one-way hash are sent, never the password.",
-        );
-        ui.add_space(4.0);
-        match &hv.breach {
-            BreachStatus::Idle => {
-                if ui.button("Check against known breaches").clicked() {
-                    actions.push(Action::CheckBreaches);
+    let p = theme::palette(ui);
+    egui::Frame::new()
+        .fill(p.sidebar)
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(PAGE_WIDTH - 24.0));
+            ui.label(theme::strong("Data breach check"));
+            theme::hint(
+                ui,
+                "Looks each password up in the Have I Been Pwned database. Only the first 5 \
+                 characters of a one-way hash are sent, never the password.",
+            );
+            match &hv.breach {
+                BreachStatus::Idle => {
+                    if theme::primary(ui, true, "Check for breaches").clicked() {
+                        actions.push(Action::CheckBreaches);
+                    }
+                }
+                BreachStatus::Running(_) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking...");
+                    });
+                }
+                BreachStatus::Done { checked, breached, unchecked } => {
+                    let line = breach_result_line(*checked, *breached);
+                    if *breached > 0 {
+                        ui.colored_label(p.danger, line);
+                    } else if *unchecked == 0 {
+                        ui.colored_label(p.success, line);
+                    } else if *checked > 0 {
+                        ui.label(line);
+                    }
+                    if *unchecked > 0 {
+                        ui.colored_label(
+                            p.warn,
+                            format!("{unchecked} couldn't be checked, so try again in a moment."),
+                        );
+                    }
+                    if theme::button(ui, "Check again").clicked() {
+                        actions.push(Action::CheckBreaches);
+                    }
+                }
+                BreachStatus::Failed(message) => {
+                    ui.colored_label(p.danger, message);
+                    if theme::button(ui, "Try again").clicked() {
+                        actions.push(Action::CheckBreaches);
+                    }
                 }
             }
-            BreachStatus::Running(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Checking...");
-                });
-            }
-            BreachStatus::Done { checked, breached, unchecked } => {
-                let line = breach_result_line(*checked, *breached);
-                if *breached > 0 {
-                    ui.colored_label(ui.visuals().error_fg_color, line);
-                } else if *unchecked == 0 {
-                    ui.colored_label(egui::Color32::from_rgb(40, 160, 70), line);
-                } else if *checked > 0 {
-                    ui.label(line);
-                }
-                if *unchecked > 0 {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("{unchecked} couldn't be checked, so try again in a moment."),
-                    );
-                }
-                if ui.button("Check again").clicked() {
-                    actions.push(Action::CheckBreaches);
-                }
-            }
-            BreachStatus::Failed(message) => {
-                ui.colored_label(ui.visuals().error_fg_color, message);
-                if ui.button("Try again").clicked() {
-                    actions.push(Action::CheckBreaches);
-                }
-            }
-        }
-    });
+        });
 
-    ui.add_space(12.0);
+    ui.add_space(theme::M);
 
     // The logins that need attention, worst-looking first (breached, then
     // weak, then the rest), each with a plain explanation.
@@ -3197,29 +4655,35 @@ fn health_ui(ui: &mut egui::Ui, hv: &HealthView, actions: &mut Vec<Action>) {
         return;
     }
 
-    ui.label(egui::RichText::new("Needs attention").strong());
-    ui.add_space(4.0);
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    ui.label(theme::section("Needs attention"));
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.set_max_width(ui.available_width().min(PAGE_WIDTH));
         for row in flagged {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(printable(&row.name)).strong());
-                if row.strength.is_weak() {
-                    ui.colored_label(strength_color(ui, row.strength), row.strength.label());
-                }
-                if row.reused {
-                    ui.colored_label(ui.visuals().warn_fg_color, "reused");
-                }
-                if row.old {
-                    ui.colored_label(ui.visuals().warn_fg_color, "over a year old");
-                }
+            theme::divider(ui);
+            // The tags go first, from the right, and the name gets what is left.
+            let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
                 if let Some(count) = row.breached
                     && count > 0
                 {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        format!("in breaches ({count}x)"),
-                    );
+                    theme::tag(ui, theme::Tone::Error, format!("in breaches ({count}x)"));
                 }
+                if row.old {
+                    theme::tag(ui, theme::Tone::Warn, "over a year old");
+                }
+                if row.reused {
+                    theme::tag(ui, theme::Tone::Warn, "reused");
+                }
+                if row.strength.is_weak() {
+                    theme::tag(ui, strength_tone(row.strength), row.strength.label());
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let name = theme::row_button(theme::strong(printable(&row.name))).truncate();
+                    if ui.add(name).on_hover_text("Open this login").clicked() {
+                        actions.push(Action::Select(row.name.clone()));
+                    }
+                });
             });
         }
     });
@@ -3267,12 +4731,15 @@ fn sentence(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use password_manager::health::{BreachCheck, BreachChecker, BreachError, PasswordHash};
     use password_manager::{DEFAULT_IDLE_TIMEOUT, Entry, KdfParams, Session, Vault};
 
     use super::{
-        Action, BreachStatus, ChangeStep, Force, ImportView, SyncOutcome, SyncReply, SyncStatus,
-        breach_result_line, browser, egui, run_sync_once, sync, sync_reply_for,
+        Action, BreachStatus, ChangeStep, Copied, Feedback, Finder, Force, ImportView, Kind,
+        LastCopy, Settings, SyncOutcome, SyncReply, SyncStatus, breach_result_line, browser, egui,
+        run_sync_once, settings, sync, sync_reply_for,
     };
 
     #[test]
@@ -3349,17 +4816,17 @@ mod tests {
             (SyncOutcome::Conflict { server_version: 2 }, true),
             (SyncOutcome::ServerChanged { server_version: 2 }, true),
             (SyncOutcome::OlderCopy { server_version: 2 }, true),
+            (SyncOutcome::UnopenedServerCopy { server_version: 2 }, true),
             (SyncOutcome::ServerEmpty, false),
             (SyncOutcome::UnusableServerCopy { server_version: 2, why }, false),
         ] {
-            let SyncReply::Question { text, can_keep_server } = sync_reply_for(outcome) else {
+            let SyncReply::Question { text, keep_server } = sync_reply_for(outcome) else {
                 panic!("nothing was moved, so this is a question");
             };
-            assert_eq!(can_keep_server, both, "for: {text}");
+            assert_eq!(keep_server.is_some(), both, "for: {text}");
             let mut app = open_app("question", &[]);
             app.main_screen.sync_panel = true;
-            app.main_screen.sync.status =
-                SyncStatus::Question { text: text.clone(), can_keep_server };
+            app.main_screen.sync.status = SyncStatus::Question { text: text.clone(), keep_server };
             let shown = screen_text(&mut app);
             assert_eq!(shown.contains("Keep the server's"), both, "got: {shown}");
             assert_eq!(shown.contains("Upload mine"), !both, "got: {shown}");
@@ -3386,7 +4853,7 @@ mod tests {
         let storage = sync::ServerStorage::new(app.path().with_file_name("server"));
         std::thread::spawn(move || sync::serve(server, storage, Some("s3cret".into())));
 
-        let refused = run_sync_once(&app.path(), &url, "", Force::Auto);
+        let refused = run_sync_once(&app.path(), &url, "", Force::Auto, &|_| true);
         assert!(
             matches!(&refused, SyncReply::Failed(why) if why.contains("access token")),
             "got: {refused:?}"
@@ -3418,6 +4885,68 @@ mod tests {
     }
 
     #[test]
+    fn a_download_this_window_cannot_open_waits_for_an_answer() {
+        fn synced(app: &mut super::App, action: Action) -> String {
+            app.apply(action);
+            for _ in 0..500 {
+                app.check_sync_work();
+                match &app.main_screen.sync.status {
+                    SyncStatus::Running(_) => {}
+                    SyncStatus::Question { text, .. } => return text.clone(),
+                    SyncStatus::Done(line) | SyncStatus::Failed(line) => return line.clone(),
+                    SyncStatus::Idle => return app.lock_screen.notice.clone().unwrap_or_default(),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the sync never finished");
+        }
+        let server = sync::listen("127.0.0.1:0", true, false).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let mut app = open_app("sync-foreign", &["Email"]);
+        let storage = sync::ServerStorage::new(app.path().with_file_name("server"));
+        std::thread::spawn(move || sync::serve(server, storage, None));
+        app.main_screen.sync.server = url.clone();
+        assert!(synced(&mut app, Action::SyncNow).contains("Uploaded"));
+
+        // Another device changes the master password, then something damages it.
+        let ours = std::fs::read(app.path()).unwrap();
+        let mut changed = on_disk(&app);
+        changed.change_master_password(NEW_MASTER, None).unwrap();
+        let theirs = changed.to_bytes().unwrap();
+        let mut damaged = ours.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let store = sync::HttpStore::new(&url, None);
+        for (version, blob) in [(1, &damaged), (2, &theirs)] {
+            sync::VaultStore::put(&store, version, blob).unwrap();
+            let asked = synced(&mut app, Action::SyncNow);
+            assert!(asked.contains("changed on another device"), "got: {asked}");
+            assert!(asked.contains("damaged"), "got: {asked}");
+            assert_eq!(std::fs::read(app.path()).unwrap(), ours);
+        }
+
+        let told = synced(&mut app, Action::SyncKeepServer(Force::PullUnopened));
+        assert!(told.contains("Downloaded") && app.session.is_none(), "got: {told}");
+        assert!(opens_with(&app, NEW_MASTER));
+
+        // A change made with the key this window has comes in as before.
+        app.session = Some(Session::new(
+            Vault::open_file(&app.path(), NEW_MASTER).unwrap(),
+            DEFAULT_IDLE_TIMEOUT,
+        ));
+        app.main_screen.sync.server = url.clone();
+        changed.add_entry(Entry::new("Shop", "me", "pw"));
+        let newer = changed.to_bytes().unwrap();
+        sync::VaultStore::put(&store, 3, &newer).unwrap();
+        assert!(synced(&mut app, Action::SyncNow).contains("Downloaded"));
+        assert_eq!(std::fs::read(app.path()).unwrap(), newer);
+
+        // A sync keeps its backups in the usual folder.
+        let usual = password_manager::backup::default_dir();
+        password_manager::backup::delete(&password_manager::backup::list(&app.path(), &usual))
+            .unwrap();
+    }
+
+    #[test]
     fn an_unreachable_server_reads_plainly() {
         use super::{SyncError, friendly_sync_error};
         let line = friendly_sync_error(&SyncError::Network("connection refused".into()));
@@ -3431,7 +4960,7 @@ mod tests {
         // A path with no saved sync state, and no address typed: it should ask
         // for the address and never try to connect.
         let path = std::env::temp_dir().join(format!("pm-sync-test-{}.pmv", std::process::id()));
-        match run_sync_once(&path, "", "", Force::Auto) {
+        match run_sync_once(&path, "", "", Force::Auto, &|_| true) {
             SyncReply::Failed(line) => {
                 assert!(line.to_lowercase().contains("address"), "got: {line}");
             }
@@ -3439,28 +4968,43 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn flyout_sits_in_the_bottom_right() {
-        use super::{egui, flyout_position};
-        let monitor = egui::vec2(1920.0, 1080.0);
-        let window = egui::vec2(360.0, 470.0);
-        let pos = flyout_position(monitor, window);
-        // Anchored toward the bottom-right, inside the screen, clear of the edge.
-        assert!(pos.x > monitor.x / 2.0, "should hug the right: {pos:?}");
-        assert!(pos.y > monitor.y / 2.0, "should hug the bottom: {pos:?}");
-        assert!(pos.x + window.x <= monitor.x, "should stay on screen: {pos:?}");
-        assert!(pos.y + window.y <= monitor.y, "should stay on screen: {pos:?}");
+    fn work_area(width: f32, height: f32) -> super::egui::Rect {
+        super::egui::Rect::from_min_size(super::egui::Pos2::ZERO, super::egui::vec2(width, height))
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn flyout_sits_in_the_bottom_right_above_the_taskbar() {
+        use super::{egui, flyout_position};
+        let work = work_area(1920.0, 1032.0);
+        let window = egui::vec2(376.0, 509.0);
+        let placed = egui::Rect::from_min_size(flyout_position(work, window), window);
+        assert!(work.contains_rect(placed), "should not cover the taskbar: {placed:?}");
+        assert!(work.max.x - placed.max.x < 12.0, "should hug the right: {placed:?}");
+        assert!(work.max.y - placed.max.y < 12.0, "should hug the bottom: {placed:?}");
+    }
+
     #[test]
     fn flyout_stays_on_a_tiny_screen() {
         use super::{egui, flyout_position};
-        // On a screen smaller than the window, it clamps to the margin, never
-        // off into negative coordinates.
-        let pos = flyout_position(egui::vec2(200.0, 200.0), egui::vec2(360.0, 470.0));
-        assert!(pos.x >= 0.0 && pos.y >= 0.0, "never off-screen: {pos:?}");
+        let pos = flyout_position(work_area(200.0, 200.0), egui::vec2(376.0, 509.0));
+        assert_eq!(pos, egui::Pos2::ZERO);
+    }
+
+    #[test]
+    fn the_full_app_is_never_behind_the_taskbar() {
+        use super::{egui, full_placement};
+        const FULL_SIZE: [f32; 2] = [900.0, 600.0];
+        let frame = egui::vec2(16.0, 39.0);
+        // A 1920x1080 screen at 100, 150 and 175 percent.
+        for (width, height, fits) in
+            [(1920.0, 1032.0, true), (1280.0, 672.0, true), (1097.0, 569.0, false)]
+        {
+            let work = work_area(width, height);
+            let (size, position) = full_placement(work, frame, FULL_SIZE.into());
+            let placed = egui::Rect::from_min_size(position, size + frame);
+            assert!(work.contains_rect(placed), "{placed:?} in {work:?}");
+            assert_eq!(size == egui::Vec2::from(FULL_SIZE), fits);
+        }
     }
 
     fn temp_app(name: &str) -> super::App {
@@ -3521,7 +5065,7 @@ mod tests {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(860.0, 560.0),
+                egui::vec2(900.0, 600.0),
             )),
             time: Some(ctx.input(|i| i.time) + secs),
             events,
@@ -3612,9 +5156,11 @@ mod tests {
     fn a_shown_password_box_has_no_undo_either() {
         let mut app = temp_app("undo-editor");
         app.session = Some(session());
-        app.main_screen.editor = Some(super::Editor::new(Some(Entry::new("Bank", "", "hunter2"))));
+        let mut editor = super::Editor::new(Some(Entry::new("Bank", "", "hunter2")));
+        editor.show_totp = true;
+        app.main_screen.editor = Some(editor);
         let texts = frame(&mut app, 0.0, vec![]);
-        // Click into the 2FA box, which is never masked, and leave a key there.
+        // Click into the 2FA box and leave a key there.
         let hint = |t: &(String, _)| t.0.contains("otpauth://");
         let at = texts.iter().find(|t| hint(t)).expect("the 2FA box").1.center();
         for event in click(at) {
@@ -3908,11 +5454,13 @@ mod tests {
 
     fn connect(app: &mut super::App) {
         let path = app.path();
-        let vault = app.session.as_mut().unwrap().peek().unwrap();
+        let session = app.session.as_mut().unwrap();
+        let timer = session.idle_timer();
+        let vault = session.peek().unwrap();
         let token = browser::BrowserConfig::load_or_create(&path).unwrap().token(vault);
         let records = super::App::connector_records(vault);
         // Not the usual port, which the real app may be using.
-        let server = browser::ConnectorServer::start("127.0.0.1:0", token, records).unwrap();
+        let server = browser::ConnectorServer::start("127.0.0.1:0", token, records, timer).unwrap();
         app.connector = Some(server);
     }
 
@@ -3969,7 +5517,7 @@ mod tests {
         let copy = |app: &mut super::App, text: &str| {
             frame(app, 1.0, vec![]);
             let texts = frame(app, 1.0, vec![]);
-            let at = texts.iter().find(|(t, _)| t == text).expect(text).1.center();
+            let at = texts.iter().rfind(|(t, _)| t == text).expect(text).1.center();
             for event in [click(at), click(at)].concat() {
                 frame(app, 0.02, vec![event]);
             }
@@ -4006,6 +5554,9 @@ mod tests {
         fn clipboard() -> String {
             arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default()
         }
+        // The window keeps the clipboard open for as long as it runs. Without this a
+        // virtual display also restarts between two copies, when nobody is connected.
+        let mut window = arboard::Clipboard::new().unwrap();
         let mut app = open_app("clipboard", &["Email"]);
         let mut entry = Entry::new("Email", "me", "hunter2");
         entry.totp_secret = "JBSWY3DPEHPK3PXP".into();
@@ -4021,15 +5572,27 @@ mod tests {
             app.apply(action);
             let left = app.copied.as_ref().expect("a timer").time_left().as_secs();
             assert!((about - 2..=about).contains(&left), "{left} s for {about}");
+            let shown = app.feedback().expect("its button says so").seconds.unwrap();
+            assert!((left..=left + 1).contains(&shown), "{shown} s for {left}");
+            // Losing the clipboard is noticed a moment later, on another thread.
+            std::thread::sleep(Duration::from_millis(50));
+            match about {
+                20 => assert_eq!(clipboard(), "hunter2"),
+                30 => assert_eq!(clipboard().len(), 6, "the code"),
+                _ => assert_eq!(clipboard(), token(&app)),
+            }
         }
-        assert_eq!(clipboard(), token(&app));
 
         app.apply(Action::CopyUsername("Email".into()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(clipboard(), "me");
         assert!(app.copied.is_none(), "no countdown for a name");
+        assert_eq!(app.feedback().unwrap().seconds, None);
 
         app.apply(Action::CopyPassword("Email".into()));
         assert_eq!(clipboard(), "hunter2");
         app.lock(None);
+        assert!(app.feedback().is_none(), "no button remembers it");
         for _ in 0..600 {
             app.check_clipboard();
             if app.clearing.is_none() {
@@ -4040,6 +5603,132 @@ mod tests {
         assert!(app.clearing.is_none());
         assert_eq!(app.lock_screen.error, None);
         assert_eq!(clipboard(), "");
+
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        app.apply(Action::CopyPassword("Email".into()));
+        window.set_text("a shopping list").unwrap();
+        app.lock(None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(clipboard(), "a shopping list", "only the secret is cleared");
+        assert_eq!(app.lock_screen.error, None);
+    }
+
+    #[test]
+    fn selecting_a_shown_password_does_not_copy_it() {
+        let ctx = egui::Context::default();
+        super::theme::install(&ctx);
+        let mut editor = super::Editor::new(Some(Entry::new("Bank", "somebody", "hunter2")));
+        editor.show_password = true;
+        let mut settled = Vec::new();
+        let all = || Some(key(egui::Key::A, egui::Modifiers::COMMAND));
+        let tab = || Some(key(egui::Key::Tab, egui::Modifiers::NONE));
+        for event in [None, tab(), all(), tab(), all(), None, tab(), None] {
+            let input = egui::RawInput { events: Vec::from_iter(event), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                super::editor_ui(ui, &mut editor, &mut Default::default(), &mut Vec::new());
+            });
+            output.textures_delta.clear();
+            settled.extend(output.platform_output.commands.into_iter().filter_map(|c| match c {
+                egui::OutputCommand::TextSelectionSettled(text) => Some(text),
+                _ => None,
+            }));
+        }
+        assert!(settled.contains(&"somebody".to_string()), "got: {settled:?}");
+        assert!(!settled.contains(&"hunter2".to_string()), "a middle click would paste it");
+    }
+
+    #[test]
+    fn copying_a_username_in_the_tray_window_keeps_the_search() {
+        let mut app = open_app("flyout-ctrl-u", &["Bank", "Email"]);
+        flyout_frame(&mut app, vec![]);
+        flyout_frame(&mut app, vec![]);
+        flyout_frame(&mut app, vec![egui::Event::Text("ema".into())]);
+        assert_eq!(app.main_screen.search, "ema");
+        // As Windows and Linux send it. A text box goes by the first of the two.
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        flyout_frame(&mut app, vec![key(egui::Key::U, ctrl)]);
+        assert_eq!(app.main_screen.search, "ema");
+        // Without a display the copy fails, and the message says that.
+        assert!(app.main_screen.message.is_some(), "a copy was asked for");
+    }
+
+    #[test]
+    fn an_error_in_the_tray_window_is_not_hidden_by_the_countdown() {
+        let error = Some(("Two-factor secret problem".to_string(), true));
+        let (line, failed) = super::flyout_line(Some(12), &error).unwrap();
+        assert!(failed && line.contains("problem"), "got: {line}");
+        let copied = Some(("Copied the 2FA code.".to_string(), false));
+        assert!(super::flyout_line(Some(12), &copied).unwrap().0.contains("12 s"));
+        assert_eq!(super::flyout_line(None, &copied), copied);
+    }
+
+    #[test]
+    fn copy_shortcuts_do_nothing_when_something_else_is_in_front() {
+        type Open = fn(&mut super::App);
+        let cases: [(&str, bool, Open); 10] = [
+            ("the login itself", true, |_| {}),
+            ("the editor", false, |app| app.apply(Action::Edit("Email".into()))),
+            ("the health check", false, |app| app.apply(Action::ShowHealth)),
+            ("the delete question", false, |app| app.apply(Action::AskDelete("Email".into()))),
+            ("sync", false, |app| app.apply(Action::ShowSyncPanel)),
+            ("backups", false, |app| app.apply(Action::ShowRestorePanel)),
+            ("the master password", false, |app| app.apply(Action::ShowChangeMaster)),
+            ("the extension", false, |app| app.apply(Action::ShowConnectorPanel)),
+            ("no login", false, |app| app.main_screen.selected = None),
+            ("the lock screen", false, |app| app.lock(None)),
+        ];
+        for (what, copies, open) in cases {
+            let mut app = open_app("in-front", &["Email"]);
+            app.apply(Action::Select("Email".into()));
+            open(&mut app);
+            for pressed in [egui::Key::U, egui::Key::P] {
+                app.main_screen.message = None;
+                frame(&mut app, 0.1, vec![key(pressed, egui::Modifiers::COMMAND)]);
+                let mut release = key(pressed, egui::Modifiers::COMMAND);
+                if let egui::Event::Key { pressed, .. } = &mut release {
+                    *pressed = false;
+                }
+                assert_eq!(app.main_screen.message.is_some(), copies, "{what}");
+                frame(&mut app, 0.1, vec![release]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_screen_reader_gets_no_hidden_secret() {
+        let ctx = egui::Context::default();
+        super::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut vault = vault();
+        let mut entry = Entry::new("Email", "somebody", "hunter2");
+        entry.totp_secret = "JBSWY3DPEHPK3PXP".into();
+        vault.add_entry(entry.clone());
+        let mut editor = super::Editor::new(Some(entry.clone()));
+        let mut finder = Finder::default();
+        let mut told = String::new();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::details_ui(ui, &entry, &mut false, None, &mut Vec::new());
+                super::editor_ui(ui, &mut editor, &mut Default::default(), &mut Vec::new());
+                super::finder_ui(ui, &mut finder, &vault, None, &mut Vec::new());
+            });
+            output.textures_delta.clear();
+            told += &format!("{:?}", output.platform_output.accesskit_update);
+            told += &format!("{:?}", output.platform_output.events);
+        }
+        assert!(told.contains("somebody"), "it does read the screen");
+        assert!(!told.contains("hunter2") && !told.contains("JBSWY3DP"));
+    }
+
+    #[test]
+    fn a_pop_up_that_comes_later_closes_the_finder() {
+        let mut app = open_app("finder-behind", &["Email"]);
+        app.apply(Action::ShowFinder);
+        frame(&mut app, 0.1, vec![]);
+        app.main_screen.replaced = Some(super::Replaced::default());
+        frame(&mut app, 0.1, vec![key(egui::Key::P, egui::Modifiers::COMMAND)]);
+        assert!(app.main_screen.finder.is_none());
+        assert!(app.main_screen.message.is_none() && app.copied.is_none(), "it copied");
     }
 
     // Answers one lookup with each of these, and takes its time.
@@ -4286,6 +5975,29 @@ mod tests {
     }
 
     #[test]
+    fn a_new_master_password_offers_the_backups_that_neither_one_opens() {
+        let mut app = open_app("master-twice", &["Email"]);
+        ask_for_new_master(&mut app, MASTER, NEW_MASTER, NEW_MASTER);
+        wait_for_change(&mut app);
+        assert!(!screen_text(&mut app).contains("neither one opens"));
+        app.apply(Action::HideChangeMaster);
+
+        let third = "a third master password";
+        ask_for_new_master(&mut app, NEW_MASTER, third, third);
+        wait_for_change(&mut app);
+        let text = screen_text(&mut app);
+        assert!(text.contains("The old one still opens 1 backup of"), "got: {text}");
+        assert!(text.contains("Delete 1 backup neither one opens"), "got: {text}");
+
+        app.apply(Action::DeleteOtherBackups);
+        let text = screen_text(&mut app);
+        assert!(text.contains("Deleted 1 backup."), "got: {text}");
+        assert!(!text.contains("neither one opens"), "got: {text}");
+        let left = password_manager::backup::list(&app.path(), &app.backup_dir);
+        assert_eq!(left.len(), 1, "the one from the old password is a separate choice");
+    }
+
+    #[test]
     fn a_new_master_password_needs_the_current_one_and_no_typing_mistake() {
         let mut app = open_app("master-typo", &["Email"]);
         let before = std::fs::read(app.path()).unwrap();
@@ -4392,7 +6104,8 @@ mod tests {
     #[test]
     fn a_sync_that_ends_with_its_window_closed_still_says_how() {
         let mut app = open_app("sync-closed", &[]);
-        let question = || SyncReply::Question { text: "Which one?".into(), can_keep_server: true };
+        let question =
+            || SyncReply::Question { text: "Which one?".into(), keep_server: Some(Force::Pull) };
         for (reply, expected) in [
             (SyncReply::Failed("No answer.".into()), "No answer."),
             (question(), "Not synced yet. Open Sync and press Sync now."),
@@ -4418,8 +6131,79 @@ mod tests {
     }
 
     #[test]
+    fn a_2fa_secret_is_hidden_until_asked_for_and_copied_with_a_timer() {
+        const SECRET: &str = "JBSWY3DPEHPK3PXP";
+        let mut app = open_app("totp-hidden", &["Email"]);
+        app.apply(Action::Edit("Email".into()));
+        app.main_screen.editor.as_mut().unwrap().entry.totp_secret = SECRET.into();
+        let text = screen_text(&mut app);
+        assert!(text.contains("2FA secret looks valid.") && !text.contains(SECRET), "got: {text}");
+
+        // The second Show is the one beside the secret.
+        let texts = frame(&mut app, 0.1, vec![]);
+        let at = texts.iter().rfind(|(text, _)| text == "Show").unwrap().1.center();
+        for event in click(at) {
+            frame(&mut app, 0.1, vec![event]);
+        }
+        let text = screen_text(&mut app);
+        assert!(text.contains(SECRET) && !text.contains("old password"), "got: {text}");
+
+        let texts = frame(&mut app, 0.1, vec![]);
+        let at = texts.iter().find(|(text, _)| text == SECRET).unwrap().1.center();
+        for event in click(at) {
+            frame(&mut app, 0.1, vec![event]);
+        }
+        frame(&mut app, 0.1, vec![key(egui::Key::A, egui::Modifiers::COMMAND)]);
+        let (_, copied) = frame_and_copied(&mut app, 0.1, vec![egui::Event::Copy]);
+        assert!(copied.is_empty(), "egui would leave it on the clipboard");
+
+        app.apply(Action::CancelEditor);
+        app.apply(Action::Edit("Email".into()));
+        assert!(!app.main_screen.editor.as_ref().unwrap().show_totp, "hidden again next time");
+    }
+
+    #[test]
+    fn the_more_menu_works_from_the_keyboard() {
+        let mut app = open_app("more", &["Bank", "Email"]);
+        let press = |app: &mut super::App, pressed: egui::Key| {
+            frame(app, 0.1, vec![key(pressed, egui::Modifiers::NONE)]);
+            let mut release = key(pressed, egui::Modifiers::NONE);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            frame(app, 0.1, vec![release]);
+        };
+        assert!(!screen_text(&mut app).contains("Restore from backup"));
+        // Search, Lock, New login and More, in the order they are drawn.
+        for _ in 0..4 {
+            press(&mut app, egui::Key::Tab);
+        }
+        press(&mut app, egui::Key::Enter);
+        assert!(screen_text(&mut app).contains("Restore from backup"));
+
+        press(&mut app, egui::Key::Escape);
+        assert!(!screen_text(&mut app).contains("Restore from backup"));
+        press(&mut app, egui::Key::Enter);
+        assert!(screen_text(&mut app).contains("Restore from backup"), "the button kept the focus");
+
+        let focused = |app: &super::App| app.ctx.memory(|m| m.focused());
+        let first = focused(&app);
+        press(&mut app, egui::Key::ArrowDown);
+        assert_ne!(focused(&app), first);
+        assert_eq!(app.main_screen.selected, None, "the list behind it stays put");
+        for _ in 0..3 {
+            press(&mut app, egui::Key::ArrowDown);
+        }
+        press(&mut app, egui::Key::Enter);
+        let screen = &app.main_screen;
+        assert!(screen.restore_panel.is_some() || screen.change_master.is_some());
+        assert!(!screen_text(&mut app).contains("Browser extension"), "the menu is closed");
+    }
+
+    #[test]
     fn copying_from_a_shown_password_box_goes_through_the_timer() {
         let ctx = egui::Context::default();
+        super::theme::install(&ctx);
         let mut editor = super::Editor::new(Some(Entry::new("Bank", "somebody", "hunter2")));
         editor.show_password = true;
         let mut actions = Vec::new();
@@ -4431,7 +6215,7 @@ mod tests {
             for event in [None, tab, Some(select), Some(egui::Event::Copy)] {
                 let input = egui::RawInput { events: Vec::from_iter(event), ..Default::default() };
                 let mut output = ctx.run_ui(input, |ui| {
-                    super::editor_ui(ui, &mut editor, &mut actions);
+                    super::editor_ui(ui, &mut editor, &mut Default::default(), &mut actions);
                 });
                 output.textures_delta.clear();
                 seen.extend(output.platform_output.commands.into_iter().filter_map(|c| match c {
@@ -4470,7 +6254,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn the_flyout_shows_its_message_below_a_long_list() {
         let names: Vec<String> = (0..40).map(|i| format!("Login {i}")).collect();
@@ -4583,8 +6366,6 @@ mod tests {
         lose_a_backed_up_vault(&app);
         let made = backup::list(&app.path(), &app.backup_dir)[0].made;
         app.session = Some(Session::new(vault(), DEFAULT_IDLE_TIMEOUT));
-        assert!(screen_text(&mut app).contains("Restore from backup"));
-
         app.apply(Action::ShowRestorePanel);
         let text = screen_text(&mut app);
         assert!(text.contains(&backup::label(made)), "got: {text}");
@@ -4611,5 +6392,551 @@ mod tests {
         let mut app = temp_app("moved");
         app.moved_notice = Some("Your password file was moved to X".into());
         assert!(screen_text(&mut app).contains("moved to X"));
+    }
+
+    fn arrow(app: &mut super::App, key_pressed: egui::Key) {
+        frame(app, 0.1, vec![key(key_pressed, egui::Modifiers::NONE)]);
+    }
+
+    #[test]
+    fn the_arrows_move_through_the_list_and_stop_at_its_ends() {
+        let mut app = open_app("arrows", &["Bank", "Email", "Shop"]);
+        let selected = |app: &super::App| app.main_screen.selected.clone().unwrap_or_default();
+        frame(&mut app, 0.1, vec![]);
+
+        for name in ["Bank", "Email", "Shop", "Shop"] {
+            arrow(&mut app, egui::Key::ArrowDown);
+            assert_eq!(selected(&app), name);
+        }
+        app.main_screen.show_password = true;
+        arrow(&mut app, egui::Key::ArrowUp);
+        assert_eq!(selected(&app), "Email");
+        assert!(!app.main_screen.show_password, "the next password starts hidden");
+
+        // In the editor the arrows belong to its boxes.
+        app.apply(Action::Edit("Email".into()));
+        frame(&mut app, 0.1, vec![]);
+        arrow(&mut app, egui::Key::ArrowDown);
+        assert_eq!(selected(&app), "Email");
+        assert!(app.main_screen.editor.is_some());
+
+        // And nothing moves behind a pop-up.
+        app.apply(Action::CancelEditor);
+        app.apply(Action::AskDelete("Email".into()));
+        frame(&mut app, 0.1, vec![]);
+        arrow(&mut app, egui::Key::ArrowDown);
+        assert_eq!(selected(&app), "Email");
+    }
+
+    #[test]
+    fn a_focused_row_takes_the_focus_along_with_the_arrows() {
+        let mut app = open_app("row-focus", &["Bank", "Email", "Shop"]);
+        frame(&mut app, 0.1, vec![]);
+        arrow(&mut app, egui::Key::ArrowDown);
+        let first = app.session.as_mut().unwrap().peek().unwrap().find("Bank").unwrap().clone();
+        app.ctx.memory_mut(|m| m.request_focus(super::row_id(&first)));
+        for _ in 0..2 {
+            frame(&mut app, 0.1, vec![]);
+        }
+        for name in ["Email", "Shop"] {
+            arrow(&mut app, egui::Key::ArrowDown);
+            frame(&mut app, 0.1, vec![]);
+            assert_eq!(app.main_screen.selected.as_deref(), Some(name));
+            let entry = Entry::new(name, "", "");
+            assert_eq!(app.ctx.memory(|m| m.focused()), Some(super::row_id(&entry)));
+        }
+    }
+
+    #[test]
+    fn a_long_list_is_grouped_by_letter() {
+        let names: Vec<String> = (0..12).map(|i| format!("{} site", (b'a' + i) as char)).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.push("1Password");
+        names.push("~box");
+        let mut app = open_app("groups", &names);
+        let text = screen_text(&mut app);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"A") && lines.contains(&"B") && lines.contains(&"#"), "{text}");
+        assert_eq!(lines.iter().filter(|line| **line == "#").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn the_tray_buttons_line_up_at_the_right_edge() {
+        let mut app = open_app("flyout-columns", &["Bank"]);
+        other_program(&app, |v| {
+            let mut entry = Entry::new("Email", "morgan.keller@example.com", "pw");
+            entry.totp_secret = "JBSWY3DPEHPK3PXP".into();
+            v.add_entry(entry);
+            v.add_entry(Entry::new("Wi-Fi", "", "pw"));
+        });
+        app.session = Some(Session::new(on_disk(&app), DEFAULT_IDLE_TIMEOUT));
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            texts = flyout_frame(&mut app, vec![]);
+        }
+        let columns = |label: &str| -> Vec<f32> {
+            texts.iter().filter(|(text, _)| text == label).map(|(_, at)| at.center().x).collect()
+        };
+        let (pass, user, code) = (columns("Pass"), columns("User"), columns("2FA"));
+        assert_eq!((pass.len(), user.len(), code.len()), (3, 2, 1));
+        assert!(pass.iter().all(|x| (x - pass[0]).abs() < 0.5), "{pass:?}");
+        assert!((user[0] - user[1]).abs() < 0.5, "{user:?}");
+        assert!(code[0] < user[0] && user[0] < pass[0]);
+        assert!(super::FLYOUT_SIZE[0] - pass[0] < 36.0, "{pass:?}");
+        let name = texts.iter().find(|(text, _)| text == "morgan.keller@example.com").unwrap().1;
+        assert!(name.right() < code[0] - super::FLYOUT_BUTTON / 2.0, "{name:?}");
+    }
+
+    fn flyout_frame(app: &mut super::App, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        let ctx = app.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::from(super::FLYOUT_SIZE),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.compact_ui(ui));
+        output.textures_delta.clear();
+        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                Some((text.galley.text().to_string(), text.visual_bounding_rect()))
+            }
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    fn flyout_press(app: &mut super::App, pressed: egui::Key) {
+        flyout_frame(app, vec![]);
+        flyout_frame(app, vec![]);
+        flyout_frame(app, vec![key(pressed, egui::Modifiers::NONE)]);
+        // Without this egui counts the next press as the key still held.
+        let mut release = key(pressed, egui::Modifiers::NONE);
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        flyout_frame(app, vec![release]);
+    }
+
+    #[test]
+    fn the_tray_window_picks_nothing_until_asked() {
+        let mut app = open_app("flyout-keys", &["Bank", "Email"]);
+        flyout_press(&mut app, egui::Key::Enter);
+        assert!(app.main_screen.message.is_none() && app.copied.is_none());
+
+        for at in [0, 1, 1] {
+            flyout_press(&mut app, egui::Key::ArrowDown);
+            assert_eq!(app.main_screen.highlight, Some(at));
+        }
+    }
+
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn enter_in_the_tray_window_copies_the_picked_password() {
+        let mut app = open_app("flyout-enter", &["Bank", "Email"]);
+        flyout_press(&mut app, egui::Key::ArrowDown);
+        flyout_press(&mut app, egui::Key::ArrowDown);
+        flyout_press(&mut app, egui::Key::Enter);
+        let (message, failed) = app.main_screen.message.clone().expect("a copy was tried");
+        assert!(!failed && message.contains("Email"), "got: {message}");
+        app.clear_clipboard();
+    }
+
+    fn ago(what: Copied, secs: f32) -> LastCopy {
+        LastCopy { what, at: Instant::now() - Duration::from_secs_f32(secs) }
+    }
+
+    #[test]
+    fn a_copy_button_counts_down_with_the_clipboard_and_no_longer() {
+        let password = ago(Copied::Password("Email".into()), 3.0);
+        let seconds = |left: Option<f32>| {
+            let left = left.map(Duration::from_secs_f32);
+            super::feedback(Some(&password), left, Instant::now()).map(|shown| shown.seconds)
+        };
+        assert_eq!(seconds(Some(20.0)), Some(Some(20)));
+        assert_eq!(seconds(Some(16.2)), Some(Some(17)));
+        assert_eq!(seconds(Some(0.1)), Some(Some(1)));
+        assert_eq!(seconds(None), None, "the clipboard is clear");
+
+        let name = |secs| {
+            super::feedback(
+                Some(&ago(Copied::Username("Email".into()), secs)),
+                None,
+                Instant::now(),
+            )
+            .map(|shown| shown.seconds)
+        };
+        assert_eq!(name(0.5), Some(None), "a username is not cleared, so nothing counts down");
+        assert_eq!(name(2.5), None);
+    }
+
+    // The texts of one redraw of `content`, and what it asks for.
+    fn drawn(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mut content: impl FnMut(&mut egui::Ui, &mut Vec<Action>),
+    ) -> (Vec<(String, egui::Rect)>, Vec<Action>) {
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(860.0, 560.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| content(ui, &mut actions));
+        output.textures_delta.clear();
+        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                Some((text.galley.text().to_string(), text.visual_bounding_rect()))
+            }
+            _ => None,
+        });
+        (texts.collect(), actions)
+    }
+
+    #[test]
+    fn only_the_button_that_copied_says_so_and_nothing_moves() {
+        let ctx = egui::Context::default();
+        super::theme::install(&ctx);
+        let mut entry = Entry::new("Email", "me", "hunter2");
+        entry.totp_secret = "JBSWY3DPEHPK3PXP".into();
+        let details = |shown: Option<Feedback>| {
+            let draw = |ui: &mut egui::Ui, actions: &mut Vec<Action>| {
+                super::details_ui(ui, &entry, &mut false, shown.as_ref(), actions);
+            };
+            drawn(&ctx, vec![], draw);
+            drawn(&ctx, vec![], draw).0
+        };
+        let count = |texts: &[(String, egui::Rect)], what: &str| {
+            texts.iter().filter(|(text, _)| text == what).count()
+        };
+        let show = |texts: &[(String, egui::Rect)]| {
+            texts.iter().find(|(text, _)| text == "Show").unwrap().1
+        };
+        let before = details(None);
+        assert_eq!(count(&before, "Copy"), 3);
+
+        let what = Copied::Password("Email".into());
+        let after = details(Some(Feedback { what, seconds: Some(20) }));
+        assert_eq!((count(&after, "Copy"), count(&after, "Copied 20 s")), (2, 1));
+        assert_eq!(show(&before), show(&after));
+
+        let what = Copied::Password("Bank".into());
+        let other = details(Some(Feedback { what, seconds: Some(20) }));
+        assert_eq!(count(&other, "Copy"), 3, "another login was copied");
+    }
+
+    #[test]
+    fn the_finder_opens_what_was_typed() {
+        let mut app = open_app("finder", &["Bank", "Email", "Shop by email"]);
+        frame(&mut app, 0.1, vec![]);
+        frame(&mut app, 0.1, vec![key(egui::Key::K, egui::Modifiers::COMMAND)]);
+        assert!(app.main_screen.finder.is_some());
+        frame(&mut app, 0.1, vec![]);
+        frame(&mut app, 0.1, vec![]);
+        frame(&mut app, 0.1, vec![egui::Event::Text("EMAIL".into())]);
+        assert_eq!(app.main_screen.finder.as_ref().unwrap().search, "EMAIL");
+        assert_eq!(app.main_screen.search, "", "the list behind it stays as it is");
+        arrow(&mut app, egui::Key::ArrowDown);
+        arrow(&mut app, egui::Key::ArrowUp);
+        assert_eq!(app.main_screen.selected, None, "only the finder moves");
+        arrow(&mut app, egui::Key::Enter);
+        assert_eq!(app.main_screen.selected.as_deref(), Some("Email"));
+        assert!(app.main_screen.finder.is_none());
+        assert!(app.main_screen.reveal, "the list scrolls to it");
+
+        // Not in front of another question.
+        app.apply(Action::AskDelete("Email".into()));
+        frame(&mut app, 0.1, vec![key(egui::Key::K, egui::Modifiers::COMMAND)]);
+        assert!(app.main_screen.finder.is_none());
+    }
+
+    #[test]
+    fn names_that_start_with_the_search_come_first() {
+        let mut vault = vault();
+        for name in ["A gem", "Big mail", "Email", "Mail"] {
+            vault.add_entry(Entry::new(name, "me@mail.example", "pw"));
+        }
+        let names = |search: &str| -> Vec<String> {
+            super::found(&vault, search).iter().map(|e| e.name.clone()).collect()
+        };
+        assert_eq!(names("mail"), ["Mail", "Big mail", "A gem", "Email"]);
+        assert_eq!(names(""), ["A gem", "Big mail", "Email", "Mail"]);
+    }
+
+    #[test]
+    fn the_finder_shortcuts_ask_for_the_same_copies_as_the_buttons() {
+        let ctx = egui::Context::default();
+        super::theme::install(&ctx);
+        let mut vault = vault();
+        let mut entry = Entry::new("Email", "me", "hunter2");
+        entry.totp_secret = "JBSWY3DPEHPK3PXP".into();
+        vault.add_entry(entry);
+        vault.add_entry(Entry::new("Wi-Fi", "", "pw"));
+        let mut finder = Finder::default();
+        let mut press = |events: Vec<egui::Event>| -> String {
+            let draw = |ui: &mut egui::Ui, actions: &mut Vec<Action>| {
+                super::finder_ui(ui, &mut finder, &vault, None, actions);
+            };
+            let mut draw = draw;
+            let asked = drawn(&ctx, events.clone(), &mut draw).1;
+            // Let go of the key, or egui counts the next press as one still held.
+            let released = events.into_iter().filter_map(|event| match event {
+                egui::Event::Key { key, physical_key, modifiers, .. } => Some(egui::Event::Key {
+                    key,
+                    physical_key,
+                    modifiers,
+                    pressed: false,
+                    repeat: false,
+                }),
+                _ => None,
+            });
+            drawn(&ctx, released.collect(), &mut draw);
+            let names = asked.into_iter().map(|action| match action {
+                Action::CopyUsername(name) => format!("username {name}"),
+                Action::CopyPassword(name) => format!("password {name}"),
+                Action::CopyTotp(name) => format!("code {name}"),
+                Action::HideFinder => "close".into(),
+                _ => "something else".into(),
+            });
+            names.collect::<Vec<_>>().join(", ")
+        };
+        let ctrl = |pressed| key(pressed, egui::Modifiers::COMMAND);
+        press(vec![]);
+        assert_eq!(press(vec![ctrl(egui::Key::U)]), "username Email");
+        assert_eq!(press(vec![ctrl(egui::Key::P)]), "password Email");
+        assert_eq!(press(vec![ctrl(egui::Key::T)]), "code Email");
+        assert_eq!(press(vec![ctrl(egui::Key::K)]), "close");
+
+        let held = vec![ctrl(egui::Key::P), ctrl(egui::Key::P)];
+        assert_eq!(press(held), "password Email", "a held key copies once");
+        let alt_gr = egui::Modifiers { alt: true, ..egui::Modifiers::COMMAND };
+        assert_eq!(press(vec![key(egui::Key::P, alt_gr)]), "", "that types a letter");
+
+        press(vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+        assert_eq!(press(vec![ctrl(egui::Key::P)]), "password Wi-Fi");
+        assert_eq!(press(vec![ctrl(egui::Key::U)]), "", "it has no username");
+        assert_eq!(press(vec![ctrl(egui::Key::T)]), "", "and no code");
+        let typed = egui::Event::Text("ema".into());
+        assert_eq!(
+            press(vec![typed, ctrl(egui::Key::P)]),
+            "password Email",
+            "what was typed counts, also in the same moment"
+        );
+        press(vec![egui::Event::Text("nothing like it".into())]);
+        assert_eq!(press(vec![ctrl(egui::Key::P)]), "");
+    }
+
+    #[test]
+    fn a_lock_closes_the_finder_and_its_copies() {
+        let mut app = open_app("finder-lock", &["Email"]);
+        app.apply(Action::ShowFinder);
+        app.main_screen.finder.as_mut().unwrap().search = "Email".into();
+        app.last_copy = Some(ago(Copied::Username("Email".into()), 0.0));
+        app.lock(None);
+        assert!(app.main_screen.finder.is_none() && app.feedback().is_none());
+        app.apply(Action::ShowFinder);
+        app.apply(Action::CopyPassword("Email".into()));
+        assert!(app.main_screen.finder.is_none() && app.copied.is_none());
+
+        // The idle time ran out while the finder was open.
+        let mut app = open_app("finder-idle", &["Email"]);
+        app.apply(Action::ShowFinder);
+        app.session = Some(Session::new(on_disk(&app), Duration::ZERO));
+        app.apply(Action::CopyPassword("Email".into()));
+        assert!(app.copied.is_none() && app.main_screen.message.is_none());
+    }
+
+    #[test]
+    fn a_button_moves_for_a_moment_and_then_costs_nothing() {
+        let ctx = egui::Context::default();
+        super::theme::install(&ctx);
+        let mut at = egui::Pos2::ZERO;
+        let mut wait = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                at = super::theme::button(ui, "Copy").rect.center();
+            });
+            output.textures_delta.clear();
+            (at, output.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+        };
+        for step in 0..5 {
+            wait(f64::from(step) * 0.016, vec![]);
+        }
+        let (at, still) = wait(0.1, vec![]);
+        assert_eq!(still, Duration::MAX);
+        let moving = wait(0.116, vec![egui::Event::PointerMoved(at)]).1;
+        assert_eq!(moving, Duration::ZERO);
+        let mut last = moving;
+        for step in 0..40 {
+            last = wait(0.132 + f64::from(step) * 0.016, vec![]).1;
+        }
+        assert_eq!(last, Duration::MAX, "the mouse still rests on it");
+    }
+
+    #[test]
+    fn the_last_five_seconds_of_a_code_look_different() {
+        let ring = |seconds| super::theme::running_out(seconds);
+        assert!(!ring(30) && !ring(6) && ring(5) && ring(1));
+    }
+
+    fn press_on(app: &mut super::App, label: &str) {
+        screen_text(app);
+        let texts = frame(app, 0.1, vec![]);
+        let at = texts.iter().rfind(|(text, _)| text == label);
+        let at = at.unwrap_or_else(|| panic!("no {label} in {texts:?}")).1.center();
+        for event in click(at) {
+            frame(app, 0.1, vec![event]);
+        }
+    }
+
+    #[test]
+    fn the_generator_makes_words_or_characters_and_shows_what_they_are_worth() {
+        let mut app = open_app("words", &["Email"]);
+        app.apply(Action::Edit("Email".into()));
+        assert!(screen_text(&mut app).contains("About 123 bits"));
+        press_on(&mut app, "Generate");
+        let typed =
+            |app: &super::App| app.main_screen.editor.as_ref().unwrap().entry.password.clone();
+        assert_eq!(typed(&app).len(), 20);
+
+        press_on(&mut app, "Words");
+        assert_eq!(app.settings.generator.kind, Kind::Words);
+        press_on(&mut app, "Generate");
+        assert!(typed(&app).matches('-').count() >= 5, "{}", typed(&app));
+        let text = screen_text(&mut app);
+        assert!(text.contains("About 77 bits") && text.contains("very strong"), "got: {text}");
+    }
+
+    #[test]
+    fn a_choice_is_saved_once_it_has_settled() {
+        let mut app = open_app("settings-save", &[]);
+        let file = app.data_dir.join(settings::FILE_NAME);
+        app.apply(Action::ShowSettings);
+        press_on(&mut app, "Light");
+        assert_eq!(app.ctx.theme(), egui::Theme::Light);
+
+        let now = Instant::now();
+        app.keep_settings(now, false);
+        app.settings.generator.length = 21;
+        app.keep_settings(now + Duration::from_millis(400), false);
+        app.keep_settings(now + Duration::from_millis(800), false);
+        assert!(!file.exists(), "it was still changing");
+        app.keep_settings(now + Duration::from_millis(900), false);
+        assert_eq!(Settings::load(&app.data_dir), app.settings);
+
+        app.settings.generator.length = 22;
+        app.keep_settings(now, true);
+        assert_eq!(Settings::load(&app.data_dir).generator.length, 22, "closing doesn't wait");
+    }
+
+    #[test]
+    fn settings_that_cannot_be_saved_hold_until_the_app_ends() {
+        let mut app = open_app("settings-stuck", &["Email"]);
+        // A file where the folder should be.
+        std::fs::write(&app.data_dir, "").unwrap();
+        app.settings.window = [1000, 700];
+        app.keep_settings(Instant::now(), true);
+        assert_eq!(app.settings.window, [1000, 700]);
+        assert_eq!(app.settings, app.saved_settings, "it doesn't keep trying");
+        app.apply(Action::ShowSettings);
+        assert!(screen_text(&mut app).contains("Couldn't save your choices"));
+    }
+
+    #[test]
+    fn only_the_size_of_the_ordinary_full_window_is_kept() {
+        let sized = |width, height| egui::ViewportInfo {
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(-20.0, 5.0),
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(super::size_to_keep(&sized(1100.4, 699.6)), Some([1100, 700]));
+        assert_eq!(super::size_to_keep(&sized(super::FLYOUT_SIZE[0], super::FLYOUT_SIZE[1])), None);
+        assert_eq!(super::size_to_keep(&sized(0.0, 0.0)), None);
+        assert_eq!(super::size_to_keep(&egui::ViewportInfo::default()), None);
+        let maximized = egui::ViewportInfo { maximized: Some(true), ..sized(1920.0, 1000.0) };
+        assert_eq!(super::size_to_keep(&maximized), None);
+    }
+
+    #[test]
+    fn a_size_seen_while_the_window_is_being_maximized_is_not_kept() {
+        let mut watch = super::SizeWatch::default();
+        let now = Instant::now();
+        let after = |millis| now + Duration::from_millis(millis);
+        assert_eq!(watch.chosen(Some([1920, 1000]), now, false), None);
+        assert_eq!(watch.chosen(None, after(200), false), None);
+        assert_eq!(watch.chosen(None, after(900), true), None);
+
+        assert_eq!(watch.chosen(Some([1000, 700]), after(1000), false), None);
+        assert_eq!(watch.chosen(Some([1100, 700]), after(1200), false), None);
+        assert_eq!(watch.chosen(Some([1100, 700]), after(1500), false), Some([1100, 700]));
+        assert_eq!(watch.chosen(Some([1200, 700]), after(1600), true), Some([1200, 700]));
+    }
+
+    #[test]
+    fn a_size_that_did_not_fit_is_kept_until_the_window_is_resized() {
+        let mut watch = super::SizeWatch { shrunk: Some([1265, 633]), ..Default::default() };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(watch.chosen(Some([1264, 633]), now, false), None);
+        assert_eq!(watch.chosen(Some([1264, 633]), later, true), None);
+        assert_eq!(watch.chosen(Some([1000, 633]), later, true), Some([1000, 633]));
+        assert_eq!(watch.chosen(Some([1265, 633]), later, true), Some([1265, 633]));
+    }
+
+    #[test]
+    fn a_suggested_master_password_has_to_be_typed_again() {
+        let mut app = temp_app("suggest");
+        app.settings.generator.words = 4;
+        press_on(&mut app, "Suggest a passphrase");
+        let phrase = app.lock_screen.master.clone();
+        assert!(phrase.matches('-').count() >= 5, "never under six words: {}", *phrase);
+        assert!(app.lock_screen.confirm.is_empty());
+        let text = screen_text(&mut app);
+        assert!(text.contains(phrase.as_str()) && text.contains("nobody can recover it"));
+        assert_eq!(app.settings.generator.words, 4, "not a word about it in the settings");
+
+        app.start_create(&app.ctx.clone());
+        let error = app.lock_screen.error.clone().unwrap();
+        assert!(error.contains("don't match"), "got: {error}");
+
+        press_on(&mut app, "Another");
+        assert_ne!(*app.lock_screen.master, *phrase);
+        // Typing something else in the first box is no suggestion any more.
+        let boxes = frame(&mut app, 0.1, vec![]);
+        let label = boxes.iter().find(|(text, _)| text == "Choose a master password").unwrap().1;
+        for event in click(label.left_bottom() + egui::vec2(40.0, 25.0)) {
+            frame(&mut app, 0.1, vec![event]);
+        }
+        frame(&mut app, 0.1, vec![egui::Event::Text("x".into())]);
+        assert!(app.lock_screen.suggested.is_none());
+
+        press_on(&mut app, "Suggest a passphrase");
+        app.lock_screen.confirm = app.lock_screen.master.clone();
+        app.start_create(&app.ctx.clone());
+        assert!(app.lock_screen.master.is_empty() && app.lock_screen.suggested.is_none());
+        app.lock(None);
+    }
+
+    #[test]
+    fn a_new_master_password_can_be_a_suggested_one() {
+        let mut app = open_app("suggest-change", &["Email"]);
+        app.apply(Action::ShowChangeMaster);
+        press_on(&mut app, "Suggest a passphrase");
+        let form = app.main_screen.change_master.as_mut().unwrap();
+        let phrase = form.new.clone();
+        assert!(form.confirm.is_empty() && phrase.len() > 20);
+        form.current.push_str(MASTER);
+        form.confirm.push_str(&phrase);
+        app.apply(Action::ChangeMaster);
+        wait_for_change(&mut app);
+        assert!(opens_with(&app, &phrase));
+        assert!(!screen_text(&mut app).contains(phrase.as_str()));
     }
 }

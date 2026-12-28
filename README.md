@@ -68,8 +68,9 @@ For v0.10.0 and older this command fails, because those releases have none.
    appears next to the clock. If you don't see it, look behind the small arrow there.
 2. Click the icon, then **Open full app**.
 3. Choose a master password of at least 12 characters. A few random words work
-   well. **There's no way to recover it**, so don't lose it.
-4. Click **+ New login** to add your first login, or **Import** to bring them in
+   well, and **Suggest a passphrase** picks them for you. **There's no way to recover
+   it**, so write it down and don't lose it.
+4. Click **New login** to add your first login, or **Import** to bring them in
    from a browser or another manager.
 
 From then on, a click on the icon opens a small window where you can unlock the
@@ -79,22 +80,54 @@ your logins again. To quit, right-click the icon.
 ## Features
 
 - Search your logins and copy a username or password with one click.
-- Generate passwords, with or without digits and symbols.
-- Show two-factor (TOTP) codes with a countdown.
+- Generate passwords, or passphrases of random words, and see how strong they are.
+- Show two-factor (TOTP) codes with a countdown ring that turns amber near the end.
 - Find weak, reused and old passwords, and check for known data breaches if you
   ask for it.
 - Fill logins in Chrome, Edge and Firefox with a small extension.
 - Import from browsers and other password managers.
-- Keep a backup before every change, and restore one from the app.
+- Back up the file before a change, and restore one from the app.
 - Sync between your devices through your own server.
 - Lock after five idle minutes, and clear copied passwords after 20 seconds.
+- Find a login from the keyboard: Ctrl+K, a few letters, Enter.
+- Follow the light or dark theme of the system, or pick one under **More**, **Settings**.
+
+| Keys | What they do |
+|---|---|
+| Ctrl+K | Find a login. Enter opens it. In the small window, go to the search box |
+| Ctrl+U, Ctrl+P, Ctrl+T | Copy the username, password or 2FA code of the login you picked or opened |
+| Ctrl+F | Filter the list |
+| Ctrl+N, Ctrl+S | Start a new login, save it |
+| Up, Down | Move through the list. In the small window, Enter then copies the password |
+
+### Passwords and passphrases
+
+The generator makes random characters or random words. **Words** takes 4 to 10 of them
+from [EFF's large word list](https://www.eff.org/dice), which has 7,776. You choose what
+goes between them, and can add capitals and a number for sites that insist on those.
+
+The figure in bits is how hard the result is to guess for someone who knows the list and
+your options. Every bit doubles the number of guesses. Six words are about 77 bits, and
+each one more adds about 13. Capitals add nothing, because every word gets one. The figure is
+only true for what the generator picks, not for words you think of yourself.
+
+When you choose a master password, **Suggest a passphrase** offers at least six words. Write them
+down before you go on. If you lose them, nobody can open the file.
 
 ### Password health
 
 **Health check** in the app, or `pm-cli health`, looks for three things: weak
-passwords (short, or with few kinds of characters), passwords used for more than
-one login, and passwords you last changed over a year ago. This runs on your
-computer. The strength rating is a simple guide, not a guarantee.
+passwords, passwords used for more than one login, and passwords you last changed
+over a year ago. This runs on your computer.
+
+The strength rating is a simple guide, not a guarantee. It goes by the length and the
+kinds of characters, except when a password is made of words:
+
+- With only words from the generator's list, the number of different words counts, not
+  the letters. Three are weak, four fair, five strong and six very strong. So `Password1234`
+  is weak, although it's long enough and has capitals and digits.
+- A phrase with other words in it is never rated better than fair, because pm can't tell
+  random words from a well-known line.
 
 The **breach check** is separate and only runs when you ask. It looks up each
 password in [Have I Been Pwned](https://haveibeenpwned.com/) by sending the first
@@ -132,7 +165,7 @@ ciphers or hashes of its own. HTTPS and security keys use other libraries.
 | Someone has the file and your master password | Only with a security key | Without one, those two are all it takes |
 | Someone learns your master password and you change it | Partly | Old copies of the file still open with the old password. pm offers to delete your old backups |
 | Someone edits the file | Yes | It won't open. Swapping in a whole older copy of it is something pm can't always notice |
-| Your sync server is stolen or hostile | Partly | Your logins stay encrypted, but it holds a copy to guess against, and it can delete the file or offer an older one |
+| Your sync server is stolen or hostile | Partly | Your logins stay encrypted, but it holds a copy to guess against, and it can delete the file or offer an older or different one. The app asks before it takes a copy your key doesn't open. `pm-cli` can't check that |
 | Someone uses your computer while pm is unlocked | Partly | It locks after five idle minutes. Until then they can read everything |
 | Another app reads the clipboard | Partly | Copied secrets are cleared after 20 to 60 seconds and kept out of Windows clipboard history. Until then, any app can read them |
 | Another program asks for logins through the browser connector | Partly | It needs the token, but the browser keeps the token unencrypted in the extension's storage |
@@ -143,6 +176,11 @@ pm wipes keys and logins from memory when it's done with them, but not every
 copy. The window toolkit, the key derivation and Windows itself can leave some
 behind. While the computer sleeps, an unlocked file stays in memory. pm locks on
 waking if the five minutes are over.
+
+Windows can also write memory to the disk, in the page file and, when it hibernates,
+in the hibernation file. If pm was unlocked, those can hold logins or keys, and pm
+can't prevent or clean that up. Turn on disk encryption, such as BitLocker or Device
+Encryption, so that someone who takes the disk can't read them.
 
 ### When pm uses the network
 
@@ -158,6 +196,7 @@ Everything is in `%APPDATA%\pm` (on Linux, `~/.local/share/pm`):
 |---|---|
 | `my-passwords.pmv` | Your password file, called the *vault* in the source code |
 | `backups` | Earlier copies of it |
+| `settings.json` | The theme, the generator's options and the size of the window. Nothing about your logins is in it. If it's missing or damaged, pm uses the defaults |
 | `my-passwords.pmv.lock` | Keeps two programs from saving at once. Leave it there |
 | `my-passwords.pmv.sync.json` | Your sync server's address and notes on the last sync |
 | `my-passwords.pmv.browser.json` | A random number used to make the extension's token. It isn't the token |
@@ -167,9 +206,11 @@ To use another file, type its path on the lock screen or start the app with it:
 `pm.exe other-passwords.pmv`. If you used v0.10.0 or older, pm moves the file next
 to `pm.exe` here the first time it runs, and tells you.
 
-Before every change, pm saves a copy of the file as it was. It keeps the newest 10
-copies, plus the first and last one of each day for 30 days. To go back to one,
-click **Restore from backup** or run `pm-cli restore`. Your current file is backed
+Before a change, pm saves a copy of the file as it was. It keeps the newest 10
+copies, plus the first and last one of each day for 30 days. If pm can't
+write a backup during an ordinary edit, it still saves the edit and warns you. A new master password, a restore or a download from your
+sync server stops instead. To go back to one,
+click **More**, then **Restore from backup**, or run `pm-cli restore`. Your current file is backed
 up first, so you can undo a restore.
 
 Good to know:
@@ -177,9 +218,11 @@ Good to know:
 - Backups are on the same disk as the file. They help with mistakes, not with a
   broken or lost computer, so keep a copy somewhere else too.
 - A backup opens with the master password it was made with.
-- Backups from before a master password change aren't removed on their own. pm
-  offers to delete them when you change it. If someone may know the old password,
-  say yes.
+- Backups from before a master password change aren't removed on their own. When you
+  change it, pm offers to delete the ones the old password opens. Then it asks about
+  any others here that the new one can't open, such as those from an even older
+  password or from another file you kept here. If someone may know those passwords, say
+  yes, unless you still need them.
 - A deleted login stays in older backups until those are gone. pm never deletes
   `.conflict` files, so remove them yourself when you no longer need them.
 - The app and `pm-cli` can use the same file at the same time. The lock doesn't
@@ -188,7 +231,8 @@ Good to know:
 
 ## Import
 
-Export your logins as a CSV file, then click **Import** in the app or run
+Export your logins as a CSV file, then click **More** and **Import logins** in
+the app, or run
 `pm-cli import FILE`.
 
 | From | Where to export | What comes along |
@@ -225,6 +269,9 @@ $env:PM_SERVER_TOKEN = "some-long-secret"
 .\pm-server --addr 0.0.0.0:8080
 ```
 
+If other devices can reach the server and the token is shorter than 16 characters, it
+starts but warns you.
+
 On Linux: `PM_SERVER_TOKEN=some-long-secret ./pm-server --addr 0.0.0.0:8080`
 
 The file is stored in a `pm-server-data` folder where you started it, so start it
@@ -247,13 +294,25 @@ After that, `pm-cli sync` is enough. The app reads the same variable if you set 
 before starting pm.
 
 **3. Add a new device.** If it has no password file yet, `pm-cli sync --url ...`
-downloads it. In the app, set up a new file with any master password, sync, and
+downloads it. In the app, set up a new file with any master password and sync. pm
+says that the server's copy doesn't open with that password, which is right here, so
 choose **Keep the server's**. It then opens with your usual master password.
 
 If only one side changed, sync copies it to the other. If both changed, or the
 server's copy is older, missing, damaged or not what this device expected, nothing
 moves and pm asks what to do. It backs up the copy you don't keep. After a download
 the app locks, so unlock it again to see the changes.
+
+pm checks the server's copy before it replaces yours:
+
+- The app tries it with the key of the file you have open. If it doesn't fit, it asks
+  first. That's normal after you changed the master password on another device. If you
+  didn't, the copy may be damaged or not yours.
+- `pm-cli sync` never asks for your master password, so it can't try the key. It
+  checks that the copy looks like a password file and matches the SHA-256 that
+  `pm-server` stored with the upload. That catches damage, but not a server that
+  gives you someone else's file on purpose. Copies uploaded to version 0.11.0 or
+  older have no SHA-256 until the next upload.
 
 Limits:
 
@@ -272,8 +331,8 @@ Limits:
 The extension fills logins in Chrome, Edge and Firefox (128 or newer) when you
 click. It's built into the app and isn't in any extension store.
 
-1. In the app, click **Browser extension**, then **Save for Chrome or Edge** or
-   **Save for Firefox**. pm shows the folder, and **Copy folder path** copies it.
+1. In the app, click **More**, **Browser extension**, then **Save for Chrome or Edge**
+   or **Save for Firefox**. pm shows the folder, and **Copy folder path** copies it.
 2. Load it:
    - **Chrome or Edge:** open `chrome://extensions` or `edge://extensions`, turn on
      **Developer mode**, click **Load unpacked** and pick the folder.
@@ -287,7 +346,7 @@ click. It's built into the app and isn't in any extension store.
 To use it, open a site's sign-in page, click the **pm** icon and then **Fill**. The
 connector is only on while pm is unlocked. Locking pm or closing its window turns it
 off, so click **Turn on** again after that. Filling a login doesn't count as
-activity for the five minutes.
+activity for the five minutes, and the connector stops at the same moment as pm.
 
 After you update pm, save the files again and reload the extension. If it says that
 the token doesn't match, copy it from the app again. It changes with **Reset token**
@@ -298,7 +357,8 @@ How it stays safe:
 - A login is offered only on the site it was saved for: the same host, port and
   `https`. A `www.` in front makes no difference. If a site has no `https`, put
   `http://` in front of its address in pm. Local addresses such as `192.168.1.1`
-  work without it.
+  work without it, but then the login is offered on every port of that address, over
+  `http` or `https`. Add `http://` or a port to narrow it down.
 - The extension gets names and usernames for the site you're on. It gets a password
   only when you click **Fill**, and only that one.
 - Web pages can't ask the connector for anything. Programs need the token, and the
@@ -330,7 +390,7 @@ unzipped it to. PowerShell needs `.\` in front: `.\pm-cli list`.
 | `pm-cli sync` | Sync with your server. `--url` sets it, `--push` keeps your copy, `--pull` the server's |
 | `pm-cli open` | Unlock once and type commands. Locks after 5 idle minutes |
 | `pm-cli connect` | Run the browser connector without the app. Locks after 15 idle minutes. `--reset-token` makes a new token |
-| `pm-cli generate` | Print a random password. `--length`, `--no-digits` and `--no-symbols` change it |
+| `pm-cli generate` | Print a random password. `--length`, `--no-digits` and `--no-symbols` change it. `--words 6` makes a passphrase, with `--separator`, `--capitals` and `--number` |
 
 `--file PATH` picks another password file, and `pm-cli COMMAND --help` shows every
 option. Commands exit with 0 if they worked, 1 if they failed and 2 if you mistyped
@@ -388,6 +448,7 @@ src/
   vault.rs, format.rs     encryption, saving, and the file format
   session.rs              automatic locking
   gui.rs                  pm, the desktop app
+  theme.rs                its colors, type, spacing, buttons and icons
   main.rs                 pm-cli
   server.rs               pm-server
   sync.rs                 sync rules, client and server storage
@@ -397,7 +458,10 @@ src/
   import.rs               CSV import
   totp.rs, health.rs      two-factor codes and password checks
   hardware.rs, hardware/  security keys
-  generator.rs, clipboard.rs, printable.rs, logo.rs, error.rs, lib.rs
+  generator.rs            random passwords and passphrases
+  settings.rs             the settings file
+  clipboard.rs, printable.rs, logo.rs, error.rs, lib.rs
+assets/                   the fonts and the word list built in, with their licenses
 extension/                the browser extension
 tests/                    tests for the vault, backups, sync, command line,
                           network listeners and extension
@@ -420,4 +484,10 @@ To read the code, start with `tests/vault_tests.rs`, then `src/vault.rs`.
 Parts of this project were written with the help of AI coding tools. The tests run
 on every pull request and every push to `main`.
 
-Released under the MIT License. See [LICENSE](LICENSE).
+Released under the MIT License. See [LICENSE](LICENSE). The app includes the IBM
+Plex Sans and JetBrains Mono fonts, under the SIL Open Font License. Their license
+files are in [assets/fonts](assets/fonts). The word list is the
+[EFF large word list](https://www.eff.org/dice) by Joseph Bonneau and the Electronic
+Frontier Foundation, unchanged, under the
+[Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/) license. Its
+license file is in [assets/words](assets/words).

@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use password_manager::browser::{ConnectorServer, LoginRecord};
+use password_manager::{DEFAULT_IDLE_TIMEOUT, IdleTimer};
 
 // Shorter than the 10 seconds after which pm-server gives up on a client, so
 // that waiting them out doesn't count as an answer.
@@ -258,7 +259,8 @@ fn connector(address: &str) -> ConnectorServer {
         username: "alex".into(),
         password: "hunter2".into(),
     };
-    ConnectorServer::start(address, TOKEN.to_string().into(), vec![login]).unwrap()
+    let timer = IdleTimer::new(DEFAULT_IDLE_TIMEOUT);
+    ConnectorServer::start(address, TOKEN.to_string().into(), vec![login], timer).unwrap()
 }
 
 fn address_of(connector: &ConnectorServer) -> String {

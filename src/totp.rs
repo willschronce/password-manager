@@ -125,6 +125,13 @@ fn decode_base32(text: &str) -> Result<Zeroizing<Vec<u8>>, TotpError> {
     Ok(Zeroizing::new(bytes))
 }
 
+impl Totp {
+    // How many seconds each code is valid for.
+    pub fn period(&self) -> u64 {
+        self.period
+    }
+}
+
 pub fn current_code(totp: &Totp) -> (String, u64) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     (code_at(totp, now), seconds_remaining(totp, now))

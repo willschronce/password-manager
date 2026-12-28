@@ -7,6 +7,96 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 while the version starts with `0.`, new features bump the middle number and
 fixes bump the last.
 
+## [Unreleased]
+
+### Changed
+
+- A new look for the desktop app, the tray window and the browser extension, in
+  light and dark. They share the green from the icon and one set of buttons.
+- The app has its own fonts built in. Passwords and codes are in one that tells
+  `0` from `O` and `1` from `l`.
+- A shown password colors its digits and symbols, so it's easier to type by hand
+  somewhere else.
+- The tray window shows each login on one row, with **User**, **Pass** and **2FA**
+  buttons, so about twice as many fit.
+- The password generator fits on one line when the window is wide enough.
+- **Save** and **Cancel** are at the top of the login editor.
+- Empty screens say what to do next.
+- **Import logins**, **Browser extension**, **Restore from backup** and **Change master
+  password** are together under **More**. The arrow keys and Enter work there too. The
+  bottom line of the window says when the browser extension is on.
+- The two-factor secret is hidden in the login editor until you press **Show**, like the
+  password.
+- In the tray window the copy buttons line up at the right edge, and usernames get the
+  space that's left. A login without a username has no **User** button.
+- Questions from a sync start with what happened, with the choices right under them.
+- Only one button on a page is green.
+- A very long name in **Health check** no longer pushes its warnings out of the window.
+- Point at a login whose name or username is cut off to read all of it.
+- Buttons are pills, all the same height, and they react when you point at or press
+  them. That stops if animations are turned off in the Windows settings, and the
+  extension follows the same setting through the browser.
+- A copy button changes to **Copied** and counts down the seconds until the clipboard is
+  cleared.
+- A 2FA code has a ring that empties as its time runs out. The ring and the seconds turn
+  amber for the last five.
+- Search, lock, copy and show have small icons next to their words.
+- The strength rating looks at passwords made of words differently, in the login editor and
+  in **Health check**. With words from the generator's list it counts the different words,
+  so a word with a few digits after it is weak now, even if it was called strong before. A
+  phrase with other words in it is rated fair at most. Some logins you already have may show
+  up as weak.
+- `pm-cli generate` also prints the strength in bits, to standard error.
+
+### Added
+
+- Passphrases. The generator can pick 4 to 10 random words from EFF's large word list, with
+  a dash, dot, underscore or space between them, and optional capitals and a number. It shows
+  how strong its passwords and passphrases are, in bits. `pm-cli generate --words` does the
+  same.
+- **Suggest a passphrase** when you choose a master password. You type it again yourself, so
+  write it down first.
+- **Settings** under **More**, with a light, dark or system theme. pm remembers it, along with
+  the generator's options and the size of the window, in `settings.json` next to the password
+  file. Nothing about your logins is in there.
+- Ctrl+K finds a login: type a few letters and press Enter to open it. Ctrl+U, Ctrl+P and
+  Ctrl+T copy its username, password or 2FA code. They also work on the login that is
+  open, and on the one picked in the tray window.
+- Ctrl+F searches, Ctrl+N starts a new login and Ctrl+S saves it. Enter in the
+  search box opens the first match.
+- Up and Down move through the list. In the tray window they pick a login, and
+  Enter copies its password.
+- A list of ten or more logins gets letter headings.
+- Click a name in **Health check** to open that login.
+
+### Fixed
+
+- On Windows, the tray window no longer covers the clock and the full app stays clear of
+  the taskbar.
+- Clicking the tray icon works when the window was minimized or maximized, and the cursor
+  is in the password box when it opens.
+- The app no longer shows a large window for a moment when it starts.
+- The memory used to work out the key from your master password is wiped afterwards.
+- If something else replaced the password file while `pm-cli connect` ran, the backup of
+  the replaced file held no logins. Now it holds all of them.
+- After a new master password, pm also finds the backups that neither the old nor the new
+  one opens, such as those from two passwords ago, and offers to delete them.
+- `pm-server` compares the access token in constant time, and warns when a token under 16
+  characters guards an address that other devices can reach. It still starts.
+- The browser connector stops handing out logins at the same moment the app is due to lock.
+  Before, a hidden window or a computer that just woke up could answer a little longer.
+- The app no longer replaces your file with a server copy that its key doesn't open. It
+  asks first, because the copy may be damaged or not yours, or the master password was
+  changed on another device.
+- `pm-server` stores a SHA-256 with each upload, and pm refuses a copy that was damaged
+  since. Older servers, devices and stored files still work. Version 0.11.0 can't read
+  what the new `pm-server` stores, so going back means uploading again.
+- On Linux with X11, copying something while an earlier copy was still counting down left
+  the clipboard empty, although pm said it was copied.
+- On Linux, selecting a shown password or 2FA secret in the login editor no longer makes a
+  middle click paste it.
+- In the tray window an error is no longer hidden behind the countdown of an earlier copy.
+
 ## [0.11.0] - 2026-12-25
 
 ### After you update

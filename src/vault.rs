@@ -9,7 +9,7 @@ fn now_unix() -> u64 {
 }
 
 // Argon2id: password -> key.
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 // XChaCha20-Poly1305: authenticated encryption.
 // `OsRng` is your operating system's secure random number generator.
 use chacha20poly1305::aead::rand_core::RngCore;
@@ -106,6 +106,8 @@ pub struct Vault {
     // The header of the file this was read from or last saved as. Every save
     // draws a new nonce, so no two files share one. None if there is no file.
     on_disk: Option<Vec<u8>>,
+    // What the file held, still encrypted, once take_entries has emptied this.
+    taken: Option<Vec<u8>>,
 }
 
 impl Vault {
@@ -153,6 +155,7 @@ impl Vault {
             handle,
             entries: Vec::new(),
             on_disk: None,
+            taken: None,
         })
     }
 
@@ -242,10 +245,14 @@ impl Vault {
             handle: header.handle,
             entries,
             on_disk: Some(raw_header(file)?),
+            taken: None,
         })
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        if self.taken.is_some() {
+            return Err(VaultError::Internal("this copy was emptied, so it can't be saved"));
+        }
         let mut data_nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut data_nonce);
 
@@ -357,7 +364,10 @@ impl Vault {
 
         if let Some(known) = &self.on_disk {
             // Without a backup folder this fails, and the next save says so.
-            let bytes = self.to_bytes()?;
+            let bytes = match &self.taken {
+                Some(bytes) => bytes.clone(),
+                None => self.to_bytes()?,
+            };
             let _ = backup::keep_replaced(path, backups, known, &bytes, SystemTime::now());
         }
 
@@ -373,6 +383,7 @@ impl Vault {
             self.handle = header.handle;
         }
         self.entries = entries;
+        self.taken = None;
         self.on_disk = Some(on_disk);
         Ok(true)
     }
@@ -415,6 +426,14 @@ impl Vault {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    // Leaves this without logins but able to follow the file. It keeps them
+    // encrypted, because a reload backs up what the file held before.
+    pub fn take_entries(&mut self) -> Result<Vec<Entry>, VaultError> {
+        let bytes = self.to_bytes()?;
+        self.taken = Some(bytes);
+        Ok(std::mem::take(&mut self.entries))
     }
 
     pub fn find(&self, name: &str) -> Option<&Entry> {
@@ -488,9 +507,14 @@ impl Vault {
         self.decrypt(file).is_some()
     }
 
+    // `opens` for a thread that has no business with the logins.
+    pub fn key_check(&self) -> impl Fn(&[u8]) -> bool + Send + use<> {
+        let vault_key = self.vault_key.clone();
+        move |file| decrypt_file(&vault_key, file).is_some()
+    }
+
     fn decrypt(&self, file: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        let (header, encrypted_entries) = Header::parse(file).ok()?;
-        decrypt_entries(&self.vault_key, &header, file, encrypted_entries)
+        decrypt_file(&self.vault_key, file)
     }
 
     // Tied to the vault key, so a salt planted by another program gives it
@@ -515,6 +539,11 @@ impl Vault {
 fn raw_header(file: &[u8]) -> Result<Vec<u8>, VaultError> {
     let (_, encrypted_entries) = Header::parse(file)?;
     Ok(file[..file.len() - encrypted_entries.len()].to_vec())
+}
+
+fn decrypt_file(vault_key: &[u8; KEY_LEN], file: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let (header, encrypted_entries) = Header::parse(file).ok()?;
+    decrypt_entries(vault_key, &header, file, encrypted_entries)
 }
 
 // The whole header (however long) is the associated data, so a change to ANY
@@ -642,6 +671,9 @@ fn derive_key(
     // so the behaviour can't silently change if the library changes.
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(KEY_LEN))
         .map_err(|_| VaultError::BadSettings)?;
+    // The last blocks give away the key, and argon2 only wipes its own copy of
+    // them, so the working memory is ours to wipe.
+    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
     let argon2 = match hardware_secret {
         None => Argon2::new(Algorithm::Argon2id, Version::V0x13, params),
         Some(secret) => {
@@ -652,7 +684,12 @@ fn derive_key(
 
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     argon2
-        .hash_password_into(master_password.as_bytes(), salt, key.as_mut())
+        .hash_password_into_with_memory(
+            master_password.as_bytes(),
+            salt,
+            key.as_mut(),
+            memory.as_mut_slice(),
+        )
         .map_err(|_| VaultError::Internal("Argon2id failed"))?;
     Ok(key)
 }
@@ -815,11 +852,13 @@ mod tests {
 
     #[test]
     fn a_new_vault_never_replaces_the_old_one_on_the_server_unasked() {
-        use crate::sync::{Force, SyncError, SyncOutcome, VaultStore, fingerprint, sync};
+        use crate::sync::{
+            Force, ServerCopy, SyncError, SyncOutcome, VaultStore, fingerprint, sync,
+        };
         struct Server(Vec<u8>);
         impl VaultStore for Server {
-            fn get(&self) -> Result<Option<(Vec<u8>, u64)>, SyncError> {
-                Ok(Some((self.0.clone(), 3)))
+            fn get(&self) -> Result<Option<ServerCopy>, SyncError> {
+                Ok(Some(ServerCopy { blob: self.0.clone(), version: 3, hash: None }))
             }
             fn put(&self, _: u64, _: &[u8]) -> Result<u64, SyncError> {
                 panic!("uploaded over the old vault");
@@ -952,6 +991,29 @@ mod tests {
         let found = backup::opened_by(&open, &path, &backups);
         assert_eq!(found.len(), 2);
         assert_ne!(found[0].vault_id, found[1].vault_id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_emptied_copy_backs_up_the_logins_and_is_never_saved() {
+        let root = temp_folder("emptied");
+        let (mut vault, path, backups) = saved_vault(&root);
+        let first = fs::read(&path).unwrap();
+        vault.update_in(&path, &backups, add("Bank")).unwrap();
+        let newest = vault.clone();
+        assert_eq!(vault.take_entries().unwrap().len(), 2);
+        assert!(vault.entries().is_empty());
+        assert!(vault.to_bytes().is_err());
+        assert!(vault.update_in(&path, &backups, add("Shop")).is_err());
+        assert_eq!(newest.count_entries_in(&fs::read(&path).unwrap()), Some(2));
+
+        // A synced folder puts an old file back.
+        fs::write(&path, &first).unwrap();
+        assert!(vault.reload_in(&path, &backups).unwrap());
+        assert_eq!(vault.entries().len(), 1);
+        assert!(vault.to_bytes().is_ok());
+        let kept = &backup::list(&path, &backups)[0];
+        assert_eq!(newest.count_entries_in(&fs::read(&kept.path).unwrap()), Some(2));
         let _ = fs::remove_dir_all(&root);
     }
 

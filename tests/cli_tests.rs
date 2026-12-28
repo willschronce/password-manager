@@ -753,12 +753,22 @@ fn a_new_master_password_offers_to_delete_the_backups_the_old_one_opens() {
     let listed = pm(&vault, &["list"], &format!("{NEWER}\n"));
     assert!(text(&listed.stdout).contains("Email"));
 
-    // The ones the first password opens don't open with the second one, so they
-    // aren't offered again.
-    let out = pm(&vault, &["passwd"], &format!("{NEWER}\n{MASTER}\ny\n"));
-    assert!(text(&out.stdout).contains("Deleted 1 backup."), "{}", text(&out.stdout));
+    // The two kept ones open with neither password now, so they are a question
+    // of their own.
+    const THIRD: &str = "a third master password";
+    let out = pm(&vault, &["passwd"], &format!("{NEWER}\n{THIRD}\ny\n"));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("Deleted 1 backup."), "{stdout}");
+    assert!(stdout.contains("2 backups of this location"), "{stdout}");
+    assert!(stdout.contains("the old or the new master"), "{stdout}");
+    assert!(stdout.contains("Kept them."), "{stdout}");
+    assert_eq!(backup_files(&dir).len(), 3);
+
+    let out = pm(&vault, &["passwd"], &format!("{THIRD}\n{MASTER}\ny\ny\n"));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("Deleted 2 backups."), "{stdout}");
     let left = backup_files(&dir);
-    assert_eq!(left.len(), 3);
+    assert_eq!(left.len(), 1);
     assert_eq!(left.iter().filter(|f| of_the_copy(f)).count(), 1);
     assert!(pm(&vault, &["list"], &master).status.success());
     let _ = std::fs::remove_dir_all(&dir);
@@ -1005,6 +1015,26 @@ fn the_connector_follows_the_file_and_locks_when_its_key_changes() {
 }
 
 #[test]
+fn a_file_replaced_under_the_connector_is_backed_up_with_its_logins() {
+    let dir = temp_folder("connect-replaced");
+    let vault = dir.join("test.vault");
+    let master = format!("{MASTER}\n");
+    assert!(pm(&vault, &["init"], &master).status.success());
+    assert!(pm(&vault, &["add", "First", "-g"], &master).status.success());
+    let older = std::fs::read(&vault).unwrap();
+    assert!(pm(&vault, &["add", "Second", "-g"], &master).status.success());
+
+    let mut connector = Connector::start(&vault, &[]);
+    std::fs::write(&vault, &older).unwrap();
+    wait_for(&mut connector.child, "1 login ready now");
+
+    let newest = backup_files(&dir).pop().unwrap();
+    let listed = text(&pm(&newest, &["list"], &master).stdout);
+    assert!(listed.contains("First") && listed.contains("Second"), "{listed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_connector_still_locks_when_nothing_reads_its_output() {
     let dir = temp_folder("connect-quiet");
     let vault = dir.join("test.vault");
@@ -1063,4 +1093,38 @@ fn help_describes_the_commands_and_options() {
     }
     assert!(help(&["add", "--help"]).contains("only what you give here"));
     assert!(help(&["init", "--help"]).contains("there are backups"));
+}
+
+#[test]
+fn generate_prints_only_the_secret_to_standard_output() {
+    let nowhere = Path::new("not-used");
+    let made = pm(nowhere, &["generate"], "");
+    assert_eq!(text(&made.stdout).trim_end().len(), 20);
+    assert_eq!(text(&made.stderr).trim_end(), "About 123 bits of strength.");
+
+    let made = pm(nowhere, &["generate", "--words"], "");
+    let phrase = text(&made.stdout);
+    assert!(phrase.matches('-').count() >= 5 && phrase.lines().count() == 1, "got: {phrase}");
+    assert_eq!(text(&made.stderr).trim_end(), "About 77 bits of strength.");
+
+    let args = ["generate", "--words", "4", "--separator", "_", "--capitals", "--number"];
+    let made = pm(nowhere, &args, "");
+    let phrase = text(&made.stdout);
+    assert_eq!(phrase.matches('_').count(), 3, "got: {phrase}");
+    assert!(phrase.starts_with(|c: char| c.is_ascii_uppercase()));
+    assert_eq!(phrase.chars().filter(char::is_ascii_digit).count(), 1);
+
+    for wrong in [
+        &["generate", "--words", "3"][..],
+        &["generate", "--words", "11"],
+        &["generate", "--words", "6", "--length", "30"],
+        &["generate", "--words", "6", "--no-digits"],
+        &["generate", "--separator", "dot"],
+        &["generate", "--words", "6", "--separator", "x"],
+        &["generate", "--capitals"],
+    ] {
+        let refused = pm(nowhere, wrong, "");
+        assert_eq!(refused.status.code(), Some(2), "{wrong:?}");
+        assert!(refused.stdout.is_empty());
+    }
 }

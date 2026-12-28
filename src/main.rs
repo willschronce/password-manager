@@ -13,13 +13,15 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
+use password_manager::backup::Backup;
 use password_manager::browser::BrowserConfig;
 use password_manager::clipboard::{CLIPBOARD_CLEAR_AFTER, CopiedSecret};
 use password_manager::printable::printable;
 use password_manager::{
-    Entry, HardwareKey, KdfParams, PasswordOptions, Session, Vault, VaultError, backup, browser,
-    connect_hardware_key, default_hardware_method, generate_password, generate_password_with,
-    health, import, location, sync,
+    Entry, HardwareKey, KdfParams, MAX_WORDS, MIN_WORDS, PassphraseOptions, PasswordOptions,
+    Separator, Session, Vault, VaultError, backup, browser, connect_hardware_key,
+    default_hardware_method, generate_passphrase, generate_password, generate_password_with,
+    health, import, location, password_bits, sync,
 };
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -131,7 +133,13 @@ enum Command {
         #[arg(long, help = "Remove the saved two-factor key")]
         remove: bool,
     },
-    #[command(about = "Print a strong random password, without touching your saved ones")]
+    #[command(
+        about = "Print a strong random password or passphrase, without touching your saved ones",
+        long_about = "Print a strong random password or passphrase, without touching your saved \
+                      ones.\n\n\
+                      Its strength in bits goes to standard error, so a script that reads the \
+                      password doesn't get it. The word list is by EFF, used under CC BY 3.0."
+    )]
     Generate {
         #[arg(long, default_value_t = 20, help = "Its length, from 8 to 128")]
         length: usize,
@@ -139,6 +147,28 @@ enum Command {
         no_digits: bool,
         #[arg(long, help = "Leave symbols out")]
         no_symbols: bool,
+        #[arg(
+            long,
+            value_name = "COUNT",
+            num_args = 0..=1,
+            default_missing_value = "6",
+            value_parser = clap::value_parser!(u64).range(MIN_WORDS as u64..=MAX_WORDS as u64),
+            conflicts_with_all = ["length", "no_digits", "no_symbols"],
+            help = "Make a passphrase of 4 to 10 random words, 6 if you give no number"
+        )]
+        words: Option<u64>,
+        #[arg(
+            long,
+            requires = "words",
+            default_value = "dash",
+            value_parser = separator,
+            help = "What goes between the words: dash, space, dot or underscore"
+        )]
+        separator: Separator,
+        #[arg(long, requires = "words", help = "Start each word with a capital")]
+        capitals: bool,
+        #[arg(long, requires = "words", help = "Put a digit after one of the words")]
+        number: bool,
     },
     #[command(about = "Check your saved passwords for weak, reused or old ones")]
     Health {
@@ -195,6 +225,16 @@ enum Command {
     },
 }
 
+fn separator(text: &str) -> Result<Separator, String> {
+    match text {
+        "dash" | "-" => Ok(Separator::Dash),
+        "space" | " " => Ok(Separator::Space),
+        "dot" | "." => Ok(Separator::Dot),
+        "underscore" | "_" => Ok(Separator::Underscore),
+        _ => Err("use dash, space, dot or underscore".into()),
+    }
+}
+
 // Starting point
 
 fn main() -> ExitCode {
@@ -240,9 +280,24 @@ fn main() -> ExitCode {
         Command::Import { csv, yes } => run_import(&file, &mut input, csv, *yes),
         Command::Remove { name } => run_remove(&file, &mut input, name),
         Command::Totp { name, set, remove } => run_totp(&file, &mut input, name, *set, *remove),
-        Command::Generate { length, no_digits, no_symbols } => {
-            let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
-            println!("{}", generate_password_with(*length, opts).as_str());
+        Command::Generate { length, no_digits, no_symbols, words, separator, capitals, number } => {
+            let (made, bits) = match words {
+                Some(words) => {
+                    let opts = PassphraseOptions {
+                        words: *words as usize,
+                        separator: *separator,
+                        capitals: *capitals,
+                        number: *number,
+                    };
+                    (generate_passphrase(opts), opts.bits())
+                }
+                None => {
+                    let opts = PasswordOptions { digits: !no_digits, symbols: !no_symbols };
+                    (generate_password_with(*length, opts), password_bits(*length, opts))
+                }
+            };
+            println!("{}", made.as_str());
+            eprintln!("About {} bits of strength.", bits.floor());
             Ok(())
         }
         Command::Health { check_breaches } => run_health(&file, &mut input, *check_breaches),
@@ -843,7 +898,7 @@ fn run_sync(path: &Path, url: Option<&str>, push: bool, pull: bool) -> AppResult
                 _ => " (the server's is saved on this computer first)",
             };
             println!("  pm-cli sync --push   upload your copy{kept}");
-            if question.can_keep_server() {
+            if question.keep_server().is_some() {
                 println!(
                     "  pm-cli sync --pull   take the server's copy (yours is backed up first)"
                 );
@@ -885,10 +940,10 @@ fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
                 .into(),
         );
     }
-    vault.lock();
     println!("Master password changed. The file was read back and opens with it.");
 
-    offer_to_delete_old_backups(path, input, &old)?;
+    offer_to_delete_old_backups(path, input, &old, &vault)?;
+    vault.lock();
     println!(
         "\nAny other copy of the file, such as a .conflict file, opens with the old password."
     );
@@ -901,27 +956,36 @@ fn run_passwd(path: &Path, input: &mut Input) -> AppResult<()> {
     Ok(())
 }
 
-fn offer_to_delete_old_backups(path: &Path, input: &mut Input, old: &Vault) -> AppResult<()> {
+fn offer_to_delete_old_backups(
+    path: &Path,
+    input: &mut Input,
+    old: &Vault,
+    new: &Vault,
+) -> AppResult<()> {
     let found = backup::opened_by(old, path, &backup::default_dir());
     let (elsewhere, here): (Vec<_>, Vec<_>) = found.into_iter().partition(|b| b.elsewhere);
 
     if let (Some(newest), Some(oldest)) = (here.first(), here.last()) {
-        let made = match here.len() {
-            1 => backup::label(newest.made),
-            _ => format!("from {} to {}", backup::label(oldest.made), backup::label(newest.made)),
-        };
         println!(
-            "\nThe old master password still opens {} of this file, made {made}.",
+            "\nThe old master password still opens {} of this file, made {}.",
             count(here.len(), "backup"),
+            backup::made_between(oldest, newest),
         );
         println!("Without them you can't go back to how the file was before now.");
-        if input.confirm("Delete them? [y/N] ")? {
-            backup::delete(&here)
-                .map_err(|e| format!("the password was changed, but not every backup went: {e}"))?;
-            println!("Deleted {}.", count(here.len(), "backup"));
-        } else {
-            println!("Kept them.");
-        }
+        delete_if_wanted(input, &here)?;
+    }
+    let neither = backup::opened_by_neither(old, new, path, &backup::default_dir());
+    if let (Some(newest), Some(oldest)) = (neither.first(), neither.last()) {
+        println!(
+            "\n{} of this location, made {}, can't be opened with the old or the new master\n\
+             password. They may be from an earlier password, or from another file that was here.",
+            count(neither.len(), "backup"),
+            backup::made_between(oldest, newest),
+        );
+        println!(
+            "If someone may know that password, delete them. Keep them if you still need them."
+        );
+        delete_if_wanted(input, &neither)?;
     }
     // They may be the only backups of a copied file that is still in use.
     if !elsewhere.is_empty() {
@@ -934,6 +998,17 @@ fn offer_to_delete_old_backups(path: &Path, input: &mut Input, old: &Vault) -> A
         for folder in folders {
             println!("  {}", shown(folder));
         }
+    }
+    Ok(())
+}
+
+fn delete_if_wanted(input: &mut Input, backups: &[Backup]) -> AppResult<()> {
+    if input.confirm("Delete them? [y/N] ")? {
+        backup::delete(backups)
+            .map_err(|e| format!("the password was changed, but not every backup went: {e}"))?;
+        println!("Deleted {}.", count(backups.len(), "backup"));
+    } else {
+        println!("Kept them.");
     }
     Ok(())
 }
@@ -1124,7 +1199,7 @@ fn run_connect(
     .map_err(|e| format!("couldn't read or create the connector token: {e}"))?;
 
     let token = config.token(&vault);
-    let records = take_logins(&mut vault);
+    let records = take_logins(&mut vault)?;
     let ready = count(records.len(), "login");
     let mut state = browser::ConnectorState::new(token.clone());
     state.logins = browser::LoginSnapshot::open(records);
@@ -1182,7 +1257,9 @@ fn keep_current(
 
         match vault.reload_if_changed(path) {
             Ok(true) => {
-                let records = take_logins(&mut vault);
+                let Ok(records) = take_logins(&mut vault) else {
+                    return "because the password file couldn't be read again.";
+                };
                 say(format_args!(
                     "The password file was changed. {} ready now.",
                     count(records.len(), "login")
@@ -1220,21 +1297,15 @@ fn say(text: std::fmt::Arguments) {
 
 // Leaves the vault empty in memory. Its key stays, to read the file again when
 // it changes, but the notes and two-factor keys aren't needed here.
-fn take_logins(vault: &mut Vault) -> Vec<browser::LoginRecord> {
-    let records = vault
-        .entries()
-        .iter()
-        .map(|e| browser::LoginRecord {
-            name: e.name.clone(),
-            url: e.url.clone(),
-            username: e.username.clone(),
-            password: e.password.clone(),
-        })
-        .collect();
-    while let Some(name) = vault.entries().last().map(|e| e.name.clone()) {
-        vault.remove_entry(&name);
-    }
-    records
+fn take_logins(vault: &mut Vault) -> Result<Vec<browser::LoginRecord>, VaultError> {
+    let entries = vault.take_entries()?;
+    let record = |e: &Entry| browser::LoginRecord {
+        name: e.name.clone(),
+        url: e.url.clone(),
+        username: e.username.clone(),
+        password: e.password.clone(),
+    };
+    Ok(entries.iter().map(record).collect())
 }
 
 // Helpers shared by the commands

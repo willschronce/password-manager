@@ -82,11 +82,11 @@ async function pmPassword(cfg, id, origin) {
 function pmExplain(error) {
   switch (error.message) {
     case "unreachable":
-      return "Can't reach the app. In pm, click Browser extension, then Turn on.";
+      return "Can't reach the app. In pm, click More, Browser extension, then Turn on.";
     case "old_app":
       return (
         "This extension is newer than your pm app, so it sent nothing. Get the latest pm, " +
-        "then click Browser extension and Turn on."
+        "then click More, Browser extension and Turn on."
       );
     case "not_pm":
       return (
@@ -95,8 +95,8 @@ function pmExplain(error) {
       );
     case "wrong_token":
       return (
-        "The token doesn't match, so nothing was sent. In pm, click Browser extension, then " +
-        "Copy token, and paste it in Settings here. If a fresh token doesn't match either, " +
+        "The token doesn't match, so nothing was sent. In pm, click More, Browser extension, " +
+        "then Copy token, and paste it in Settings here. If a fresh token doesn't match either, " +
         "another program may be answering instead of pm."
       );
     case "login_changed":

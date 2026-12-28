@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use password_manager::location;
-use password_manager::sync::{ServerStorage, listen, serve};
+use password_manager::sync::{ServerStorage, listen, serve, short_token_warning};
 
 #[derive(Parser)]
 #[command(
@@ -57,8 +57,11 @@ fn main() -> ExitCode {
 
     println!("pm-server is listening on http://{address}");
     println!("Storing the encrypted vault in: {}", args.data);
-    if token.is_some() {
+    if let Some(token) = &token {
         println!("An access token is required (set from PM_SERVER_TOKEN).");
+        if let Some(warning) = short_token_warning(token, address) {
+            eprintln!("{warning}");
+        }
     } else if args.allow_no_token {
         println!(
             "No access token set (--allow-no-token). Anyone who can reach this address can read \
