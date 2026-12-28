@@ -39,3 +39,9 @@ jobs:
             [Console]::Out.WriteLine("B64:" + $text.Substring($i, [Math]::Min(6000, $text.Length - $i)))
           }
           Write-Host "B64END"
+
+      - name: Check the code on Windows
+        run: |
+          cargo fmt --check
+          cargo clippy --release --locked --features fido2 --all-targets -- -D warnings
+          cargo test --release --locked --features fido2
