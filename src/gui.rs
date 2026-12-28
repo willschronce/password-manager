@@ -785,6 +785,7 @@ impl App {
     fn show_window(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.enter_compact(ctx);
     }
 
@@ -795,6 +796,8 @@ impl App {
         // The box in the full app may have had the keyboard, and this is another one.
         self.lock_screen.focus_password = true;
         let size = egui::Vec2::from(FLYOUT_SIZE);
+        // First, because Windows brings back the old size after a maximized one.
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         // The startup minimum is for the full app; the flyout is smaller, so
         // lower it first or the resize below is clamped.
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(300.0, 340.0)));
@@ -826,6 +829,7 @@ impl App {
         self.lock_screen.focus_password = true;
         let placement = Self::room_on_screen(ctx).map(|(work, frame)| full_placement(work, frame));
         let size = placement.map_or(FULL_SIZE.into(), |(size, _)| size);
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::viewport::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(FULL_MIN_SIZE.into()));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
