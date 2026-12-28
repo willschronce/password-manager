@@ -77,9 +77,12 @@ public static class W {
   public static void Move(int x, int y) { Aware(); SetCursorPos(x - 2, y); Thread.Sleep(40); SetCursorPos(x, y); mouse_event(1, 1, 0, 0, UIntPtr.Zero); Thread.Sleep(40); SetCursorPos(x, y); Thread.Sleep(80); }
   public static void Click(int x, int y) { Move(x, y); mouse_event(2, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(60); mouse_event(4, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(150); }
   public static void RightClick(int x, int y) { Move(x, y); mouse_event(8, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(60); mouse_event(16, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(150); }
+  public static void Drag(int x, int y, int tx, int ty) { Move(x, y); Thread.Sleep(200); mouse_event(2, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(150);
+    for (int i = 1; i <= 20; i++) { SetCursorPos(x + (tx - x) * i / 20, y + (ty - y) * i / 20); Thread.Sleep(30); }
+    Thread.Sleep(150); mouse_event(4, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(200); }
   static void K(byte vk, bool up) { bool ext = vk >= 0x21 && vk <= 0x2E; keybd_event(vk, (byte)MapVirtualKey(vk, 0), (up ? 2u : 0u) | (ext ? 1u : 0u), UIntPtr.Zero); Thread.Sleep(25); }
   public static void Key(int vk, bool ctrl) { if (ctrl) K(0x11, false); K((byte)vk, false); K((byte)vk, true); if (ctrl) K(0x11, true); Thread.Sleep(120); }
-  public static void Type(string s) { foreach (char ch in s.ToUpperInvariant()) { K((byte)ch, false); K((byte)ch, true); } }
+  public static void Type(string s) { foreach (char c in s.ToUpperInvariant()) { byte ch = c == '-' ? (byte)0xBD : (byte)c; K(ch, false); K(ch, true); } }
 
   public static string Shot(string path, int l, int t, int r, int b) { Aware();
     RECT m = Screen(IntPtr.Zero); l = Math.Max(l, m.L); t = Math.Max(t, m.T); r = Math.Min(r, m.R); b = Math.Min(b, m.B);
